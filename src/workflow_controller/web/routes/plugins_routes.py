@@ -69,13 +69,43 @@ async def install_plugin(body: dict[str, Any], request: Request) -> dict[str, An
     return get_core_api(request).plugin.install(source_dir)
 
 
+def _config_hints(request: Request, name: str) -> dict[str, str]:
+    """插件类为它的配置项提供的说明（``config_hints``），给设置页显示；没有则给空表。"""
+    orchestrator = getattr(request.app.state, "orchestrator", None)
+    discover = getattr(orchestrator, "discover_plugins", None)
+    if not callable(discover):
+        return {}
+    for cfg, _cfg_path, plugin_cls in discover():
+        if cfg.name != name:
+            continue
+        hints = getattr(plugin_cls, "config_hints", None)
+        if not callable(hints):
+            break
+        try:
+            value = hints()
+        except Exception:
+            log.warning("plugin '%s' config_hints() raised; showing no hints", name, exc_info=True)
+            break
+        if isinstance(value, dict):
+            return {
+                str(key): str(text)
+                for key, text in value.items()
+                if str(key).strip() and str(text).strip()
+            }
+        break
+    return {}
+
+
 @router.get("/plugins/{name}/config")
 async def get_plugin_config(name: str, request: Request) -> dict[str, Any]:
     try:
         cfg_data = get_core_api(request).plugin.read_config(name)
     except Exception:
         return {"error": "discovery failed"}
-    return cfg_data if cfg_data is not None else {"error": "plugin not found"}
+    if cfg_data is None:
+        return {"error": "plugin not found"}
+    # 配置项说明是控制台的增量字段：内核只给键值，说明由插件类提供
+    return {**cfg_data, "hints": _config_hints(request, name)}
 
 
 @router.put("/plugins/{name}/config")

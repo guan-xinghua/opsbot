@@ -351,7 +351,7 @@ async def test_saving_the_plugin_settings_in_the_console_takes_effect_without_a_
         assert plan.prompts == [INITIAL_PROMPT, recall_feedback(CARD_TEXT)]
 
         # what the console's settings page does: write the override file, sync it into the loaded plugin
-        saved = api.plugin.write_config("crowdmemory", {"arm": "off"}, None)
+        saved = api.plugin.write_config("crowdmemory", {"inject": False}, None)
         assert saved is not None and saved["ok"] is True
 
         plan.prompts.clear()
@@ -366,6 +366,6 @@ async def test_saving_the_plugin_settings_in_the_console_takes_effect_without_a_
         assert plan.prompts == [INITIAL_PROMPT]
         assert len(fake.sent("step.before")) == asked
         plugin = next(item for item in orchestrator.plugins if item.config.name == "crowdmemory")
-        assert plugin.config_view()["arm"] == "off"
+        assert plugin.config_view()["inject"] is False
     finally:
         await _shutdown_console(orchestrator, runner)

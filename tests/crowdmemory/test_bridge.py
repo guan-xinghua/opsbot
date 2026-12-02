@@ -60,7 +60,7 @@ def test_nothing_is_undigested_without_a_failure() -> None:
 
 def test_subagent_results_count_where_the_subagent_stopped() -> None:
     stop = SubagentStop(
-        agent_id="ses_1", agent_type="developer", fallback=[_ok("s1", "edit"), _failed("s2")]
+        agent_id="ses_1", agent_type="developer", observations=[_ok("s1", "edit"), _failed("s2")]
     )
     # the worker did nothing after the subagent failed
     failure = undigested_failure([_ok("m1"), stop])
@@ -68,9 +68,7 @@ def test_subagent_results_count_where_the_subagent_stopped() -> None:
     assert failure.call_ref == "s2"
     # the worker's own successful edit after the stop digests the subagent's failure
     assert undigested_failure([_ok("m1"), stop, _ok("m2", "edit")]) is None
-    # raw parts, once read, take the place of the normalized stream
-    stop.observations = [_failed("raw1")]
-    assert [item.call_ref for item in flatten([stop])] == ["raw1"]
+    assert [item.call_ref for item in flatten([stop])] == ["s1", "s2"]
 
 
 def test_outcome_translation() -> None:

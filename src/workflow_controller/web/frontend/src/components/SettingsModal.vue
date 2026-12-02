@@ -62,6 +62,10 @@ const pluginPresentation = new Map([
     label: '阶段门禁',
     description: '按项目配置逐阶段推进，满足当前阶段的完成条件后才放行。',
   }],
+  ['crowdmemory', {
+    label: '经验召回',
+    description: '工具失败命中历史经验卡时，把卡片作为下一轮输入送给 worker，并上报失败与结局。',
+  }],
 ])
 
 const config = ref<any>(null)
@@ -250,7 +254,7 @@ async function installPlugin() {
 
 // ── 插件配置：行内展开编辑（不离开设置弹窗）──────────────────────
 const expandedPlugin = ref<string | null>(null)
-const pluginConfigs = ref<Record<string, { fields: Record<string, any>, error: string }>>({})
+const pluginConfigs = ref<Record<string, { fields: Record<string, any>, hints: Record<string, string>, error: string }>>({})
 const pluginConfigLoading = ref<string | null>(null)
 const pluginSaving = ref<string | null>(null)
 const templateUploadField = ref<string | null>(null)
@@ -325,6 +329,11 @@ async function savePendingTemplates(fields: Record<string, any>) {
   }
 }
 
+// 配置值在输入框里按文字显示：布尔与数字也要看得见当前值，空值留空
+function fieldValue(value: unknown): string {
+  return value == null ? '' : String(value)
+}
+
 function pluginFieldKeys(name: string): string[] {
   const keys = Object.keys(pluginConfigs.value[name]?.fields || {})
   return name === 'breather'
@@ -349,10 +358,10 @@ async function loadPluginConfig(name: string) {
   try {
     const r = await fetch(`/api/v1/plugins/${encodeURIComponent(name)}/config`)
     const d = await r.json()
-    if (d.error) { pluginConfigs.value[name] = { fields: {}, error: d.error } }
-    else { pluginConfigs.value[name] = { fields: { ...d.fields }, error: '' } }
+    if (d.error) { pluginConfigs.value[name] = { fields: {}, hints: {}, error: d.error } }
+    else { pluginConfigs.value[name] = { fields: { ...d.fields }, hints: { ...(d.hints || {}) }, error: '' } }
   } catch (e: any) {
-    pluginConfigs.value[name] = { fields: {}, error: String(e) }
+    pluginConfigs.value[name] = { fields: {}, hints: {}, error: String(e) }
   }
   pluginConfigLoading.value = null
 }
@@ -1289,11 +1298,12 @@ function onDirSelected(path: string) {
                   <n-form-item v-for="key in pluginFieldKeys(p.name)" :key="key" :label="p.name==='breather' ? (templateFields[key]?.label || breatherFieldLabels[key] || key) : key" :show-feedback="false">
                     <n-flex vertical style="width:100%" :size="4">
                       <n-flex :size="8" style="width:100%">
-                        <n-input v-model:value="pluginConfigs[p.name].fields[key]" :placeholder="templateFields[key] ? '填写路径或选择文档' : String(key)" style="flex:1" @update:value="p.name==='breather' && templateFields[key] ? clearPendingTemplate(key) : undefined" />
+                        <n-input :value="fieldValue(pluginConfigs[p.name].fields[key])" :placeholder="templateFields[key] ? '填写路径或选择文档' : String(key)" style="flex:1" @update:value="(value) => { pluginConfigs[p.name].fields[key] = value; if (p.name==='breather' && templateFields[key]) clearPendingTemplate(key) }" />
                         <n-button v-if="p.name==='breather' && templateFields[key]" size="small" @click="chooseTemplate(key)">选择文档</n-button>
                         <n-button v-if="p.name==='breather' && templateFields[key]" size="small" @click="downloadBuiltinInstructions(key)">下载内置指令</n-button>
                       </n-flex>
                       <n-text v-if="p.name==='breather' && pendingTemplateFiles[key]" depth="2" style="font-size:12px">待上传：{{ pendingTemplateFiles[key]?.name }}；点击保存时上传并启用</n-text>
+                      <n-text v-if="pluginConfigs[p.name].hints[key]" depth="3" style="font-size:12px">{{ pluginConfigs[p.name].hints[key] }}</n-text>
                       <n-text v-if="p.name==='breather' && templateFields[key]" depth="3" style="font-size:12px">{{ templateFields[key].help }}</n-text>
                       <n-text v-if="p.name==='breather' && templateFields[key]" depth="3" style="font-size:12px">{{ templateFields[key].projectHelp }}</n-text>
                     </n-flex>

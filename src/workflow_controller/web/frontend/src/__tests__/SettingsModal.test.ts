@@ -991,3 +991,47 @@ describe('SettingsModal 内置插件展示', () => {
     expect(body.textContent).not.toContain('插件 ID：breather')
   })
 })
+
+describe('SettingsModal 插件配置说明', () => {
+  it('插件显示中文名和用途说明，展开配置后每项下方显示插件提供的说明', async () => {
+    mockPlugins.value = [
+      { name: 'crowdmemory', version: '1.1.0', enabled: true, path: '', extra: null, manifest: [] },
+    ]
+    mockInitialSection.value = '插件'
+    // 只接管插件配置这一个地址，其余请求仍交给 beforeEach 装好的模拟
+    const defaultFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/v1/plugins/crowdmemory/config') {
+        return jsonResponse({
+          name: 'crowdmemory',
+          version: '1.1.0',
+          enabled: true,
+          path: '',
+          fields: { endpoint: '/data1/guanxinghua/runtime/endpoint.json', inject: true },
+          hints: { inject: '命中经验卡时是否注入给 worker。false 是对照组。' },
+        })
+      }
+      return defaultFetch(input, init)
+    }))
+    const mounted = await mountSettings()
+    activeWrapper = mounted.wrapper
+
+    // 插件行：显示名与用途说明来自设置页的内置插件表
+    expect(document.body.textContent).toContain('经验召回')
+    expect(document.body.textContent).toContain('工具失败命中历史经验卡时，把卡片作为下一轮输入送给 worker')
+    findButton('配置')!.click()
+    await flushPromises()
+
+    const texts = Array.from(document.body.querySelectorAll('*'))
+      .filter(element => element.children.length === 0)
+      .map(element => element.textContent?.trim() ?? '')
+    // 说明文字显示在对应的配置项下方；插件没有给说明的项不显示说明行
+    expect(texts).toContain('命中经验卡时是否注入给 worker。false 是对照组。')
+    expect(texts.filter(text => text.includes('记忆服务'))).toEqual([])
+    // 布尔与数字按文字显示，当前值看得见
+    const values = Array.from(document.body.querySelectorAll<HTMLInputElement>('input')).map(input => input.value)
+    expect(values).toContain('true')
+    expect(values).toContain('/data1/guanxinghua/runtime/endpoint.json')
+  })
+})

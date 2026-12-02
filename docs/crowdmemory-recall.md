@@ -36,7 +36,7 @@ worker 在第 1 轮里编译失败后停了下来，循环引擎发出 `iteratio
 |---|---|---|---|
 | `TOOL_USE`（`{id, name, input}`） | awaited 观察者 | 记下这次调用的完整输入，供紧随其后的 `TOOL_CALL` 取命令 | — |
 | `TOOL_CALL`（`{tool_use_id, name, arg, is_error, error?}`） | awaited 观察者 | 归一成一条工具观察，进缓冲 | 冲刷时 `tool.result` |
-| `SUBAGENT_STOP`（`{agent_id, agent_type, messages}`） | awaited 观察者 | 在缓冲里记下子代理的停点 | 冲刷时 `tool.result` |
+| `SUBAGENT_STOP`（`{agent_id, agent_type, messages}`） | awaited 观察者 | 把事件里带的工具结果归一成工具观察，记在该子代理停下的位置 | 冲刷时 `tool.result` |
 | `iteration_boundary` | 拦截器，priority 9 | 读子代理 → 冲刷 → 未消化失败则 `step.before` → 命中则 block | `step.before` |
 | `SESSION_OUTCOME`（`{kind, stop_reason, …}`） | awaited 观察者 | 冲刷 → 结局翻译 → 封存 | `goal.changed` + `session.end` |
 | `session_delete` | awaited 观察者 | 丢弃内存状态 | — |
@@ -45,18 +45,17 @@ worker 在第 1 轮里编译失败后停了下来，循环引擎发出 `iteratio
 
 只跟踪 worker 会话（`session.config.role` 为 `worker` 或空）；reviewer、handoff 等辅助会话不进记忆。Runtime 会话在第一次需要投递时才创建（`session.start`），全程没有失败的干净会话在 Runtime 侧不留痕迹。
 
-`session.start` 声明 `session_binding, tool_capture, subagent_capture, goal_events`；`step_injection` 只在 `arm: "on"` 时声明——对照组因此不消耗推送预算，这一语义由协议自身保证（FR-31）。
+`session.start` 声明 `session_binding, tool_capture, subagent_capture, goal_events`；`step_injection` 只在 `inject: true` 时声明——对照组因此不消耗推送预算，这一语义由协议自身保证（FR-31）。
 
 工具名统一小写：离线回放器就是这么做的，卡片的 `tools` 与 `topic_key` 都建立在小写名上，Claude 系的 `Bash` 不归一会和已有的 `bash` 对不上。
 
-### 子代理的工具结果为什么另读
+### 子代理的工具结果
 
-主会话与 Claude 系 runtime 的工具调用（含子代理）都走 `TOOL_CALL`，`is_error` 可直接采用。opencode 的子代理不同：
+子代理（agent 用 Task 派发的下级会话）的工具调用不走 `TOOL_CALL`，只在它结束时随 `SUBAGENT_STOP` 的 `messages` 到达——那是内核归一化过的消息流。插件只认事件里的失败标志 `is_error`，不读 opencode 的会话库，也不依赖任何 runtime 的内部存储。
 
-- 轮询器按 `part.id` 去重，而 opencode 的 tool part 先以 pending 落行、完成时原地更新，运行中被看到的 part 不会再上报完成态；
-- `SUBAGENT_STOP.messages` 是完成后的全量读取，但归一化只保留 `status == "error"`，丢掉了 `metadata.exit`。真实存档里 bash 失败绝大多数是 `status=completed` 且 `exit≠0`（xlog1py：225 例对 10 例），只看归一化消息会漏掉绝大部分。
+**已知缺口（在内核，不在插件）**：内核的归一化只保留 `status == "error"`，丢掉了退出码；而 opencode 的 bash 命令失败时绝大多数只是退出码非 0，`status` 仍是 completed。用真实存档实测过：xlog1py 历史库里一个子代理的 3 条失败命令，经内核自己的 `read_subagent_messages()` 全部以 `is_error=False` 到达，而同样的原始记录走主会话解析器得到 `is_error=True`。后果是这类失败在子代理里不会被上报，也就不会被召回；主会话不受影响。
 
-所以边界时经 `workflow_controller.transcript.opencode_store`（opencode.db 只读访问的单一定义处，`agent_traceback` 同此）读该子会话的原始 tool part，失败判定与离线回放器逐字一致：`status == "error" or (bash and exit ≠ 0)`。库不可读时回落到归一化消息（只认 `is_error`）。同一份报错在线离线算出的签名相同：卡片适用范围里登记的 `sha256:1dfbe404…` 就是本插件经这条路径上报后 Runtime 算出的值。
+修法在内核：让归一化的子代理消息流带上退出码（`workflow_controller.transcript.opencode_store` 的 `normalize_part`，只加字段）。内核补上之后插件需要同步改为读取这个字段。没有实测的部分是活的运行——上面的测量是直接调用内核函数，没有跑真实的 opencode 加子代理。
 
 ## 4. 何时触发召回
 
@@ -109,12 +108,13 @@ Runtime 侧的 `pending_failure` 与之天然一致：每次失败覆盖前一�
 
 包内默认 `config.yaml`，用户覆盖住在 `<用户配置根>/plugins/crowdmemory/config.yaml`（浅合并，可在设置页的插件区启停）：
 
+设置页里每个配置项下方的说明由插件的 `config_hints()` 提供，经控制台的插件配置接口（`GET /api/v1/plugins/{name}/config` 的 `hints`）带到页面；插件列表里的显示名“经验召回”和用途说明在 `web/frontend/src/components/SettingsModal.vue` 的内置插件表里。新增配置项时要同步加说明，有测试盯着两者一致。
+
 ```yaml
 enabled: false          # 默认关闭；不开即零影响
 endpoint: ""            # Runtime 的 endpoint.json 路径（或其所在目录）；空 = 不接入
 project: work           # 与卡片 applicability.project 对齐
-arm: "on"               # "on" = 命中即注入；"off" = 对照组（只采集，不推送）。必须加引号：YAML 把裸 on/off 读成布尔
-opencode_db: ""         # opencode 会话库路径；空 = 按环境解析（XDG_DATA_HOME/opencode/opencode.db）
+inject: true            # 命中经验卡时是否注入给 worker；false = 对照组（只上报失败与结局，不推送卡片）
 timeout_seconds: 2.0    # 单次 Runtime 调用超时
 ```
 
@@ -155,6 +155,6 @@ timeout_seconds: 2.0    # 单次 Runtime 调用超时
 
 ## 11. 验证
 
-**对真实 Runtime 的端到端**（隔离的 state-root，卡库与 raw 仓指向本地镜像）：一条算子开发式的轨迹——子代理里的失败、修复、第二次失败、恢复、完成——全部事件被 Runtime 的闭合 schema 接受，零错误；`ls: cannot access 'build/test_tiling_gtest'` 命中卡片《CANN pkg_inc 缺少 tiling_context.h》0.620 分，命中理由第一项是 `error_signature`。连跑 16 次：9 次推送、7 次扣留，与 0.5 的扣留率相符。开代际分支后的第一个同步周期，44 个对象（15 份会话记录 + 29 张回执）全部到达 raw 镜像；14 份真实轨迹的记录结局都是 `pass / complete`，来源标记 `adapter_id: opsbot`，脱敏扫描通过。
+**对真实 Runtime 的端到端**（隔离的 state-root，卡库与 raw 仓指向本地镜像）：一条算子开发式的轨迹——子代理里的失败、修复、第二次失败、恢复、完成——全部事件被 Runtime 的闭合 schema 接受，零错误；`ls: cannot access 'build/test_tiling_gtest'` 命中卡片《CANN pkg_inc 缺少 tiling_context.h》0.620 分，命中理由第一项是 `error_signature`。连跑 16 次：9 次推送、7 次扣留，与 0.5 的扣留率相符。开代际分支后的第一个同步周期，44 个对象（15 份会话记录 + 29 张回执）全部到达 raw 镜像；14 份真实轨迹的记录结局都是 `pass / complete`，来源标记 `adapter_id: opsbot`，脱敏扫描通过。那次运行里子代理的失败是经读 opencode 会话库取得的，这条路径后来已移除；现在子代理的结果只来自事件，这部分只有单元用例，没有再对真实 Runtime 重跑。
 
 **在真实内核里**（`tests/crowdmemory/test_loop_integration.py`）：`boot()` 起真实的 Orchestrator，插件经真实注册表与用户覆盖装载，driver 换成记录每轮 prompt 的替身。无阶段门禁的会话里，第 2 轮 prompt 与召回文本逐字相等，循环日志记下 `continue / crowdmemory:after_failure:…`，审计事件 `stop_hook_plugin {decision: block}`；带 staged_pipeline 的两阶段会话里，首轮过门禁后召回紧随其后，顺延的阶段审查再下一轮，最终以 `reviewer_complete` 结束并发出 `goal.changed: complete`。

@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from workflow_controller.config.settings import LoopConfig
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.event.type_registry import EventTypeRegistry
+from workflow_controller.plugin.registry import PluginRegistry
 from workflow_controller.plugins.crowdmemory.bridge import RECALL_LEAD, recall_feedback
 from workflow_controller.plugins.crowdmemory.plugin import BridgeSettings, CrowdMemoryPlugin
 from workflow_controller.plugins.crowdmemory.router import build_router
@@ -26,8 +27,6 @@ from tests.crowdmemory.conftest import (
     _Store,
     boundary,
     make_plugin,
-    opencode_store,
-    opencode_tool_part,
     outcome,
     plugin_context,
     recall,
@@ -37,6 +36,8 @@ from tests.crowdmemory.conftest import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from tests.crowdmemory.conftest import FakeRuntime
 
 FAILED_BUILD = "make: *** [Makefile:120: all] Error 2"
@@ -130,14 +131,14 @@ async def test_saving_the_settings_in_the_console_takes_effect_at_once(
     runtime.answer("step.before", recall())
 
     # The kernel updates the loaded plugin's config and calls apply_config(): that is a console save.
-    plugin.config.extra = {**plugin.config.extra, "arm": "off"}
+    plugin.config.extra = {**plugin.config.extra, "inject": False}
     plugin.apply_config()
     await _failed_build(harness)
     verdict = await boundary(harness.bus, harness.worker, 1)
 
     assert verdict is None
     assert "step.before" not in runtime.kinds()
-    assert plugin.config_view()["arm"] == "off"
+    assert plugin.config_view()["inject"] is False
 
     # the client follows a changed endpoint or timeout; the settings form sends numbers as text
     before = plugin.client
@@ -199,7 +200,7 @@ async def test_a_failure_the_worker_recovered_from_brings_no_card(harness: Simpl
 
 async def test_the_control_arm_reports_but_never_asks_for_a_card(runtime: FakeRuntime) -> None:
     worker = Worker()
-    plugin, bus = wire_plugin(runtime, worker, arm="off")
+    plugin, bus = wire_plugin(runtime, worker, inject=False)
     runtime.answer("step.before", recall())
 
     await tool_call(bus, worker, 1, "t1", "bash", ok=False, command="make", error=FAILED_BUILD)
@@ -211,21 +212,39 @@ async def test_the_control_arm_reports_but_never_asks_for_a_card(runtime: FakeRu
     assert "step_injection" not in runtime.sent("session.start")[0]["payload"]["capabilities"]
 
 
+def test_every_setting_the_page_shows_has_a_hint(tmp_path: Path) -> None:
+    # the keys the settings page lists are what plugin discovery reports for the plugin
+    discovered = PluginRegistry(plugins_dir=tmp_path / "plugins", user_config_dir=tmp_path / "user")
+    shown = {
+        cfg.name: set(cfg.extra or {})
+        for cfg, _cfg_path, _plugin_cls in discovered.discover()
+        if cfg.name == "crowdmemory"
+    }
+    hints = CrowdMemoryPlugin.config_hints()
+    assert shown == {"crowdmemory": set(hints)}
+    assert all(text.strip() for text in hints.values())
+
+
 @pytest.mark.parametrize(
-    ("arm", "injects"),
+    ("value", "injects"),
     [
         (True, True),
         (False, False),
+        ("true", True),
+        ("false", False),
         ("on", True),
         ("off", False),
         ("OFF", False),
+        ("yes", True),
+        ("0", False),
         (None, True),
         ("", True),
+        ("nonsense", True),
     ],
 )
-def test_the_arm_setting_reads_a_bare_yaml_on_off_as_an_arm(arm: Any, injects: bool) -> None:
-    # YAML 1.1 把裸 on/off 读成布尔：对照组不能因此被当成实验组
-    assert BridgeSettings.from_extra({"arm": arm}).inject is injects
+def test_the_inject_setting_is_a_flag_in_every_spelling(value: Any, injects: bool) -> None:
+    # YAML reads a bare on/off/yes/no as a boolean, the settings form sends text: both must agree
+    assert BridgeSettings.from_extra({"inject": value}).inject is injects
 
 
 async def test_a_worker_that_never_failed_leaves_no_trace_in_the_runtime(
@@ -390,7 +409,7 @@ async def test_a_reloaded_plugin_reattaches_the_runtime_session_saved_on_the_wor
     assert second.totals["reattached"] == 1
 
 
-# ---- subagents ----
+# ---- subagents: their tool results arrive normalized in the stop event ----
 
 
 def _normalized_subagent_stream(
@@ -413,81 +432,11 @@ async def _subagent_stopped(bus: Any, messages: list[dict[str, Any]]) -> None:
     )
 
 
-async def test_an_opencode_subagents_failures_are_read_from_the_raw_store(
-    runtime: FakeRuntime, tmp_path: Any
-) -> None:
-    store = opencode_store(
-        tmp_path / "opencode.db",
-        [
-            (
-                "prt_1",
-                "ses_child",
-                10,
-                opencode_tool_part(
-                    "completed",
-                    "ls build/test_tiling_gtest",
-                    metadata={"exit": 2},
-                    output=MISSING_TEST,
-                ),
-            ),
-            ("prt_2", "ses_child", 20, '{"type": "text", "text": "still failing"}'),
-        ],
-    )
-    worker = Worker()
-    plugin, bus = wire_plugin(runtime, worker, opencode_db=str(store))
-    runtime.answer("step.before", recall())
-    # the normalized stream calls the same step fine: completed + exit≠0 shows nowhere in it
-    await _subagent_stopped(
-        bus, _normalized_subagent_stream("ls build/test_tiling_gtest", MISSING_TEST, is_error=False)
-    )
-
-    verdict = await boundary(bus, worker, 3)
-    await unload(plugin)
-
-    assert runtime.kinds() == ["session.start", "tool.result", "step.before"]
-    payload = runtime.sent("tool.result")[0]["payload"]
-    assert (payload["ok"], payload["exit_code"], payload["command"]) == (
-        False,
-        2,
-        "ls build/test_tiling_gtest",
-    )
-    assert payload["error_tail"] == MISSING_TEST
-    assert verdict is not None
-    assert verdict.action == "block"
-
-
-async def test_a_subagent_failure_the_worker_fixed_afterwards_is_digested(
-    runtime: FakeRuntime, tmp_path: Any
-) -> None:
-    store = opencode_store(
-        tmp_path / "opencode.db",
-        [
-            (
-                "prt_1",
-                "ses_child",
-                10,
-                opencode_tool_part("completed", "pytest", metadata={"exit": 1}, output="1 failed"),
-            )
-        ],
-    )
-    worker = Worker()
-    plugin, bus = wire_plugin(runtime, worker, opencode_db=str(store))
-    runtime.answer("step.before", recall())
-
-    await _subagent_stopped(bus, _normalized_subagent_stream("pytest", "1 failed", is_error=False))
-    await tool_call(bus, worker, 1, "t9", "Edit", ok=True, path="tests/test_tiling.cpp")
-    verdict = await boundary(bus, worker, 1)
-    await unload(plugin)
-
-    assert verdict is None
-    assert runtime.kinds() == ["session.start", "tool.result", "tool.result"]
-
-
-async def test_without_the_raw_store_the_normalized_stream_stands(
-    runtime: FakeRuntime, tmp_path: Any
+async def test_a_subagent_failure_the_event_stream_marks_is_reported_and_recalled(
+    runtime: FakeRuntime,
 ) -> None:
     worker = Worker()
-    plugin, bus = wire_plugin(runtime, worker, opencode_db=str(tmp_path / "missing.db"))
+    plugin, bus = wire_plugin(runtime, worker)
     runtime.answer("step.before", recall())
 
     await _subagent_stopped(
@@ -496,9 +445,50 @@ async def test_without_the_raw_store_the_normalized_stream_stands(
     verdict = await boundary(bus, worker, 1)
     await unload(plugin)
 
-    assert runtime.sent("tool.result")[0]["payload"]["ok"] is False
+    assert runtime.kinds() == ["session.start", "tool.result", "step.before"]
+    payload = runtime.sent("tool.result")[0]["payload"]
+    assert (payload["tool_name"], payload["ok"], payload["error_tail"]) == (
+        "bash",
+        False,
+        "ImportError: no tiling",
+    )
+    assert "exit_code" not in payload  # the event stream carries no exit code
     assert verdict is not None
     assert verdict.action == "block"
+
+
+async def test_a_subagent_command_that_only_failed_by_its_exit_code_is_invisible_in_the_event_stream(
+    runtime: FakeRuntime,
+) -> None:
+    # opencode reports most failing commands as completed with a non-zero exit, and the kernel's
+    # normalized stream keeps neither the exit code nor a failure flag for them: such a command is
+    # not reported, so it cannot be recalled. Closing that belongs in the kernel's event stream.
+    worker = Worker()
+    plugin, bus = wire_plugin(runtime, worker)
+    runtime.answer("step.before", recall())
+
+    await _subagent_stopped(bus, _normalized_subagent_stream("pytest", "1 failed", is_error=False))
+    verdict = await boundary(bus, worker, 1)
+    await unload(plugin)
+
+    assert verdict is None
+    assert runtime.requests == []
+
+
+async def test_a_subagent_failure_the_worker_fixed_afterwards_is_digested(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker()
+    plugin, bus = wire_plugin(runtime, worker)
+    runtime.answer("step.before", recall())
+
+    await _subagent_stopped(bus, _normalized_subagent_stream("pytest", "1 failed", is_error=True))
+    await tool_call(bus, worker, 1, "t9", "Edit", ok=True, path="tests/test_tiling.cpp")
+    verdict = await boundary(bus, worker, 1)
+    await unload(plugin)
+
+    assert verdict is None
+    assert runtime.kinds() == ["session.start", "tool.result", "tool.result"]
 
 
 # ---- resilience ----
@@ -595,8 +585,8 @@ async def test_the_status_view_shows_the_runtime_and_the_sessions(harness: Simpl
     status_view = await status()
     session_view = await session("s1")
 
-    assert (status_view["arm"], status_view["project"], status_view["runtime_down"]) == (
-        "on",
+    assert (status_view["inject"], status_view["project"], status_view["runtime_down"]) == (
+        True,
         "work",
         False,
     )

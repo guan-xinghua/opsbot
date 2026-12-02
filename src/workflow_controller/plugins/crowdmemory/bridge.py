@@ -75,14 +75,12 @@ def recall_feedback(text: str) -> str:
 
 @dataclass
 class SubagentStop:
-    """A subagent that finished inside the current window; its tool results are read at the boundary."""
+    """A subagent that finished inside the current window; where it sits is where its results count."""
 
     agent_id: str
     agent_type: str
-    # the normalized stream the event already carried (only ``is_error`` tells a failure there)
-    fallback: list[ToolObservation] = field(default_factory=list)
-    observations: list[ToolObservation] | None = None
-    degraded: str | None = None
+    # what the event stream carries: there only ``is_error`` tells a failure
+    observations: list[ToolObservation] = field(default_factory=list)
 
 
 WindowItem = ToolObservation | SubagentStop
@@ -93,7 +91,7 @@ def flatten(window: list[WindowItem]) -> list[ToolObservation]:
     observations: list[ToolObservation] = []
     for item in window:
         if isinstance(item, SubagentStop):
-            observations.extend(item.fallback if item.observations is None else item.observations)
+            observations.extend(item.observations)
         else:
             observations.append(item)
     return observations

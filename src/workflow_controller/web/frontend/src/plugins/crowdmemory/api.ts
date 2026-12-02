@@ -79,8 +79,7 @@ export type RecallStatusView = {
   adapter_id: string
   endpoint: string | null
   project: string
-  arm: string
-  opencode_db: string | null
+  inject: boolean
   runtime_down: boolean | null
   totals: Record<string, number>
   runtime: RecallRuntimeView

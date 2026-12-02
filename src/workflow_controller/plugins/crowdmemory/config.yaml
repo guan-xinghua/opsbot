@@ -4,6 +4,5 @@
 enabled: false
 endpoint: ""         # Runtime 的 endpoint.json 路径（或其所在目录）；空 = 不接入，插件空转
 project: work        # 与卡片 applicability.project 对齐
-arm: "on"            # "on" = 命中即注入；"off" = 对照组（只采集，不推送）。务必加引号：YAML 把裸 on/off 读成布尔
-opencode_db: ""      # opencode 会话库路径；空 = 按环境解析（XDG_DATA_HOME/opencode/opencode.db）
+inject: true         # 命中经验卡时是否注入给 worker；false = 对照组（只上报失败与结局，不推送卡片）
 timeout_seconds: 2.0 # 单次 Runtime 调用超时

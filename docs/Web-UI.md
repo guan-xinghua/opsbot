@@ -471,7 +471,7 @@ Worker 运行时为 `Codex CLI` 时，Provider 测试先做 model catalog prefli
 插件管理。全部交互在 Settings 弹窗内完成——**不导航到独立页面**。
 
 - **插件列表**：每项包含状态标签（已启用/已禁用）、显示名、**启用/禁用**和**配置**按钮。内置插件在操作行下方显示一条可换行的用途说明。显示名与说明由设置弹窗按插件 ID 匹配，未匹配的插件直接显示 ID。内置插件的显示名悬停可查看对应插件 ID。列表标识、启停和配置仍使用插件 ID。
-- **行内配置编辑**：点击「配置」在列表项下方原地展开（`v-show`，单次只展开一个），插件的 `config.yaml` 里除 `name`/`enabled` 外的字段自动渲染成 NFormItem 输入框，直接编辑 + 行内「保存」按钮保存（PUT 回写）。Breather 将全局主代理 `context_threshold_pct` 与全局子代理 `subagent_context_threshold_pct` 显示为两个等宽、紧凑且在窄屏不溢出的数字输入，校验百分比范围；子代理留空表示沿用该会话的有效主代理阈值。项目级阈值仍可在项目 `workflow-controller.yaml` 中配置，设置弹窗不提供项目覆盖值入口。会话详情按项目覆盖值 > 插件全局值 > 主代理有效阈值的顺序显示子代理阈值，与后端检测一致。`context_window` / `handoff_prompt_path` 等其他字段仍用通用输入框；旧配置 `handoff_filename` 不展示，交接产物名由系统按 session ID 和轮次生成（见 [breather 文档](./designs/breather-plugin.md) §6）。
+- **行内配置编辑**：点击「配置」在列表项下方原地展开（`v-show`，单次只展开一个），插件的 `config.yaml` 里除 `name`/`enabled` 外的字段自动渲染成 NFormItem 输入框，直接编辑 + 行内「保存」按钮保存（PUT 回写）。Breather 将全局主代理 `context_threshold_pct` 与全局子代理 `subagent_context_threshold_pct` 显示为两个等宽、紧凑且在窄屏不溢出的数字输入，校验百分比范围；子代理留空表示沿用该会话的有效主代理阈值。项目级阈值仍可在项目 `workflow-controller.yaml` 中配置，设置弹窗不提供项目覆盖值入口。会话详情按项目覆盖值 > 插件全局值 > 主代理有效阈值的顺序显示子代理阈值，与后端检测一致。`context_window` / `handoff_prompt_path` 等其他字段仍用通用输入框；旧配置 `handoff_filename` 不展示，交接产物名由系统按 session ID 和轮次生成（见 [breather 文档](./designs/breather-plugin.md) §6）。 插件通过 `config_hints()` 为配置项提供说明时（随 `GET /api/v1/plugins/{name}/config` 的 `hints` 下发），每项输入框下方显示一行说明；值按文字显示，布尔与数字也看得到当前值。
 - **安装插件**：填一个含 `config.yaml` + `plugin.py` 的目录路径，复制进 plugins 目录。
 
 | 插件 ID | 显示名 | 用途说明 |
@@ -482,6 +482,7 @@ Worker 运行时为 `Codex CLI` 时，Provider 测试先做 model catalog prefli
 | `file_provenance` | 变更溯源 | 记录会话中的文件变更，支持查看和导出审计证据。 |
 | `graph` | 图工作流 | 按 YAML 定义的任务依赖运行工作流，并展示节点进度。 |
 | `staged_pipeline` | 阶段门禁 | 按项目配置逐阶段推进，满足当前阶段的完成条件后才放行。 |
+| `crowdmemory` | 经验召回 | 工具失败命中历史经验卡时，把卡片作为下一轮输入送给 worker，并上报失败与结局。 |
 
 ---
 

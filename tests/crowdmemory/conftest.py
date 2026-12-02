@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -286,27 +285,3 @@ def recall(
             },
         },
     )
-
-
-def opencode_tool_part(status: str, command: str, **state: Any) -> str:
-    """The JSON of one opencode tool part, as opencode stores it in the part table."""
-    return json.dumps(
-        {
-            "type": "tool",
-            "tool": "bash",
-            "callID": "c1",
-            "state": {"status": status, "input": {"command": command}, **state},
-        }
-    )
-
-
-def opencode_store(path: Path, rows: list[tuple[str, str, int, str]]) -> Path:
-    """An opencode.db holding only the table and columns the reader touches."""
-    connection = sqlite3.connect(path)
-    connection.execute(
-        "CREATE TABLE part (id TEXT, session_id TEXT, time_created INTEGER, data TEXT)"
-    )
-    connection.executemany("INSERT INTO part VALUES (?, ?, ?, ?)", rows)
-    connection.commit()
-    connection.close()
-    return path

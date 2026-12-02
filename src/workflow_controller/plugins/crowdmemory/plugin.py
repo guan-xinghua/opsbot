@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,9 +41,8 @@ from .bridge import (
     undigested_failure,
 )
 from .client import IngressClient, Reply
-from .opencode_parts import subagent_tool_parts
 from .router import build_router
-from .tools import ToolObservation, from_normalized_messages, from_opencode_part, from_tool_call
+from .tools import ToolObservation, from_normalized_messages, from_tool_call
 
 if TYPE_CHECKING:
     from workflow_controller.plugin.base import PluginConfig
@@ -70,7 +68,6 @@ class BridgeSettings:
     endpoint: Path | None
     project: str
     inject: bool
-    opencode_db: Path | None
     timeout: float
 
     @classmethod
@@ -79,8 +76,7 @@ class BridgeSettings:
         return cls(
             endpoint=_absolute(str(extra.get("endpoint") or "")),
             project=str(extra.get("project") or "work").strip()[:256] or "work",
-            inject=_injects(extra.get("arm")),
-            opencode_db=_absolute(str(extra.get("opencode_db") or "")),
+            inject=_flag(extra.get("inject"), default=True),
             timeout=_positive_number(extra.get("timeout_seconds"), default=2.0),
         )
 
@@ -100,11 +96,21 @@ def _positive_number(value: Any, *, default: float) -> float:
     return number if number > 0 else default
 
 
-def _injects(arm: Any) -> bool:
-    """Whether the ``arm`` setting injects; YAML 1.1 reads a bare ``on`` / ``off`` as a boolean."""
-    if isinstance(arm, bool):
-        return arm
-    return str(arm if arm is not None else "on").strip().lower() != "off"
+def _flag(value: Any, *, default: bool) -> bool:
+    """A yes/no setting: a boolean as is, text by its yes/no words, anything else ``default``.
+
+    YAML 1.1 already reads a bare ``on`` / ``off`` / ``yes`` / ``no`` as a boolean, so both spellings agree.
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    return default
 
 
 def _metadata(session: Any) -> dict[str, Any] | None:
@@ -145,6 +151,16 @@ class CrowdMemoryPlugin(Plugin):
             else None
         )
 
+    @classmethod
+    def config_hints(cls) -> dict[str, str]:
+        """What each setting means, shown under it on the console's settings page."""
+        return {
+            "endpoint": "记忆服务（Runtime）的 endpoint.json 路径，也可以填它所在的目录；留空则不接入，插件空转。",
+            "project": "会话归属的项目，要与卡片适用范围里的 project 一致；卡片按项目隔离。",
+            "inject": "命中经验卡时是否注入给 worker。false 是对照组：只上报失败与结局，不推送卡片。",
+            "timeout_seconds": "单次调用记忆服务的超时（秒）；超时按这次没有召回处理，不影响会话。",
+        }
+
     def apply_config(self) -> None:
         """Take effect when the console saves this plugin's settings: the kernel calls it after every save."""
         settings = BridgeSettings.from_extra(self.config.extra)
@@ -176,10 +192,10 @@ class CrowdMemoryPlugin(Plugin):
             logger.warning("crowdmemory plugin loaded without an endpoint; recall stays inactive")
         else:
             logger.info(
-                "crowdmemory plugin installed (endpoint=%s, project=%s, arm=%s)",
+                "crowdmemory plugin installed (endpoint=%s, project=%s, inject=%s)",
                 self.settings.endpoint,
                 self.settings.project,
-                "on" if self.settings.inject else "off",
+                "inject" if self.settings.inject else "control (report only)",
             )
 
     def uninstall(self) -> None:
@@ -239,7 +255,7 @@ class CrowdMemoryPlugin(Plugin):
         state = self._state_for(event.session_id, session)
         agent_type = str(data.get("agent_type") or "")
         messages = data.get("messages")
-        fallback = (
+        observations = (
             from_normalized_messages(
                 messages,
                 source=f"subagent:{agent_type or 'unknown'}",
@@ -250,10 +266,10 @@ class CrowdMemoryPlugin(Plugin):
             else []
         )
         state.note_subagent(
-            SubagentStop(agent_id=agent_id, agent_type=agent_type, fallback=fallback)
+            SubagentStop(agent_id=agent_id, agent_type=agent_type, observations=observations)
         )
 
-    # ---- the boundary: read subagents, flush, and inject when a failure went unrecovered ----
+    # ---- the boundary: flush, and inject when a failure went unrecovered ----
 
     async def _on_boundary(self, event: Event) -> InterceptResult | None:
         session = self._worker(event.session_id)
@@ -324,41 +340,8 @@ class CrowdMemoryPlugin(Plugin):
     # ---- sequencing ----
 
     async def _settle(self, state: RecallSession, session: Any) -> bool:
-        """Bring the window up to date and hand the Runtime what it has not seen; False when it was not reached."""
-        await self._read_subagents(state, session)
+        """Hand the Runtime what it has not seen yet; False when it was not reached."""
         return await self._flush(state, session)
-
-    async def _read_subagents(self, state: RecallSession, session: Any) -> None:
-        """Replace each stopped opencode subagent's normalized stream with its raw tool parts."""
-        stops = [
-            item
-            for item in state.window
-            if isinstance(item, SubagentStop) and item.fallback and item.observations is None
-        ]
-        if not stops:
-            return
-        env = {**os.environ, **(getattr(session.config, "env_overrides", None) or {})}
-        db_path = self.settings.opencode_db
-        for stop in stops:
-            parts = await asyncio.to_thread(
-                subagent_tool_parts, stop.agent_id, env=env, db_path=db_path
-            )
-            source = f"subagent:{stop.agent_type or 'unknown'}"
-            observations = [
-                observation
-                for part_id, part in parts
-                if (
-                    observation := from_opencode_part(
-                        part_id, part, source=source, iteration=state.iteration
-                    )
-                )
-                is not None
-            ]
-            if observations:
-                stop.observations = observations
-            else:
-                # the store is missing or has no parts for it: the normalized stream stands
-                stop.degraded = "opencode_store_unreadable"
 
     async def _flush(self, state: RecallSession, session: Any) -> bool:
         """Forward the window's tool results; before the session's first failure only failures go out.
@@ -584,10 +567,7 @@ class CrowdMemoryPlugin(Plugin):
             "adapter_id": ADAPTER_ID,
             "endpoint": str(self.settings.endpoint) if self.settings.endpoint is not None else None,
             "project": self.settings.project,
-            "arm": "on" if self.settings.inject else "off",
-            "opencode_db": str(self.settings.opencode_db)
-            if self.settings.opencode_db is not None
-            else None,
+            "inject": self.settings.inject,
             "runtime_down": self.client.is_down() if self.client is not None else None,
             "totals": dict(self.totals),
         }

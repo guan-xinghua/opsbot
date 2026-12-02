@@ -1,11 +1,10 @@
-"""工具观察的归一化：主会话 TOOL_CALL、opencode 原始 part、子代理的归一化消息流。"""
+"""工具观察的归一化：主会话的 TOOL_CALL、子代理的归一化消息流。"""
 
 from __future__ import annotations
 
 from workflow_controller.plugins.crowdmemory.tools import (
     ToolObservation,
     from_normalized_messages,
-    from_opencode_part,
     from_tool_call,
 )
 
@@ -61,87 +60,9 @@ def test_tool_call_without_a_tool_use_keeps_the_tail_of_a_long_error() -> None:
     assert observation.error_tail.endswith("tail")
 
 
-def _part(
-    status: str,
-    *,
-    tool: str = "bash",
-    exit_code: int | None = None,
-    output: str = "",
-    error: str | None = None,
-    raw_input: object = None,
-) -> dict:
-    state: dict = {
-        "status": status,
-        "input": {"command": "ls x"} if raw_input is None else raw_input,
-        "output": output,
-    }
-    if exit_code is not None:
-        state["metadata"] = {"exit": exit_code}
-    if error is not None:
-        state["error"] = error
-    return {"type": "tool", "tool": tool, "callID": "c1", "state": state}
-
-
-def test_opencode_failure_is_an_error_status_or_a_non_zero_bash_exit() -> None:
-    # 真实存档里 bash 失败几乎都是 completed + exit≠0：只看 status 会漏掉绝大部分
-    by_exit = from_opencode_part(
-        "prt_1",
-        _part("completed", exit_code=2, output="ls: cannot access 'x'"),
-        source="subagent:tester",
-        iteration=3,
-    )
-    assert by_exit is not None
-    assert (by_exit.tool, by_exit.ok, by_exit.exit_code, by_exit.source) == (
-        "bash",
-        False,
-        2,
-        "subagent:tester",
-    )
-    assert by_exit.command == "ls x"
-    assert by_exit.error_tail == "ls: cannot access 'x'"
-    assert by_exit.payload()["exit_code"] == 2
-
-    by_status = from_opencode_part(
-        "prt_2", _part("error", error="user rejected"), source="s", iteration=1
-    )
-    assert by_status is not None
-    assert (by_status.ok, by_status.exit_code, by_status.error_tail) == (
-        False,
-        None,
-        "user rejected",
-    )
-
-    passed = from_opencode_part("prt_3", _part("completed", exit_code=0), source="s", iteration=1)
-    assert passed is not None
-    assert (passed.ok, passed.exit_code, passed.error_tail) == (True, 0, None)
-
-
-def test_opencode_part_still_running_or_not_a_tool_is_skipped() -> None:
-    assert (
-        from_opencode_part("prt_1", _part("running", exit_code=None), source="s", iteration=1)
-        is None
-    )
-    assert (
-        from_opencode_part("prt_2", {"type": "text", "text": "hi"}, source="s", iteration=1) is None
-    )
-
-
-def test_opencode_part_reads_an_input_stored_as_json_text() -> None:
-    part = _part("completed", tool="edit", raw_input='{"filePath": "kernel/tiling.h"}')
-    observation = from_opencode_part("prt_1", part, source="s", iteration=1)
-    assert observation is not None
-    assert (observation.tool, observation.ok, observation.command, observation.path) == (
-        "edit",
-        True,
-        None,
-        "kernel/tiling.h",
-    )
-
-
 def test_normalized_stream_pairs_calls_with_results_and_trusts_only_is_error() -> None:
     messages = [
         {"type": "tool_use", "name": "bash", "id": "c1", "input": {"command": "make"}},
-        # a non-zero exit is invisible here: the normalized stream only carries is_error
         {"type": "tool_result", "tool_use_id": "c1", "content": "Error: x", "is_error": False},
         {"type": "text", "text": "thinking"},
         {"type": "tool_use", "name": "Edit", "id": "c2", "input": {"file_path": "a.cpp"}},

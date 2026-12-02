@@ -625,6 +625,41 @@ async def test_a_runtime_that_does_not_answer_never_holds_the_worker_up(
     assert [error["code"] for error in view["errors"]] == ["endpoint_unavailable"]
 
 
+async def test_a_graph_node_is_tracked_while_its_verifier_and_the_reviewer_are_left_alone(
+    runtime: FakeRuntime,
+) -> None:
+    # A graph workflow runs each node as sessions: the executor does the work, a verifier checks it.
+    executor = Worker("exec", role="executor")
+    verifier = Worker("verify", role="verifier")
+    reviewer = Worker("review", role="reviewer")
+    plugin, bus = wire_plugin(runtime, executor, verifier, reviewer)
+    runtime.answer("step.before", recall())
+
+    for session in (verifier, reviewer):
+        await tool_call(
+            bus,
+            session,
+            1,
+            "v1",
+            "bash",
+            ok=False,
+            command="test -d requirements",
+            error="not there",
+        )
+        assert await boundary(bus, session, 1) is None
+    assert runtime.requests == []
+
+    await tool_call(bus, executor, 1, "e1", "bash", ok=False, command="make", error=FAILED_BUILD)
+    verdict = await boundary(bus, executor, 1)
+    tracked = list(plugin.sessions)
+    await unload(plugin)
+
+    assert verdict is not None
+    assert verdict.action == "block"
+    assert runtime.kinds() == ["session.start", "tool.result", "step.before"]
+    assert tracked == ["exec"]
+
+
 async def test_only_workers_are_reported(runtime: FakeRuntime) -> None:
     worker, reviewer = Worker("s1"), Worker("s2", role="reviewer")
     plugin, bus = wire_plugin(runtime, worker, reviewer)

@@ -187,11 +187,12 @@ async def _run_session(
     project: Any,
     *,
     name: str = "worker",
+    role: str = "worker",
     max_iterations: int,
     evaluator: str | None = None,
     stages: list[dict[str, Any]] | None = None,
 ) -> tuple[str | None, list[Event]]:
-    """Start one worker session and wait until it stops running; returns its stop reason and events."""
+    """Start one session and wait until it stops running; returns its stop reason and events."""
     stopped = asyncio.Event()
 
     async def note_outcome(event: Event) -> None:
@@ -202,7 +203,7 @@ async def _run_session(
     try:
         session_config = SessionConfig(
             name=name,
-            role="worker",
+            role=role,
             cwd=str(project),
             runtime="scripted",
             initial_prompt=INITIAL_PROMPT,
@@ -229,8 +230,9 @@ async def _run_worker(
     stages: list[dict[str, Any]] | None = None,
     max_iterations: int,
     evaluator: str | None = None,
+    role: str = "worker",
 ) -> tuple[list[str], FakeRuntime, str | None, list[Event]]:
-    """Boot the real kernel with the plugin enabled and run one worker session until it stops running."""
+    """Boot the real kernel with the plugin enabled and run one session until it stops running."""
     orchestrator, _api, fake, runner, plan = await _boot_console(
         monkeypatch, tmp_path, staged=stages is not None
     )
@@ -242,6 +244,7 @@ async def _run_worker(
             max_iterations=max_iterations,
             evaluator=evaluator,
             stages=stages,
+            role=role,
         )
         return plan.prompts, fake, stop_reason, events
     finally:
@@ -306,16 +309,17 @@ async def test_in_a_staged_session_the_recall_takes_its_turn_after_the_structura
     assert [item["payload"]["operation"] for item in fake.sent("goal.changed")] == ["complete"]
 
 
-async def test_a_single_iteration_node_gets_the_recall_only_when_the_run_allows_another_iteration(
+async def test_a_graph_node_gets_the_recall_only_when_the_run_allows_another_iteration(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
-    # A graph node is one iteration with an always-complete evaluator (how the graph driver starts it).
+    # A graph node is an executor session of one iteration with an always-complete evaluator.
     prompts, fake, stop_reason, _events = await _run_worker(
         monkeypatch,
         tmp_path / "single",
         script=_plain_script,
         max_iterations=1,
         evaluator="always_complete",
+        role="executor",
     )
     assert prompts == [INITIAL_PROMPT]
     assert stop_reason == "evaluator_complete"
@@ -329,10 +333,29 @@ async def test_a_single_iteration_node_gets_the_recall_only_when_the_run_allows_
         script=_plain_script,
         max_iterations=2,
         evaluator="always_complete",
+        role="executor",
     )
     assert prompts == [INITIAL_PROMPT, recall_feedback(CARD_TEXT)]
     assert stop_reason == "evaluator_complete"
     assert "step.before" in fake.kinds()
+
+
+async def test_a_verification_node_is_not_brought_to_the_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    # What fails inside a verification is the check doing its job; it is not a pitfall to remember,
+    # and a recall there would sway the verdict.
+    prompts, fake, stop_reason, _events = await _run_worker(
+        monkeypatch,
+        tmp_path,
+        script=_plain_script,
+        max_iterations=3,
+        evaluator="always_complete",
+        role="verifier",
+    )
+    assert prompts == [INITIAL_PROMPT]
+    assert stop_reason == "evaluator_complete"
+    assert fake.requests == []
 
 
 async def test_saving_the_plugin_settings_in_the_console_takes_effect_without_a_restart(

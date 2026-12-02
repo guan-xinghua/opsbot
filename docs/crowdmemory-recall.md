@@ -43,7 +43,7 @@ worker 在第 1 轮里编译失败后停了下来，循环引擎发出 `iteratio
 
 两个容易踩的形状：`iteration_boundary` 事件的 `Event.iteration` 恒为 0，真实轮次在 `data["iteration"]`；`SUBAGENT_*` 事件的 `iteration` 也恒为 0，归属按最近的 `TOOL_CALL` 所在轮次算。
 
-只跟踪 worker 会话（`session.config.role` 为 `worker` 或空）；reviewer、handoff 等辅助会话不进记忆。Runtime 会话在第一次需要投递时才创建（`session.start`），全程没有失败的干净会话在 Runtime 侧不留痕迹。
+跟踪“做开发工作”的会话：普通会话（`session.config.role` 为 `worker` 或空）和 graph 工作流的执行节点（`executor`）。graph 的复核节点（`verifier`）、reviewer、handoff 等辅助会话不进记忆——复核里的失败是“检查没过”，不是要记住的坑，召回也不该影响它的判定。Runtime 会话在第一次需要投递时才创建（`session.start`），全程没有失败的干净会话在 Runtime 侧不留痕迹。
 
 `session.start` 声明 `session_binding, tool_capture, subagent_capture, goal_events`；`step_injection` 只在 `inject: true` 时声明——对照组因此不消耗推送预算，这一语义由协议自身保证（FR-31）。
 
@@ -158,5 +158,7 @@ timeout_seconds: 2.0    # 单次 Runtime 调用超时
 ## 11. 验证
 
 **对真实 Runtime 的端到端**（隔离的 state-root，卡库与 raw 仓指向本地镜像）：一条算子开发式的轨迹——子代理里的失败、修复、第二次失败、恢复、完成——全部事件被 Runtime 的闭合 schema 接受，零错误；`ls: cannot access 'build/test_tiling_gtest'` 命中卡片《CANN pkg_inc 缺少 tiling_context.h》0.620 分，命中理由第一项是 `error_signature`。连跑 16 次：9 次推送、7 次扣留，与 0.5 的扣留率相符。开代际分支后的第一个同步周期，44 个对象（15 份会话记录 + 29 张回执）全部到达 raw 镜像；14 份真实轨迹的记录结局都是 `pass / complete`，来源标记 `adapter_id: opsbot`，脱敏扫描通过。那次运行里子代理的失败是经读 opencode 会话库取得的，这条路径后来已移除；现在子代理的结果只来自事件，这部分只有单元用例，没有再对真实 Runtime 重跑。
+
+**一次真实的 graph 运行暴露过的问题（2026-12-02）**：插件最初只认 `worker`，而 graph 驱动给节点会话的角色是 `executor` / `verifier`，结果整条工作流的会话全被忽略，Runtime 一个事件都收不到。此前只用普通会话和阶段门禁会话验证过，没有用 graph 工作流验证角色。现在集成测试里的节点会话带的就是 `executor`。
 
 **在真实内核里**（`tests/crowdmemory/test_loop_integration.py`）：`boot()` 起真实的 Orchestrator，插件经真实注册表与用户覆盖装载，driver 换成记录每轮 prompt 的替身。无阶段门禁的会话里，第 2 轮 prompt 与召回文本逐字相等，循环日志记下 `continue / crowdmemory:after_failure:…`，审计事件 `stop_hook_plugin {decision: block}`；带 staged_pipeline 的两阶段会话里，首轮过门禁后召回紧随其后，顺延的阶段审查再下一轮，最终以 `reviewer_complete` 结束并发出 `goal.changed: complete`。

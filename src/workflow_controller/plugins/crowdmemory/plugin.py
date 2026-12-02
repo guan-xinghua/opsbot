@@ -59,6 +59,9 @@ BOUNDARY_PRIORITY = 9
 FLUSH_SECONDS = 8.0
 # 已封存的会话状态为前端保留的数量
 ENDED_SESSIONS_KEPT = 300
+# 会话角色：普通会话是 worker（或空），graph 工作流的执行节点是 executor。
+# 复核节点（verifier）、reviewer、handoff 不做开发工作，它们的失败是“检查没过”，不进记忆。
+DOING_ROLES = ("worker", "", "executor")
 
 
 @dataclass(frozen=True)
@@ -626,14 +629,14 @@ class CrowdMemoryPlugin(Plugin):
         return int(getattr(loop, "max_iterations", None) or 10)
 
     def _worker(self, session_id: str) -> Any | None:
-        """The session an event belongs to, when this plugin tracks it (a worker, with a Runtime to talk to)."""
+        """The session an event belongs to, when this plugin tracks it (one that does the work, with a Runtime to talk to)."""
         if self.client is None:
             return None
         session = self._ctx.services.find_session(session_id)
-        role = getattr(getattr(session, "config", None), "role", "worker")
-        if session is None or role not in ("worker", ""):
+        if session is None:
             return None
-        return session
+        role = getattr(getattr(session, "config", None), "role", "worker")
+        return session if role in DOING_ROLES else None
 
     def _tracked_state(self, session_id: str) -> RecallSession | None:
         session = self._worker(session_id)

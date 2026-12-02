@@ -118,6 +118,8 @@ opencode_db: ""         # opencode 会话库路径；空 = 按环境解析（XDG
 timeout_seconds: 2.0    # 单次 Runtime 调用超时
 ```
 
+设置页里改这几项并保存后立即生效（内核保存后会调用插件的 `apply_config()`），不需要停用再启用插件；换 `endpoint` 或 `timeout_seconds` 时插件会换一个新的连接。`arm` 从 `on` 改成 `off` 对已在跑的会话也立即生效；从 `off` 改成 `on` 只对此后新开的会话生效，因为 Runtime 会话能否接收注入是在它开始时就定下的。
+
 `endpoint.json` 每次请求重新读取，Runtime 重启（换 socket 或 token）无需重启 Workflow Controller。端点信任规则与官方客户端相同：`endpoint.json` 与 token 文件都是本用户所有的普通文件，前者不可被组或其他用户写，后者仅本用户可读，且 token 文件必须落在 `endpoint.json` 所在目录内。Runtime 与 Workflow Controller 需同 UID 运行（Runtime 校验 UDS 对端 UID）。
 
 ## 8. 公开入口（均为新增）

@@ -122,6 +122,39 @@ async def test_the_recall_reaches_the_worker_verbatim_through_the_loops_template
     assert 'cmake -DFLAG="-O2" .. 2>&1 && diff a<b' in rendered
 
 
+async def test_saving_the_settings_in_the_console_takes_effect_at_once(
+    harness: SimpleNamespace,
+) -> None:
+    runtime: FakeRuntime = harness.runtime
+    plugin = harness.plugin
+    runtime.answer("step.before", recall())
+
+    # The kernel updates the loaded plugin's config and calls apply_config(): that is a console save.
+    plugin.config.extra = {**plugin.config.extra, "arm": "off"}
+    plugin.apply_config()
+    await _failed_build(harness)
+    verdict = await boundary(harness.bus, harness.worker, 1)
+
+    assert verdict is None
+    assert "step.before" not in runtime.kinds()
+    assert plugin.config_view()["arm"] == "off"
+
+    # the client follows a changed endpoint or timeout; the settings form sends numbers as text
+    before = plugin.client
+    plugin.config.extra = {**plugin.config.extra, "timeout_seconds": "5"}
+    plugin.apply_config()
+    assert plugin.client is not before
+    assert plugin.settings.timeout == 5.0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(2, 2.0), (0.5, 0.5), ("5", 5.0), ("abc", 2.0), (0, 2.0), (-1, 2.0), (True, 2.0), (None, 2.0)],
+)
+def test_the_timeout_is_a_positive_number_or_the_default(value: Any, expected: float) -> None:
+    assert BridgeSettings.from_extra({"timeout_seconds": value}).timeout == expected
+
+
 async def test_a_session_that_cannot_run_another_iteration_is_not_asked_for_a_card(
     harness: SimpleNamespace,
 ) -> None:

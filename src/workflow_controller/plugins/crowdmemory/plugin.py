@@ -65,7 +65,7 @@ ENDED_SESSIONS_KEPT = 300
 
 @dataclass(frozen=True)
 class BridgeSettings:
-    """The plugin's ``config.yaml`` keys, read once per plugin instance."""
+    """The plugin's ``config.yaml`` keys, rebuilt whenever the console saves them."""
 
     endpoint: Path | None
     project: str
@@ -76,20 +76,28 @@ class BridgeSettings:
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
         extra = extra or {}
-        timeout = extra.get("timeout_seconds")
         return cls(
             endpoint=_absolute(str(extra.get("endpoint") or "")),
             project=str(extra.get("project") or "work").strip()[:256] or "work",
             inject=_injects(extra.get("arm")),
             opencode_db=_absolute(str(extra.get("opencode_db") or "")),
-            timeout=float(timeout)
-            if isinstance(timeout, int | float) and not isinstance(timeout, bool) and timeout > 0
-            else 2.0,
+            timeout=_positive_number(extra.get("timeout_seconds"), default=2.0),
         )
 
 
 def _absolute(value: str) -> Path | None:
     return Path(value.strip()).expanduser().resolve() if value.strip() else None
+
+
+def _positive_number(value: Any, *, default: float) -> float:
+    """A positive number, accepted as text too (the settings form sends strings); anything else is ``default``."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
 
 
 def _injects(arm: Any) -> bool:
@@ -124,14 +132,33 @@ class CrowdMemoryPlugin(Plugin):
     def __init__(self, config: PluginConfig, config_path: Path | None) -> None:
         super().__init__(config, config_path)
         self.settings = BridgeSettings.from_extra(config.extra)
-        self.client = (
-            IngressClient(self.settings.endpoint, ADAPTER_ID, timeout=self.settings.timeout)
-            if self.settings.endpoint is not None
-            else None
-        )
+        self.client = self._new_client(self.settings)
         self.sessions: dict[str, RecallSession] = {}
         self.totals: Counter[str] = Counter()
         self._web_router = None
+
+    @staticmethod
+    def _new_client(settings: BridgeSettings) -> IngressClient | None:
+        return (
+            IngressClient(settings.endpoint, ADAPTER_ID, timeout=settings.timeout)
+            if settings.endpoint is not None
+            else None
+        )
+
+    def apply_config(self) -> None:
+        """Take effect when the console saves this plugin's settings: the kernel calls it after every save."""
+        settings = BridgeSettings.from_extra(self.config.extra)
+        moved = (settings.endpoint, settings.timeout) != (
+            self.settings.endpoint,
+            self.settings.timeout,
+        )
+        self.settings = settings
+        if moved:
+            if self.client is not None:
+                with contextlib.suppress(RuntimeError):
+                    spawn(self.client.close())
+            self.client = self._new_client(settings)
+            logger.info("crowdmemory: endpoint changed to %s", settings.endpoint)
 
     # ---- lifecycle ----
 

@@ -140,38 +140,58 @@ def _enable(settings: Any, plugin: str, body: str) -> None:
     (directory / "config.yaml").write_text(body, encoding="utf-8")
 
 
-async def _run_worker(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
-    *,
-    script: Script,
-    stages: list[dict[str, Any]] | None = None,
-    max_iterations: int,
-    evaluator: str | None = None,
-) -> tuple[list[str], FakeRuntime, str | None, list[Event]]:
-    """Boot the real kernel with the plugin enabled and run one worker session until it stops running."""
-    project = tmp_path / "project"
+class _DriverPlan:
+    """What the scripted driver replays; a test can switch scripts between sessions."""
+
+    def __init__(self) -> None:
+        self.prompts: list[str] = []
+        self.script: Script = _plain_script
+
+
+async def _boot_console(
+    monkeypatch: pytest.MonkeyPatch, root: Any, *, staged: bool = False
+) -> tuple[Any, Any, FakeRuntime, Any, _DriverPlan]:
+    """Boot the real kernel with the plugin enabled, against the fake Runtime."""
+    project = root / "project"
     project.mkdir(parents=True)
-    fake, runner = await start_fake_runtime(tmp_path / "runtime")
-    settings = tmp_path / "settings"
+    fake, runner = await start_fake_runtime(root / "runtime")
+    settings = root / "settings"
     _enable(settings, "crowdmemory", f"enabled: true\nendpoint: {fake.endpoint}\nproject: work\n")
-    if stages is not None:
+    if staged:
         _enable(settings, "staged_pipeline", "enabled: true\n")
     fake.answer("step.before", recall(text=CARD_TEXT))
-    prompts: list[str] = []
+    plan = _DriverPlan()
     monkeypatch.setattr(
         driver_factory,
         "create_driver",
-        lambda runtime=None, **kwargs: ScriptedDriver(prompts, script, **kwargs),
+        lambda runtime=None, **kwargs: ScriptedDriver(plan.prompts, plan.script, **kwargs),
     )
     config = AppConfig(
         project_dir=str(project),
         hook_server=HookServerConfig(enabled=True),
         reviewer=ReviewerConfig(enabled=False),
     )
-    orchestrator, _api = await boot(
+    orchestrator, api = await boot(
         config, project / "workflow-controller-config.yaml", settings_dir=settings, hook_port=0
     )
+    return orchestrator, api, fake, runner, plan
+
+
+async def _shutdown_console(orchestrator: Any, runner: Any) -> None:
+    await orchestrator.shutdown()
+    await runner.cleanup()
+
+
+async def _run_session(
+    orchestrator: Any,
+    project: Any,
+    *,
+    name: str = "worker",
+    max_iterations: int,
+    evaluator: str | None = None,
+    stages: list[dict[str, Any]] | None = None,
+) -> tuple[str | None, list[Event]]:
+    """Start one worker session and wait until it stops running; returns its stop reason and events."""
     stopped = asyncio.Event()
 
     async def note_outcome(event: Event) -> None:
@@ -181,7 +201,7 @@ async def _run_worker(
     orchestrator.bus.observe_awaited(EventType.SESSION_OUTCOME, note_outcome)
     try:
         session_config = SessionConfig(
-            name="worker",
+            name=name,
             role="worker",
             cwd=str(project),
             runtime="scripted",
@@ -196,12 +216,36 @@ async def _run_worker(
         # loop_status flips before the outcome is emitted: wait for the outcome itself
         await asyncio.wait_for(stopped.wait(), timeout=30)
         events = await orchestrator.event_router.get_events(session.id)
-        stop_reason = session.stop_reason
+        return session.stop_reason, events
     finally:
         orchestrator.bus.detach_awaited_observer(EventType.SESSION_OUTCOME, note_outcome)
-        await orchestrator.shutdown()
-        await runner.cleanup()
-    return prompts, fake, stop_reason, events
+
+
+async def _run_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    *,
+    script: Script,
+    stages: list[dict[str, Any]] | None = None,
+    max_iterations: int,
+    evaluator: str | None = None,
+) -> tuple[list[str], FakeRuntime, str | None, list[Event]]:
+    """Boot the real kernel with the plugin enabled and run one worker session until it stops running."""
+    orchestrator, _api, fake, runner, plan = await _boot_console(
+        monkeypatch, tmp_path, staged=stages is not None
+    )
+    plan.script = script
+    try:
+        stop_reason, events = await _run_session(
+            orchestrator,
+            tmp_path / "project",
+            max_iterations=max_iterations,
+            evaluator=evaluator,
+            stages=stages,
+        )
+        return plan.prompts, fake, stop_reason, events
+    finally:
+        await _shutdown_console(orchestrator, runner)
 
 
 async def test_a_failure_makes_the_recall_the_next_user_prompt(
@@ -289,3 +333,39 @@ async def test_a_single_iteration_node_gets_the_recall_only_when_the_run_allows_
     assert prompts == [INITIAL_PROMPT, recall_feedback(CARD_TEXT)]
     assert stop_reason == "evaluator_complete"
     assert "step.before" in fake.kinds()
+
+
+async def test_saving_the_plugin_settings_in_the_console_takes_effect_without_a_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    orchestrator, api, fake, runner, plan = await _boot_console(monkeypatch, tmp_path)
+    try:
+        project = tmp_path / "project"
+        await _run_session(
+            project=project,
+            orchestrator=orchestrator,
+            name="before",
+            max_iterations=2,
+            evaluator="always_complete",
+        )
+        assert plan.prompts == [INITIAL_PROMPT, recall_feedback(CARD_TEXT)]
+
+        # what the console's settings page does: write the override file, sync it into the loaded plugin
+        saved = api.plugin.write_config("crowdmemory", {"arm": "off"}, None)
+        assert saved is not None and saved["ok"] is True
+
+        plan.prompts.clear()
+        asked = len(fake.sent("step.before"))
+        await _run_session(
+            project=project,
+            orchestrator=orchestrator,
+            name="after",
+            max_iterations=2,
+            evaluator="always_complete",
+        )
+        assert plan.prompts == [INITIAL_PROMPT]
+        assert len(fake.sent("step.before")) == asked
+        plugin = next(item for item in orchestrator.plugins if item.config.name == "crowdmemory")
+        assert plugin.config_view()["arm"] == "off"
+    finally:
+        await _shutdown_console(orchestrator, runner)

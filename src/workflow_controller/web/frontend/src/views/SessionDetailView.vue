@@ -25,6 +25,7 @@ import { useToast } from '../composables/useToast'
 import { useConfirm } from '../composables/useConfirm'
 import { deriveTopology } from '../composables/useTopology'
 import CheckpointPanel from '../plugins/agent_traceback/CheckpointPanel.vue'
+import RecallPanel from '../plugins/crowdmemory/RecallPanel.vue'
 import FileProvenanceView from './FileProvenanceView.vue'
 import type { SessionInfo, ClaudeEvent } from '../types/api'
 import type { RunRecord } from '../types/runs'
@@ -93,6 +94,7 @@ watch(session, (now, prev) => {
 // agent_traceback UI is plugin-owned; rendered only when the plugin is loaded.
 const tracebackLoaded = computed(() => pluginLoaded('agent_traceback'))
 const provenanceLoaded = computed(() => pluginLoaded('file_provenance'))
+const crowdMemoryLoaded = computed(() => pluginLoaded('crowdmemory'))
 const maxIterations = ref(10)
 watch(() => session.value?.max_iterations, (v) => { if (typeof v === 'number') maxIterations.value = v }, { immediate: true })
 
@@ -233,6 +235,7 @@ const sidebarTabsKey = computed(() => [
   breatherEnabled.value ? 'chain' : '',
   'config',
   tracebackLoaded.value ? 'checkpoints' : '',
+  crowdMemoryLoaded.value ? 'recall' : '',
   provenanceLoaded.value ? 'provenance' : '',
   pipelineEnabled.value ? 'pipeline' : '',
 ].join('|'))
@@ -1928,6 +1931,12 @@ function getInputPlaceholder(): string {
                 @checkpoints-update="cps => topoCheckpoints = cps"
                 @forks-update="fs => topoForkSessions = fs"
               />
+            </n-tab-pane>
+
+            <!-- Tab: 召回 (crowdmemory) — plugin-owned. What the plugin reported for this
+                 session and the cards it injected; hidden when the plugin isn't loaded. -->
+            <n-tab-pane v-if="crowdMemoryLoaded" name="recall" tab="召回">
+              <RecallPanel :session-id="sessionId" />
             </n-tab-pane>
 
             <n-tab-pane

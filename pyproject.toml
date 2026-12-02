@@ -46,6 +46,10 @@ dependencies = [
 # 与 kernel 包同指一处：kernel-only 安装与完整包安装都提供 CLI
 workflow-controller = "workflow_controller.__main__:main"
 
+[project.entry-points."workflow_controller.plugins"]
+# 经内核的 entry_points 通道被发现；包内 config.yaml 为默认配置（默认停用）
+crowdmemory = "workflow_controller.plugins.crowdmemory.plugin:CrowdMemoryPlugin"
+
 [dependency-groups]
 dev = [
     "import-linter>=2.13,<3",
@@ -74,6 +78,7 @@ namespaces = true
 
 [tool.setuptools.package-data]
 "workflow_controller.web" = ["frontend/dist/**/*"]
+"workflow_controller.plugins.crowdmemory" = ["config.yaml"]
 
 [tool.ruff]
 target-version = "py312"

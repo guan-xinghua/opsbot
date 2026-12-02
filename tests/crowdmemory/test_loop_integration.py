@@ -147,10 +147,11 @@ async def _run_worker(
     script: Script,
     stages: list[dict[str, Any]] | None = None,
     max_iterations: int,
+    evaluator: str | None = None,
 ) -> tuple[list[str], FakeRuntime, str | None, list[Event]]:
     """Boot the real kernel with the plugin enabled and run one worker session until it stops running."""
     project = tmp_path / "project"
-    project.mkdir()
+    project.mkdir(parents=True)
     fake, runner = await start_fake_runtime(tmp_path / "runtime")
     settings = tmp_path / "settings"
     _enable(settings, "crowdmemory", f"enabled: true\nendpoint: {fake.endpoint}\nproject: work\n")
@@ -185,7 +186,9 @@ async def _run_worker(
             cwd=str(project),
             runtime="scripted",
             initial_prompt=INITIAL_PROMPT,
-            loop=LoopConfig(max_iterations=max_iterations, question_detect=False),
+            loop=LoopConfig(
+                max_iterations=max_iterations, question_detect=False, evaluator=evaluator
+            ),
         )
         if stages is not None:
             session_config.stages = stages
@@ -257,3 +260,32 @@ async def test_in_a_staged_session_the_recall_takes_its_turn_after_the_structura
         "session.end",
     ]
     assert [item["payload"]["operation"] for item in fake.sent("goal.changed")] == ["complete"]
+
+
+async def test_a_single_iteration_node_gets_the_recall_only_when_the_run_allows_another_iteration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    # A graph node is one iteration with an always-complete evaluator (how the graph driver starts it).
+    prompts, fake, stop_reason, _events = await _run_worker(
+        monkeypatch,
+        tmp_path / "single",
+        script=_plain_script,
+        max_iterations=1,
+        evaluator="always_complete",
+    )
+    assert prompts == [INITIAL_PROMPT]
+    assert stop_reason == "evaluator_complete"
+    # the failure is still reported; no recall is asked for, since the worker could never read it
+    assert fake.kinds() == ["session.start", "tool.result", "goal.changed", "session.end"]
+
+    # the same node when the run allows one more iteration: the recall is the second prompt
+    prompts, fake, stop_reason, _events = await _run_worker(
+        monkeypatch,
+        tmp_path / "second",
+        script=_plain_script,
+        max_iterations=2,
+        evaluator="always_complete",
+    )
+    assert prompts == [INITIAL_PROMPT, recall_feedback(CARD_TEXT)]
+    assert stop_reason == "evaluator_complete"
+    assert "step.before" in fake.kinds()

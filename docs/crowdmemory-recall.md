@@ -143,6 +143,7 @@ timeout_seconds: 2.0    # 单次 Runtime 调用超时
 ## 10. 已知限制与后续
 
 - **卡片有一半的概率不推送，这是 Runtime 的设计**。`trust == "trial"` 的记录处于在线试验中：每个（卡片、任务、触发点）以中心声明的比率（默认 0.5）被扣留，“never shown, logged with the same trigger and score”，Runtime 记一张 `withheld` 回执，中心据此比较推送组与扣留组的成功率（FR-42 ①）。当前卡库 36 张全是 trial，所以同一个失败在一个会话里命中、在另一个会话里被扣留是正常现象；卡级对照由 Runtime 自己完成，`arm: "off"` 是会话级的另一层对照。想让卡片必推，要中心在记录的 gate 里声明 `withhold_rate: 0` 或把信任档升出 trial，Runtime 侧没有开关。
+- **graph 工作流的 agent 节点默认只跑一轮**（`max_iterations=1`、评估器 always_complete）。循环引擎会拒绝最后一轮上的 block，召回文本到不了 worker；插件在这种会话里不去向 Runtime 要卡片（否则 Runtime 会记下一次并没有发生的推送），只在“召回”tab 留一条 `no_next_iteration`。想让节点里的召回落地，启动工作流时把运行配置 `max_iterations` 设为 2：没有召回的节点仍在一轮后正常完成。
 - **session_start 推送未实现**。axcor v0.2.2 没有“首轮 query 之前、带 session 身份”的异步钩子：`prompt_prefix` 在 `pool.create` 之前调用，此时 session 还不存在。需要内核补一个可拦截的会话启动事件后才能干净实现。
 - **上传需要预先开好的代际分支**。Runtime 只往 raw 仓上已存在的 `refs/heads/g<N>/host/<host_id>` 追加，自己从不建分支；分支不存在时 outbox 一直 pending（同步报告里是 `generation_branch_missing`）。serve-dev 模式没有启动时的 outbox flush，上传由 L1 同步线程按 `interval_seconds` 周期执行。
 - **循环模板会转义初始 prompt**（上游问题，与本插件无关）：`<operator_name>` 会变成 `&lt;operator_name&gt;`，reviewer 反馈里的代码同理。

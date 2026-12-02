@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -36,8 +37,6 @@ from tests.crowdmemory.conftest import (
 )
 
 if TYPE_CHECKING:
-    from types import SimpleNamespace
-
     from tests.crowdmemory.conftest import FakeRuntime
 
 FAILED_BUILD = "make: *** [Makefile:120: all] Error 2"
@@ -121,6 +120,27 @@ async def test_the_recall_reaches_the_worker_verbatim_through_the_loops_template
     assert rendered == recall_feedback(text)
     assert "&amp;" not in rendered
     assert 'cmake -DFLAG="-O2" .. 2>&1 && diff a<b' in rendered
+
+
+async def test_a_session_that_cannot_run_another_iteration_is_not_asked_for_a_card(
+    harness: SimpleNamespace,
+) -> None:
+    runtime: FakeRuntime = harness.runtime
+    runtime.answer("step.before", recall())
+    # The loop turns down a boundary block on a session's last iteration, so a recall there would never
+    # reach the worker — and the Runtime must not record a push that did not happen. Graph nodes run one.
+    harness.worker.config.loop = SimpleNamespace(max_iterations=1)
+
+    await _failed_build(harness)
+    verdict = await boundary(harness.bus, harness.worker, 1)
+
+    assert verdict is None
+    assert runtime.kinds() == ["session.start", "tool.result"]
+    view = harness.plugin.session_view("s1")
+    assert view is not None
+    assert [(error["where"], error["code"]) for error in view["errors"]] == [
+        ("recall", "no_next_iteration")
+    ]
 
 
 async def test_a_failure_the_worker_recovered_from_brings_no_card(harness: SimpleNamespace) -> None:

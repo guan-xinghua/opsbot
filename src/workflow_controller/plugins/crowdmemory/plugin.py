@@ -240,6 +240,17 @@ class CrowdMemoryPlugin(Plugin):
             state.roll()
             if failure is None or not reachable or not self.settings.inject:
                 return None
+            limit = self._iteration_limit(session)
+            if iteration >= limit:
+                # The loop turns down a boundary block on its last iteration, so a recall here would never
+                # reach the worker — while the Runtime would still record it as pushed. Graph nodes run a
+                # single iteration unless the run allows one more.
+                state.note_error(
+                    "recall",
+                    "no_next_iteration",
+                    f"会话最多跑 {limit} 轮，已是最后一轮：召回没有可注入的下一轮",
+                )
+                return None
             inject = await self._recall_after_failure(state, session, iteration + 1)
             if inject is None:
                 return None
@@ -494,6 +505,12 @@ class CrowdMemoryPlugin(Plugin):
             metadata.pop(METADATA_KEY, None)
 
     # ---- session bookkeeping ----
+
+    @staticmethod
+    def _iteration_limit(session: Any) -> int:
+        """How many iterations the loop lets this session run (its ``max_iterations``; 10 when unset)."""
+        loop = getattr(getattr(session, "config", None), "loop", None)
+        return int(getattr(loop, "max_iterations", None) or 10)
 
     def _worker(self, session_id: str) -> Any | None:
         """The session an event belongs to, when this plugin tracks it (a worker, with a Runtime to talk to)."""

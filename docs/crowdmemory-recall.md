@@ -110,6 +110,8 @@ Runtime 侧的 `pending_failure` 与之天然一致：每次失败覆盖前一�
 
 设置页里每个配置项下方的说明由插件的 `config_hints()` 提供，经控制台的插件配置接口（`GET /api/v1/plugins/{name}/config` 的 `hints`）带到页面；插件列表里的显示名“经验召回”和用途说明在 `web/frontend/src/components/SettingsModal.vue` 的内置插件表里。新增配置项时要同步加说明，有测试盯着两者一致。
 
+设置页的“测试连接”用表单里当前的值（不必先保存）检查配置：地址文件是否找到且可信、能否连上记忆服务、令牌是否被接受、卡库是否已同步、待上传的数量，逐项显示结果。接口是控制台通用的（`POST /api/v1/plugins/{name}/check`），插件实现 `check_config(fields)` 即可在设置页得到这个按钮；检查不会保存任何值。
+
 ```yaml
 enabled: false          # 默认关闭；不开即零影响
 endpoint: ""            # Runtime 的 endpoint.json 路径（或其所在目录）；空 = 不接入

@@ -99,7 +99,7 @@
 | GET | `/api/v1/sessions/{session_id}/upload-progress/{task_id}` | — |
 | GET | `/api/v1/sessions/{session_id}/chain` | — |
 
-## Internal API — 内核/控制台内部装配面，不对消费者承诺（9 条）
+## Internal API — 内核/控制台内部装配面，不对消费者承诺（10 条）
 
 | 方法 | 路径 | 登记状态码 |
 |---|---|---|
@@ -110,6 +110,7 @@
 | PUT | `/api/v1/plugins/{name}/config` | — |
 | GET | `/api/v1/plugins/breather/builtin-instructions/{kind}` | 404 |
 | POST | `/api/v1/plugins/breather/template` | 400 |
+| POST | `/api/v1/plugins/{name}/check` | 404 |
 | POST | `/api/v1/sessions/{session_id}/cancel-handoff` | — |
 | GET | `/api/v1/sessions/{session_id}/watchdog/alerts` | — |
 

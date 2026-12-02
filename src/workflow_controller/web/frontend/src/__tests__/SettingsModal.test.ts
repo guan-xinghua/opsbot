@@ -1033,5 +1033,71 @@ describe('SettingsModal 插件配置说明', () => {
     const values = Array.from(document.body.querySelectorAll<HTMLInputElement>('input')).map(input => input.value)
     expect(values).toContain('true')
     expect(values).toContain('/data1/guanxinghua/runtime/endpoint.json')
+    // 接口没有声明可检查：不显示「测试连接」
+    expect(findButton('测试连接')).toBeUndefined()
+  })
+
+  it('可检查的插件有「测试连接」：用表单当前的值发起检查、逐项显示结果，改值后结果清空', async () => {
+    mockPlugins.value = [
+      { name: 'crowdmemory', version: '1.1.0', enabled: true, path: '', extra: null, manifest: [] },
+    ]
+    mockInitialSection.value = '插件'
+    const checkRequests: unknown[] = []
+    const savedRequests: string[] = []
+    const defaultFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/v1/plugins/crowdmemory/config' && init?.method === 'PUT') savedRequests.push(url)
+      if (url === '/api/v1/plugins/crowdmemory/config') {
+        return jsonResponse({
+          name: 'crowdmemory', version: '1.1.0', enabled: true, path: '', checkable: true,
+          fields: { endpoint: '/data1/guanxinghua/runtime/endpoint.json', inject: false }, hints: {},
+        })
+      }
+      if (url === '/api/v1/plugins/crowdmemory/check' && init?.method === 'POST') {
+        checkRequests.push(JSON.parse(String(init.body)))
+        return jsonResponse({
+          ok: false,
+          lines: [
+            { label: '连接', ok: true, text: '记忆服务可达，令牌被接受' },
+            { label: '卡库同步', ok: false, text: 'session-default：no_active_bundle' },
+          ],
+        })
+      }
+      return defaultFetch(input, init)
+    }))
+    const mounted = await mountSettings()
+    activeWrapper = mounted.wrapper
+    const leafTexts = () =>
+      Array.from(document.body.querySelectorAll('*'))
+        .filter(element => element.children.length === 0)
+        .map(element => element.textContent?.trim() ?? '')
+
+    findButton('配置')!.click()
+    await flushPromises()
+    expect(findButton('测试连接')).toBeTruthy()
+    expect(checkRequests).toEqual([]) // 点之前不发检查
+
+    findButton('测试连接')!.click()
+    await flushPromises()
+
+    // 检查用的是表单里当前的值（包括没保存的），并且不触发保存
+    expect(checkRequests).toEqual([
+      { fields: { endpoint: '/data1/guanxinghua/runtime/endpoint.json', inject: false } },
+    ])
+    expect(savedRequests).toEqual([])
+    const shown = leafTexts()
+    expect(shown).toContain('✓')
+    expect(shown).toContain('记忆服务可达，令牌被接受')
+    expect(shown).toContain('✗')
+    expect(shown).toContain('session-default：no_active_bundle')
+
+    // 改了任何一项，过期的检查结果就不再显示
+    const endpointInput = Array.from(document.body.querySelectorAll<HTMLInputElement>('input'))
+      .find(input => input.value === '/data1/guanxinghua/runtime/endpoint.json')!
+    endpointInput.value = '/tmp/another-runtime/endpoint.json'
+    await endpointInput.dispatchEvent(new Event('input'))
+    await flushPromises()
+    expect(leafTexts()).not.toContain('记忆服务可达，令牌被接受')
   })
 })

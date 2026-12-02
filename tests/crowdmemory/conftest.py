@@ -33,12 +33,18 @@ UNBOUND: tuple[int, dict[str, Any]] = (
 
 
 class FakeRuntime:
-    """Records what the plugin posts; each kind answers from its scripted replies, the last one repeating."""
+    """Records what the plugin posts; each kind answers from its scripted replies, the last one repeating.
+
+    ``expected_token`` and ``status_delay`` exist for the settings page's connection check: with the
+    first set, a request carrying another token is refused; the second makes the status routes slow.
+    """
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.script: dict[str, list[tuple[int, dict[str, Any]]]] = {}
         self.endpoint: Path | None = None
+        self.expected_token: str | None = None
+        self.status_delay: float = 0.0
 
     def answer(self, kind: str, *replies: tuple[int, dict[str, Any]]) -> None:
         self.script[kind] = list(replies)
@@ -83,6 +89,19 @@ def _app(runtime: FakeRuntime) -> web.Application:
         return web.json_response(body, status=status)
 
     async def ingress_status(request: web.Request) -> web.Response:
+        if runtime.status_delay:
+            await asyncio.sleep(runtime.status_delay)
+        if (
+            runtime.expected_token is not None
+            and request.headers.get("X-CrowdMemory-Adapter-Token") != runtime.expected_token
+        ):
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": {"code": "unauthorized", "message": "adapter_token_invalid"},
+                },
+                status=401,
+            )
         return web.json_response({"ok": True, "result": {"sessions": {"active": 2}}})
 
     async def runtime_status(request: web.Request) -> web.Response:
@@ -130,6 +149,27 @@ async def start_fake_runtime(directory: Path) -> tuple[FakeRuntime, web.AppRunne
     endpoint.chmod(0o600)
     fake.endpoint = endpoint
     return fake, runner
+
+
+def write_endpoint(directory: Path, socket_name: str, *, token: str = TOKEN) -> Path:
+    """A trusted endpoint.json naming the given socket; nothing has to listen on it."""
+    directory.mkdir(parents=True, exist_ok=True)
+    token_file = directory / "adapter-token"
+    token_file.write_text(token + "\n", encoding="utf-8")
+    token_file.chmod(0o600)
+    endpoint = directory / "endpoint.json"
+    endpoint.write_text(
+        json.dumps(
+            {
+                "socket_path": str(directory / socket_name),
+                "token_file": "adapter-token",
+                "protocol_major": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    endpoint.chmod(0o600)
+    return endpoint
 
 
 @pytest.fixture

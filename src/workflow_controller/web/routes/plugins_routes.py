@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from pathlib import Path
 from typing import Any
@@ -69,31 +70,39 @@ async def install_plugin(body: dict[str, Any], request: Request) -> dict[str, An
     return get_core_api(request).plugin.install(source_dir)
 
 
-def _config_hints(request: Request, name: str) -> dict[str, str]:
-    """插件类为它的配置项提供的说明（``config_hints``），给设置页显示；没有则给空表。"""
+def _plugin_class(request: Request, name: str) -> Any:
+    """插件发现面里该名字的插件类；控制台没有装配 orchestrator 或没发现该插件时为 None。"""
     orchestrator = getattr(request.app.state, "orchestrator", None)
     discover = getattr(orchestrator, "discover_plugins", None)
     if not callable(discover):
-        return {}
+        return None
     for cfg, _cfg_path, plugin_cls in discover():
-        if cfg.name != name:
-            continue
-        hints = getattr(plugin_cls, "config_hints", None)
-        if not callable(hints):
-            break
-        try:
-            value = hints()
-        except Exception:
-            log.warning("plugin '%s' config_hints() raised; showing no hints", name, exc_info=True)
-            break
-        if isinstance(value, dict):
-            return {
-                str(key): str(text)
-                for key, text in value.items()
-                if str(key).strip() and str(text).strip()
-            }
-        break
-    return {}
+        if cfg.name == name:
+            return plugin_cls
+    return None
+
+
+def _config_hints(request: Request, name: str) -> dict[str, str]:
+    """插件类为它的配置项提供的说明（``config_hints``），给设置页显示；没有则给空表。"""
+    plugin_cls = _plugin_class(request, name)
+    hints = getattr(plugin_cls, "config_hints", None)
+    if not callable(hints):
+        return {}
+    try:
+        value = hints()
+    except Exception:
+        log.warning("plugin '%s' config_hints() raised; showing no hints", name, exc_info=True)
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): str(text) for key, text in value.items() if str(key).strip() and str(text).strip()
+    }
+
+
+def _has_config_check(request: Request, name: str) -> bool:
+    """插件类是否提供配置检查（``check_config``），设置页据此显示“测试连接”。"""
+    return callable(getattr(_plugin_class(request, name), "check_config", None))
 
 
 @router.get("/plugins/{name}/config")
@@ -104,8 +113,50 @@ async def get_plugin_config(name: str, request: Request) -> dict[str, Any]:
         return {"error": "discovery failed"}
     if cfg_data is None:
         return {"error": "plugin not found"}
-    # 配置项说明是控制台的增量字段：内核只给键值，说明由插件类提供
-    return {**cfg_data, "hints": _config_hints(request, name)}
+    # 配置项说明与可检查标记是控制台的增量字段：内核只给键值，两者由插件类提供
+    return {
+        **cfg_data,
+        "hints": _config_hints(request, name),
+        "checkable": _has_config_check(request, name),
+    }
+
+
+@router.post("/plugins/{name}/check")
+async def check_plugin_config(name: str, body: dict[str, Any], request: Request) -> dict[str, Any]:
+    """用设置页里当前的值检查插件配置（不保存）：调插件类的 ``check_config``，回逐项结果。"""
+    check = getattr(_plugin_class(request, name), "check_config", None)
+    if not callable(check):
+        raise HTTPException(status_code=404, detail="该插件没有配置检查")
+    try:
+        result = check(body.get("fields") or {})
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:
+        # 检查本身出错也要给设置页一个能显示的结论，而不是 500
+        log.warning("plugin '%s' check_config() raised", name, exc_info=True)
+        result = {
+            "ok": False,
+            "lines": [{"label": "检查", "ok": False, "text": f"检查没有完成：{exc}"}],
+        }
+    lines = result.get("lines") if isinstance(result, dict) else None
+    if not isinstance(lines, list):
+        result = {
+            "ok": False,
+            "lines": [{"label": "检查", "ok": False, "text": "插件没有返回检查结果"}],
+        }
+        lines = result["lines"]
+    return {
+        "ok": bool(result.get("ok")),
+        "lines": [
+            {
+                "label": str(line.get("label", "")),
+                "ok": bool(line.get("ok")),
+                "text": str(line.get("text", "")),
+            }
+            for line in lines
+            if isinstance(line, dict)
+        ],
+    }
 
 
 @router.put("/plugins/{name}/config")

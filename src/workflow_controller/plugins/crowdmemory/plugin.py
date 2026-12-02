@@ -40,7 +40,7 @@ from .bridge import (
     recall_feedback,
     undigested_failure,
 )
-from .client import IngressClient, Reply
+from .client import EndpointError, IngressClient, Reply, load_endpoint
 from .router import build_router
 from .tools import ToolObservation, from_normalized_messages, from_tool_call
 
@@ -132,6 +132,36 @@ def _saved_binding(session: Any) -> dict[str, Any] | None:
     return None
 
 
+_CHECK_REASONS = {
+    "endpoint_untrusted": "地址文件不可信（{message}）",
+    "endpoint_unavailable": "找不到或读不了地址文件（{message}）：记忆服务可能没有启动，或路径不对",
+    "protocol_incompatible": "协议版本不匹配（{message}）",
+    "token_untrusted": "令牌文件不可信（{message}）",
+    "token_unavailable": "读不了令牌文件（{message}）",
+    "transport_error": "连不上记忆服务（{message}）：它可能刚退出，或 socket 路径不对",
+    "unauthorized": "令牌不被接受：地址文件指向的令牌与记忆服务自己的不一致",
+    "forbidden": "记忆服务拒绝了连接：它只接受同一用户的连接",
+    "runtime_down": "刚刚连不上，暂停尝试中：稍等十几秒再试",
+}
+_CheckLine = tuple[str, bool, str]
+
+
+def _check_reason(reply: Reply, timeout: float) -> str:
+    """Why a call to the Runtime failed, in words the person at the settings page can act on."""
+    if reply.code == "timeout":
+        return f"记忆服务在 {timeout:g} 秒内没有应答"
+    template = _CHECK_REASONS.get(reply.code, "{code}（{message}）")
+    return template.format(code=reply.code, message=reply.message)
+
+
+def _check_result(lines: list[_CheckLine]) -> dict[str, Any]:
+    """The shape the settings page shows: one verdict, and the lines that led to it."""
+    return {
+        "ok": all(ok for _label, ok, _text in lines),
+        "lines": [{"label": label, "ok": ok, "text": text} for label, ok, text in lines],
+    }
+
+
 class CrowdMemoryPlugin(Plugin):
     """Reports worker sessions to a CrowdMemory Runtime and injects the cards that match a failure."""
 
@@ -160,6 +190,79 @@ class CrowdMemoryPlugin(Plugin):
             "inject": "命中经验卡时是否注入给 worker。false 是对照组：只上报失败与结局，不推送卡片。",
             "timeout_seconds": "单次调用记忆服务的超时（秒）；超时按这次没有召回处理，不影响会话。",
         }
+
+    @classmethod
+    async def check_config(cls, fields: dict[str, Any]) -> dict[str, Any]:
+        """Try settings as typed on the settings page (they need not be saved) against the Runtime."""
+        lines: list[_CheckLine] = []
+        project = str(fields.get("project") or "").strip()
+        lines.append(
+            ("project", bool(project), f"会话归属项目 {project}" if project else "不能为空")
+        )
+        settings = BridgeSettings.from_extra(fields)
+        lines.append(
+            (
+                "工作方式",
+                True,
+                "命中卡片时注入给 worker" if settings.inject else "对照组：只上报，不推送卡片",
+            )
+        )
+        if settings.endpoint is None:
+            lines.append(("endpoint", False, "未填写：插件不会接入记忆服务"))
+            return _check_result(lines)
+        try:
+            endpoint = load_endpoint(settings.endpoint)
+        except EndpointError as exc:
+            lines.append(
+                (
+                    "endpoint",
+                    False,
+                    _check_reason(
+                        Reply(False, code=exc.code, message=exc.message), settings.timeout
+                    ),
+                )
+            )
+            return _check_result(lines)
+        where = f"socket {endpoint.socket_path}"
+        lines.append(
+            (
+                "endpoint",
+                True,
+                f"地址文件可用（{where}）"
+                if endpoint.tcp is None
+                else f"地址文件可用（回环端口 {endpoint.tcp[1]}）",
+            )
+        )
+        client = IngressClient(settings.endpoint, ADAPTER_ID, timeout=settings.timeout)
+        try:
+            ingress = await client.ingress_status()
+            if not ingress.ok:
+                lines.append(("连接", False, _check_reason(ingress, settings.timeout)))
+                return _check_result(lines)
+            lines.append(("连接", True, "记忆服务可达，令牌被接受"))
+            status = await client.runtime_status()
+        finally:
+            await client.close()
+        if not status.ok:
+            lines.append(("卡库同步", False, _check_reason(status, settings.timeout)))
+            return _check_result(lines)
+        lines.append(("身份", True, f"记忆服务的身份是 {status.result.get('host_id') or '未知'}"))
+        sync = status.result.get("release_sync")
+        for group, item in sync.items() if isinstance(sync, dict) else []:
+            state = item.get("status") if isinstance(item, dict) else None
+            lines.append(
+                (
+                    "卡库同步",
+                    state == "activated",
+                    f"{group}：{state}" + ("，可以召回" if state == "activated" else ""),
+                )
+            )
+        if not sync:
+            lines.append(("卡库同步", False, "记忆服务没有配置卡库来源"))
+        outbox = status.result.get("outbox") or {}
+        lines.append(("待上传", True, f"{outbox.get('pending', 0)} 份记录等待上传"))
+
+        return _check_result(lines)
 
     def apply_config(self) -> None:
         """Take effect when the console saves this plugin's settings: the kernel calls it after every save."""

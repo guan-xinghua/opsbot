@@ -254,7 +254,16 @@ async function installPlugin() {
 
 // ── 插件配置：行内展开编辑（不离开设置弹窗）──────────────────────
 const expandedPlugin = ref<string | null>(null)
-const pluginConfigs = ref<Record<string, { fields: Record<string, any>, hints: Record<string, string>, error: string }>>({})
+type PluginCheckLine = { label: string; ok: boolean; text: string }
+type PluginConfig = {
+  fields: Record<string, any>
+  hints: Record<string, string>
+  checkable: boolean
+  check: { ok: boolean; lines: PluginCheckLine[] } | null
+  error: string
+}
+const pluginConfigs = ref<Record<string, PluginConfig>>({})
+const pluginChecking = ref<string | null>(null)
 const pluginConfigLoading = ref<string | null>(null)
 const pluginSaving = ref<string | null>(null)
 const templateUploadField = ref<string | null>(null)
@@ -358,12 +367,38 @@ async function loadPluginConfig(name: string) {
   try {
     const r = await fetch(`/api/v1/plugins/${encodeURIComponent(name)}/config`)
     const d = await r.json()
-    if (d.error) { pluginConfigs.value[name] = { fields: {}, hints: {}, error: d.error } }
-    else { pluginConfigs.value[name] = { fields: { ...d.fields }, hints: { ...(d.hints || {}) }, error: '' } }
+    if (d.error) { pluginConfigs.value[name] = { fields: {}, hints: {}, checkable: false, check: null, error: d.error } }
+    else {
+      pluginConfigs.value[name] = {
+        fields: { ...d.fields }, hints: { ...(d.hints || {}) }, checkable: !!d.checkable, check: null, error: '',
+      }
+    }
   } catch (e: any) {
-    pluginConfigs.value[name] = { fields: {}, hints: {}, error: String(e) }
+    pluginConfigs.value[name] = { fields: {}, hints: {}, checkable: false, check: null, error: String(e) }
   }
   pluginConfigLoading.value = null
+}
+
+// 用表单里当前的值检查插件配置（不保存）：插件返回逐项结果，显示在按钮下方。
+async function checkPluginConfig(name: string) {
+  const cfg = pluginConfigs.value[name]
+  if (!cfg) return
+  pluginChecking.value = name
+  try {
+    const r = await fetch(`/api/v1/plugins/${encodeURIComponent(name)}/check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: cfg.fields }),
+    })
+    const d = await r.json()
+    cfg.check = r.ok && Array.isArray(d.lines)
+      ? { ok: !!d.ok, lines: d.lines }
+      : { ok: false, lines: [{ label: '检查', ok: false, text: d.detail || d.error || `HTTP ${r.status}` }] }
+  } catch (e: any) {
+    cfg.check = { ok: false, lines: [{ label: '检查', ok: false, text: String(e) }] }
+  } finally {
+    pluginChecking.value = null
+  }
 }
 
 async function savePluginConfig(name: string) {
@@ -1298,7 +1333,7 @@ function onDirSelected(path: string) {
                   <n-form-item v-for="key in pluginFieldKeys(p.name)" :key="key" :label="p.name==='breather' ? (templateFields[key]?.label || breatherFieldLabels[key] || key) : key" :show-feedback="false">
                     <n-flex vertical style="width:100%" :size="4">
                       <n-flex :size="8" style="width:100%">
-                        <n-input :value="fieldValue(pluginConfigs[p.name].fields[key])" :placeholder="templateFields[key] ? '填写路径或选择文档' : String(key)" style="flex:1" @update:value="(value) => { pluginConfigs[p.name].fields[key] = value; if (p.name==='breather' && templateFields[key]) clearPendingTemplate(key) }" />
+                        <n-input :value="fieldValue(pluginConfigs[p.name].fields[key])" :placeholder="templateFields[key] ? '填写路径或选择文档' : String(key)" style="flex:1" @update:value="(value) => { pluginConfigs[p.name].fields[key] = value; pluginConfigs[p.name].check = null; if (p.name==='breather' && templateFields[key]) clearPendingTemplate(key) }" />
                         <n-button v-if="p.name==='breather' && templateFields[key]" size="small" @click="chooseTemplate(key)">选择文档</n-button>
                         <n-button v-if="p.name==='breather' && templateFields[key]" size="small" @click="downloadBuiltinInstructions(key)">下载内置指令</n-button>
                       </n-flex>
@@ -1308,8 +1343,17 @@ function onDirSelected(path: string) {
                       <n-text v-if="p.name==='breather' && templateFields[key]" depth="3" style="font-size:12px">{{ templateFields[key].projectHelp }}</n-text>
                     </n-flex>
                   </n-form-item>
-                  <n-flex :size="8">
+                  <n-flex :size="8" align="center">
                     <n-button size="small" type="primary" :disabled="pluginSaving===p.name" @click="savePluginConfig(p.name)">{{ pluginSaving===p.name ? '保存中...' : '保存' }}</n-button>
+                    <n-button v-if="pluginConfigs[p.name].checkable" size="small" :loading="pluginChecking===p.name" :disabled="pluginSaving===p.name" @click="checkPluginConfig(p.name)">测试连接</n-button>
+                  </n-flex>
+                  <!-- 检查结果：插件返回的逐项结论；改了任何一项后清空，避免显示过期结论 -->
+                  <n-flex v-if="pluginConfigs[p.name].check" vertical :size="4" style="margin-top:2px">
+                    <n-flex v-for="(line, index) in pluginConfigs[p.name].check!.lines" :key="index" :size="6" align="baseline" :wrap="false">
+                      <n-text style="font-size:12px;font-weight:600" :style="{ color: line.ok ? '#18a058' : '#d03056' }">{{ line.ok ? '✓' : '✗' }}</n-text>
+                      <n-text depth="2" style="font-size:12px;flex:none">{{ line.label }}</n-text>
+                      <n-text depth="3" style="font-size:12px">{{ line.text }}</n-text>
+                    </n-flex>
                   </n-flex>
                 </n-flex>
                 <n-empty v-else-if="pluginConfigs[p.name]" description="该插件没有可配置的选项" size="small" />

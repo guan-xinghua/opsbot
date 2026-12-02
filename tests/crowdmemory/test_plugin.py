@@ -30,9 +30,11 @@ from tests.crowdmemory.conftest import (
     outcome,
     plugin_context,
     recall,
+    start_fake_runtime,
     tool_call,
     unload,
     wire_plugin,
+    write_endpoint,
 )
 
 if TYPE_CHECKING:
@@ -489,6 +491,85 @@ async def test_a_subagent_failure_the_worker_fixed_afterwards_is_digested(
 
     assert verdict is None
     assert runtime.kinds() == ["session.start", "tool.result", "tool.result"]
+
+
+# ---- the connection check offered on the settings page ----
+
+TYPED: dict[str, Any] = {"endpoint": "", "project": "work", "inject": True, "timeout_seconds": 2.0}
+
+
+def _typed(endpoint: Any, **changes: Any) -> dict[str, Any]:
+    """What the settings form holds for this plugin, with the given values."""
+    return {**TYPED, "endpoint": str(endpoint), **changes}
+
+
+def _line(result: dict[str, Any], label: str) -> dict[str, Any]:
+    return next(line for line in result["lines"] if line["label"] == label)
+
+
+async def test_the_check_reports_a_reachable_runtime_and_its_synced_library(
+    harness: SimpleNamespace,
+) -> None:
+    result = await CrowdMemoryPlugin.check_config(_typed(harness.runtime.endpoint, inject=False))
+
+    assert result["ok"] is True
+    assert [line["label"] for line in result["lines"]] == [
+        "project",
+        "工作方式",
+        "endpoint",
+        "连接",
+        "身份",
+        "卡库同步",
+        "待上传",
+    ]
+    assert _line(result, "连接")["text"] == "记忆服务可达，令牌被接受"
+    assert "activated" in _line(result, "卡库同步")["text"]
+    assert "对照组" in _line(result, "工作方式")["text"]
+
+
+async def test_the_check_says_what_is_wrong_before_anything_is_sent(
+    harness: SimpleNamespace, tmp_path: Path
+) -> None:
+    empty = await CrowdMemoryPlugin.check_config(_typed("", project=""))
+    assert empty["ok"] is False
+    assert _line(empty, "project")["text"] == "不能为空"
+    assert _line(empty, "endpoint")["text"] == "未填写：插件不会接入记忆服务"
+
+    missing = await CrowdMemoryPlugin.check_config(_typed(tmp_path / "missing.json"))
+    assert missing["ok"] is False
+    assert "找不到或读不了地址文件" in _line(missing, "endpoint")["text"]
+
+    # a token other users could read is refused before the Runtime is contacted
+    (harness.runtime.endpoint.parent / "adapter-token").chmod(0o644)
+    wide = await CrowdMemoryPlugin.check_config(_typed(harness.runtime.endpoint))
+    assert wide["ok"] is False
+    assert "令牌文件不可信" in _line(wide, "endpoint")["text"]
+    assert all(line["label"] not in ("连接", "卡库同步") for line in wide["lines"])
+
+
+async def test_the_check_tells_a_down_runtime_a_refused_token_and_a_slow_one_apart(
+    tmp_path: Path,
+) -> None:
+    down = await CrowdMemoryPlugin.check_config(
+        _typed(write_endpoint(tmp_path / "gone", "nobody.sock"))
+    )
+    assert _line(down, "endpoint")["ok"] is True
+    assert _line(down, "连接")["ok"] is False
+    assert "连不上记忆服务" in _line(down, "连接")["text"]
+
+    fake, runner = await start_fake_runtime(tmp_path / "refusing")
+    try:
+        fake.expected_token = TOKEN
+        (fake.endpoint.parent / "adapter-token").write_text("e" * 64 + "\n", encoding="utf-8")
+        refused = await CrowdMemoryPlugin.check_config(_typed(fake.endpoint))
+        assert "令牌不被接受" in _line(refused, "连接")["text"]
+
+        (fake.endpoint.parent / "adapter-token").write_text(TOKEN + "\n", encoding="utf-8")
+        fake.status_delay = 0.5
+        slow = await CrowdMemoryPlugin.check_config(_typed(fake.endpoint, timeout_seconds=0.1))
+        assert "在 0.1 秒内没有应答" in _line(slow, "连接")["text"]
+    finally:
+        await runner.cleanup()
 
 
 # ---- resilience ----

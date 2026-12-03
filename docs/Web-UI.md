@@ -482,7 +482,7 @@ Worker 运行时为 `Codex CLI` 时，Provider 测试先做 model catalog prefli
 | `file_provenance` | 变更溯源 | 记录会话中的文件变更，支持查看和导出审计证据。 |
 | `graph` | 图工作流 | 按 YAML 定义的任务依赖运行工作流，并展示节点进度。 |
 | `staged_pipeline` | 阶段门禁 | 按项目配置逐阶段推进，满足当前阶段的完成条件后才放行。 |
-| `crowdmemory` | 经验召回 | 工具失败命中历史经验卡时，把卡片作为下一轮输入送给 worker，并上报失败与结局。 |
+| `crowdmemory` | 经验召回 | 工具失败命中历史经验卡时把卡片送给 worker（失败后的下一步，或下一轮输入），上报失败与结局，并为 worker 自己修好的坑代写经验笔记。 |
 
 ---
 

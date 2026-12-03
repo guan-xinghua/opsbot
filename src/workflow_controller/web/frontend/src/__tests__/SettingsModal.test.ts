@@ -1019,7 +1019,9 @@ describe('SettingsModal 插件配置说明', () => {
 
     // 插件行：显示名与用途说明来自设置页的内置插件表
     expect(document.body.textContent).toContain('经验召回')
-    expect(document.body.textContent).toContain('工具失败命中历史经验卡时，把卡片作为下一轮输入送给 worker')
+    expect(document.body.textContent).toContain(
+      '工具失败命中历史经验卡时把卡片送给 worker（失败后的下一步，或下一轮输入）',
+    )
     findButton('配置')!.click()
     await flushPromises()
 

@@ -1,12 +1,20 @@
-"""工具观察的归一化：主会话的 TOOL_CALL、子代理的归一化消息流。"""
+"""工具观察的归一化：主会话的 TOOL_CALL、子代理的归一化消息流、钩子报来的工具调用、被掩盖的失败。"""
 
 from __future__ import annotations
 
+import pytest
+
 from workflow_controller.plugins.crowdmemory.tools import (
     ToolObservation,
+    from_hook_call,
     from_normalized_messages,
     from_tool_call,
+    masked_exit,
 )
+
+from tests.crowdmemory.conftest import MASKED_TTK
+
+TRACEBACK = "Traceback (most recent call last):\nModuleNotFoundError: No module named 'numpy'\n"
 
 
 def test_tool_call_takes_its_command_from_the_earlier_tool_use() -> None:
@@ -60,7 +68,7 @@ def test_tool_call_without_a_tool_use_keeps_the_tail_of_a_long_error() -> None:
     assert observation.error_tail.endswith("tail")
 
 
-def test_normalized_stream_pairs_calls_with_results_and_trusts_only_is_error() -> None:
+def test_normalized_stream_pairs_calls_with_results_and_trusts_is_error() -> None:
     messages = [
         {"type": "tool_use", "name": "bash", "id": "c1", "input": {"command": "make"}},
         {"type": "tool_result", "tool_use_id": "c1", "content": "Error: x", "is_error": False},
@@ -115,3 +123,217 @@ def test_only_write_tools_name_a_file_the_runtime_will_take_as_written() -> None
     assert read.path is None
     assert not read.worth_forwarding()
     assert written.path == "y.h"
+
+
+# ---- a failure the shell's own exit status hid ----
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "expected"),
+    [
+        # a graph run's real command: the failing step wrote a log, the echo made the shell exit 0
+        (MASKED_TTK, "kernel exit=1\n", 1),
+        (MASKED_TTK.replace("kernel", "info"), "info exit=0\n", None),
+        ('make 2>&1 | tail -20; echo "[exit code: $?]"', "…\n[exit code: 2]\n", 2),
+        ("pytest -q; echo status=$?", "status=0", None),
+        ('cmd; rc=$?; echo "exit status: $rc"', "exit status: 7", 7),
+        ('cmd; echo "exit=$?" | tee out.txt', "exit=1", 1),
+        ('cmd; echo "a; exit=$?"', "a; exit=3", 3),
+        ('cmd\necho "rc: $?"', "rc: 9\n\n\n", 9),
+        # a status printed for each attempt of a loop that then succeeded is not a failure
+        (
+            'for i in 1 2 3; do cmd && break; echo "status: $?"; done; echo done',
+            "status: 1\nstatus: 0\ndone\n",
+            None,
+        ),
+        # looking at a failure (a log, an earlier traceback) is not failing
+        ("cat exit-codes.txt", "kernel => exit 1\n", None),
+        ("cat kernel.log", TRACEBACK, None),
+        ("python3 -c 'import numpy' 2>&1; echo ---", TRACEBACK + "---", None),
+        # the status is not the last line, or the line is not a status
+        ("cmd; echo rc=$?", "rc=1\nmore output\n", None),
+        ("cmd; echo " + "x" * 90 + " exit=$?", "x" * 90 + " exit=1", None),
+        ("cmd; echo exit=$?", "", None),
+        ("cmd; s=$?; echo done rc=$s ok", "done rc=4 ok", None),
+        ('name=foo; cmd; echo "exit=$name"', "exit=5", None),
+    ],
+    ids=[
+        "real-failure",
+        "real-success",
+        "native-form",
+        "zero-status",
+        "saved-then-echoed",
+        "piped-to-tee",
+        "separator-in-quotes",
+        "newline-separated",
+        "retry-loop",
+        "log-viewer",
+        "traceback-viewer",
+        "traceback-then-echo",
+        "not-last-line",
+        "label-too-long",
+        "no-output",
+        "text-after-status",
+        "not-a-status-variable",
+    ],
+)
+def test_a_status_the_agent_echoed_is_a_failure_only_when_the_command_prints_it_last(
+    command: str, output: str, expected: int | None
+) -> None:
+    assert masked_exit(command, output) == expected
+
+
+def test_a_tool_call_whose_output_prints_a_nonzero_status_is_a_failure() -> None:
+    data = {"tool_use_id": "t1", "name": "bash", "arg": MASKED_TTK, "is_error": False}
+    hidden = from_tool_call(
+        data, {"command": MASKED_TTK}, iteration=1, fallback_ref="event-1", output="kernel exit=1\n"
+    )
+    fine = from_tool_call(data, {"command": MASKED_TTK}, iteration=1, fallback_ref="event-1")
+
+    assert hidden is not None and fine is not None
+    assert (hidden.ok, hidden.exit_code, hidden.error_tail) == (False, 1, "kernel exit=1")
+    # without the output (a driver that carries none) the call is what the runtime says it is
+    assert (fine.ok, fine.exit_code, fine.error_tail) == (True, None, None)
+
+
+def test_a_subagent_result_that_prints_a_nonzero_status_is_a_failure() -> None:
+    observations = from_normalized_messages(
+        [
+            {"type": "tool_use", "name": "bash", "id": "c1", "input": {"command": MASKED_TTK}},
+            {
+                "type": "tool_result",
+                "tool_use_id": "c1",
+                "content": "kernel exit=1",
+                "is_error": False,
+            },
+        ],
+        source="subagent:developer",
+        iteration=2,
+        agent_key="ses_12345678",
+    )
+    assert [(item.ok, item.exit_code, item.call_id) for item in observations] == [(False, 1, "c1")]
+
+
+# ---- a tool call as the opencode-side hook reports it ----
+
+
+def test_a_hook_call_is_an_observation_with_its_exit_status() -> None:
+    failed = from_hook_call(
+        {
+            "session_id": "ses_root",
+            "native_session_id": "ses_child",
+            "subagent": True,
+            "call_id": "call_1",
+            "tool": "bash",
+            "args": {"command": "ls x"},
+            "exit": 2,
+            "output": "ls: cannot access 'x': No such file or directory\n",
+        },
+        iteration=3,
+    )
+    passed = from_hook_call(
+        {
+            "call_id": "call_2",
+            "tool": "bash",
+            "args": {"command": "ls"},
+            "exit": 0,
+            "output": "a\n",
+        },
+        iteration=3,
+    )
+    masked = from_hook_call(
+        {
+            "call_id": "call_3",
+            "tool": "bash",
+            "args": {"command": MASKED_TTK},
+            "exit": 0,
+            "output": "kernel exit=1",
+        },
+        iteration=3,
+    )
+
+    assert failed is not None and passed is not None and masked is not None
+    # the runtime's call id travels with the observation and never goes to the Runtime
+    assert (failed.call_id, passed.call_id, masked.call_id) == ("call_1", "call_2", "call_3")
+    assert "call_1" not in failed.payload()
+    assert (failed.call_ref, failed.ok, failed.exit_code, failed.source) == (
+        "h3:call_1",
+        False,
+        2,
+        "subagent:opencode",
+    )
+    assert failed.error_tail is not None and failed.error_tail.startswith("ls: cannot access")
+    assert (passed.ok, passed.exit_code, passed.source, passed.error_tail) == (
+        True,
+        0,
+        "main",
+        None,
+    )
+    assert (masked.ok, masked.exit_code, masked.error_tail) == (False, 1, "kernel exit=1")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"tool": "bash"}, {"call_id": "c"}],
+    ids=["no-call-id", "no-tool"],
+)
+def test_a_hook_call_without_a_tool_or_a_call_id_is_ignored(body: dict[str, object]) -> None:
+    assert from_hook_call(body, iteration=1) is None
+
+
+def test_a_file_under_the_workers_directory_is_reported_by_its_path_there() -> None:
+    root = "/work/op"
+    under = from_tool_call(
+        {"tool_use_id": "t1", "name": "write", "arg": "/work/op/src/a.cpp", "is_error": False},
+        {"file_path": "/work/op/src/a.cpp"},
+        iteration=1,
+        fallback_ref="e1",
+    )
+    elsewhere = from_tool_call(
+        {"tool_use_id": "t2", "name": "write", "arg": "/etc/a.cpp", "is_error": False},
+        {"file_path": "/etc/a.cpp"},
+        iteration=1,
+        fallback_ref="e1",
+    )
+
+    assert under is not None and elsewhere is not None
+    # with the worker's directory the file is named by its path there; without one it stays as it came
+    assert under.payload(root=root)["path"] == "src/a.cpp"
+    assert under.payload()["path"] == "/work/op/src/a.cpp"
+    assert elsewhere.payload(root=root)["path"] == "/etc/a.cpp"
+
+
+def test_an_edits_old_and_new_text_are_found_whatever_the_runtime_calls_them() -> None:
+    opencode = from_hook_call(
+        {
+            "call_id": "c1",
+            "tool": "edit",
+            "args": {"filePath": "a.cpp", "oldString": "1", "newString": "2"},
+            "exit": None,
+        },
+        iteration=1,
+    )
+    kernel = from_tool_call(
+        {"tool_use_id": "t1", "name": "edit", "arg": "a.cpp", "is_error": False},
+        {"file_path": "a.cpp", "old_str": "3", "new_str": "4"},
+        iteration=1,
+        fallback_ref="e1",
+    )
+    plain = from_tool_call(
+        {"tool_use_id": "t2", "name": "write", "arg": "b.cpp", "is_error": False},
+        {"file_path": "b.cpp", "content": "whole file"},
+        iteration=1,
+        fallback_ref="e1",
+    )
+
+    assert opencode is not None and kernel is not None and plain is not None
+    assert (opencode.path, opencode.edit_old, opencode.edit_new) == ("a.cpp", "1", "2")
+    assert (kernel.path, kernel.edit_old, kernel.edit_new) == ("a.cpp", "3", "4")
+    assert (plain.path, plain.edit_old, plain.edit_new) == ("b.cpp", None, None)
+    # the texts never travel to the Runtime as a tool result
+    assert plain.payload() == {
+        "tool_name": "write",
+        "ok": True,
+        "call_ref": "m1:t2",
+        "path": "b.cpp",
+    }

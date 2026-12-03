@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import re
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -10,26 +13,39 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import workflow_controller.plugins.crowdmemory.bridge as module_bridge
+import workflow_controller.plugins.crowdmemory.plugin as plugin_module
 from workflow_controller.config.settings import LoopConfig
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.plugin.registry import PluginRegistry
-from workflow_controller.plugins.crowdmemory.bridge import RECALL_LEAD, recall_feedback
-from workflow_controller.plugins.crowdmemory.plugin import BridgeSettings, CrowdMemoryPlugin
+from workflow_controller.plugins.crowdmemory.bridge import RECALL_LEAD, recall_feedback, step_recall
+from workflow_controller.plugins.crowdmemory.plugin import (
+    HOOK_FILE,
+    HOOK_PATH,
+    BridgeSettings,
+    CrowdMemoryPlugin,
+    hook_config_line,
+)
 from workflow_controller.plugins.crowdmemory.router import build_router
 from workflow_controller.session.events import Event, EventType
 
 from tests.crowdmemory.conftest import (
+    HOOK_CALL,
+    MASKED_TTK,
     OK,
     TOKEN,
     UNBOUND,
+    HookServer,
     Worker,
     _Store,
     boundary,
     make_plugin,
+    node_history,
     outcome,
     plugin_context,
     recall,
+    run_event_log,
     start_fake_runtime,
     tool_call,
     unload,
@@ -51,6 +67,8 @@ CAPABILITIES = [
     "goal_events",
     "step_injection",
 ]
+# a session that may have notes written for it says so when it starts
+NOTE_CAPABILITIES = ["note_tool", "local_evidence_facts"]
 
 
 async def _failed_build(harness: SimpleNamespace, iteration: int = 1, call_id: str = "t1") -> None:
@@ -81,7 +99,7 @@ async def test_a_failure_left_for_last_is_reported_and_matched_with_a_card(
     assert runtime.kinds() == ["session.start", "tool.result", "step.before"]
     start = runtime.sent("session.start")[0]["payload"]
     assert start["project"] == "work"
-    assert start["capabilities"] == CAPABILITIES
+    assert start["capabilities"] == [*CAPABILITIES, *NOTE_CAPABILITIES]
     assert start["workspace_root"] == harness.worker.config.cwd
     assert runtime.sent("tool.result")[0]["payload"] == {
         "session_handle": "ash_1",
@@ -91,7 +109,8 @@ async def test_a_failure_left_for_last_is_reported_and_matched_with_a_card(
         "command": "make",
         "error_tail": FAILED_BUILD,
     }
-    assert runtime.sent("step.before")[0]["payload"] == {"session_handle": "ash_1", "step": 2}
+    # every ask of a Runtime session is a new step, whichever iteration it happens in
+    assert runtime.sent("step.before")[0]["payload"] == {"session_handle": "ash_1", "step": 1}
     assert {request["body"]["session_ref"] for request in runtime.requests} == {"s1#1"}
     assert {request["token"] for request in runtime.requests} == {TOKEN}
 
@@ -211,7 +230,10 @@ async def test_the_control_arm_reports_but_never_asks_for_a_card(runtime: FakeRu
 
     assert verdict is None
     assert runtime.kinds() == ["session.start", "tool.result"]
-    assert "step_injection" not in runtime.sent("session.start")[0]["payload"]["capabilities"]
+    capabilities = runtime.sent("session.start")[0]["payload"]["capabilities"]
+    assert "step_injection" not in capabilities
+    # the control arm still writes notes: a fix the worker found on its own is worth keeping
+    assert NOTE_CAPABILITIES[0] in capabilities
 
 
 def test_every_setting_the_page_shows_has_a_hint(tmp_path: Path) -> None:
@@ -516,6 +538,7 @@ async def test_the_check_reports_a_reachable_runtime_and_its_synced_library(
     assert [line["label"] for line in result["lines"]] == [
         "project",
         "工作方式",
+        "步级召回",
         "endpoint",
         "连接",
         "身份",
@@ -525,6 +548,9 @@ async def test_the_check_reports_a_reachable_runtime_and_its_synced_library(
     assert _line(result, "连接")["text"] == "记忆服务可达，令牌被接受"
     assert "activated" in _line(result, "卡库同步")["text"]
     assert "对照组" in _line(result, "工作方式")["text"]
+    # the line that loads the step-recall hook names the shipped file and leaves the port to the console's
+    assert ".opencode/opencode.json" in _line(result, "步级召回")["text"]
+    assert HOOK_FILE.name in _line(result, "步级召回")["text"]
 
 
 async def test_the_check_says_what_is_wrong_before_anything_is_sent(
@@ -733,3 +759,796 @@ def test_the_views_refuse_what_they_cannot_show() -> None:
     assert unloaded.get(f"{prefix}/sessions/s1").status_code == 404
     # the plugin is loaded but never saw this session
     assert client_for(make_plugin({})).get(f"{prefix}/sessions/nobody").status_code == 404
+
+
+# ---- step recall: the opencode-side hook reports a failure the moment it happens ----
+
+CARD = "【群体记忆】pkg_inc 缺少 tiling_context.h：补齐安装列表"
+
+
+async def test_a_failure_the_hook_reports_is_forwarded_at_once_and_answered_with_the_card(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall())
+    executor = Worker("exec", role="executor", native="ses_root")
+    plugin, _ = wire_plugin(runtime, executor)
+
+    answer = await plugin.after_tool(dict(HOOK_CALL))
+
+    # what the hook puts in front of the model is the card inside the plugin's fence
+    assert answer == {
+        "inject": {
+            "text": step_recall(CARD),
+            "record_refs": ["problem-1183514018f3a4770ce6c605a1d2ea29"],
+        }
+    }
+    assert runtime.kinds() == ["session.start", "tool.result", "step.before"]
+    assert runtime.sent("tool.result")[0]["payload"] == {
+        "session_handle": "ash_1",
+        "tool_name": "bash",
+        "ok": False,
+        "call_ref": "h1:call_1",
+        "command": "make",
+        "exit_code": 2,
+        "error_tail": FAILED_BUILD,
+    }
+    assert runtime.sent("step.before")[0]["payload"] == {"session_handle": "ash_1", "step": 1}
+    view = plugin.session_view("exec")
+    assert view is not None
+    assert [(push["where"], push["step"]) for push in view["pushes"]] == [("step", 1)]
+    assert (plugin.totals["hook_calls"], plugin.totals["hook_failures"]) == (1, 1)
+    assert (
+        plugin.totals["recall_asked"],
+        plugin.totals["recall_hit"],
+        plugin.totals["recall_miss"],
+    ) == (1, 1, 0)
+
+
+async def test_the_kernels_own_event_of_a_call_the_hook_reported_is_not_reported_again(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall())
+    worker = Worker("s1", native="ses_root")
+    plugin, bus = wire_plugin(runtime, worker)
+    await plugin.after_tool(dict(HOOK_CALL))
+    # a moment later the kernel's event stream tells the same call, flagged by the runtime
+    await tool_call(bus, worker, 1, "prt_1", "bash", ok=False, command="make", error=FAILED_BUILD)
+
+    assert [item["payload"]["call_ref"] for item in runtime.sent("tool.result")] == ["h1:call_1"]
+
+    # the failure was the last thing the worker did: the boundary does not ask for the same card twice
+    assert await boundary(bus, worker, 1) is None
+    assert len(runtime.sent("step.before")) == 1
+    await outcome(bus, worker, "completed", "reviewer_complete")
+    assert runtime.kinds() == [
+        "session.start",
+        "tool.result",
+        "step.before",
+        "goal.changed",
+        "session.end",
+    ]
+    view = plugin.session_view("s1")
+    assert view is not None
+    assert [(item["call_ref"], item["status"]) for item in view["recent"]] == [
+        ("h1:call_1", "sent")
+    ]
+    assert view["counts"]["failed"] == 1
+
+
+async def test_a_subagent_result_the_hook_reported_is_not_repeated_when_the_subagent_stops(
+    runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A subagent's tool results reach the kernel only when the subagent ends — minutes after a failure in it.
+    # The hook reported that failure the moment it happened; the late stream must not report it again.
+    monkeypatch.setattr(module_bridge, "HOOKED_WINDOW_SECONDS", 0.0)
+    worker = Worker("s1", native="ses_root")
+    plugin, bus = wire_plugin(runtime, worker)
+    await plugin.after_tool({**HOOK_CALL, "subagent": True, "native_session_id": "ses_child"})
+
+    await bus.emit(
+        Event.create(
+            "s1",
+            1,
+            EventType.SUBAGENT_STOP,
+            {
+                "agent_id": "agent-1",
+                "agent_type": "developer",
+                "messages": [
+                    {
+                        "type": "tool_use",
+                        "name": "bash",
+                        "id": "call_1",
+                        "input": {"command": "make"},
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": FAILED_BUILD,
+                        "is_error": True,
+                    },
+                    {
+                        "type": "tool_use",
+                        "name": "bash",
+                        "id": "call_2",
+                        "input": {"command": "make tests"},
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_2",
+                        "content": FAILED_BUILD,
+                        "is_error": True,
+                    },
+                ],
+            },
+        )
+    )
+    await boundary(bus, worker, 1)
+    await outcome(bus, worker, "completed", "reviewer_complete")
+
+    # the failure the hook reported went out once; the subagent's other failure went out by the event stream
+    # (its round is 0: no main-session tool call has told the plugin which round it is)
+    assert [item["payload"]["call_ref"] for item in runtime.sent("tool.result")] == [
+        "h1:call_1",
+        "s0:agent-1:call_2",
+    ]
+    assert runtime.sent("tool.result")[0]["payload"]["exit_code"] == 2
+    await unload(plugin)
+
+
+async def test_a_hook_report_from_a_subagent_does_not_swallow_a_later_main_session_call(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, bus = wire_plugin(runtime, worker)
+    await plugin.after_tool({**HOOK_CALL, "subagent": True, "native_session_id": "ses_child"})
+
+    # the same command, run by the main session a moment later, is another call
+    await tool_call(bus, worker, 1, "prt_1", "bash", ok=False, command="make", error=FAILED_BUILD)
+    await boundary(bus, worker, 1)
+    await outcome(bus, worker, "completed", "reviewer_complete")
+
+    assert [item["payload"]["call_ref"] for item in runtime.sent("tool.result")] == [
+        "h1:call_1",
+        "m1:prt_1",
+    ]
+    await unload(plugin)
+
+
+async def test_the_control_arm_reports_the_hook_failure_but_never_asks_for_a_card(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker, inject=False)
+
+    assert await plugin.after_tool(dict(HOOK_CALL)) == {}
+
+    assert runtime.kinds() == ["session.start", "tool.result"]
+    capabilities = runtime.sent("session.start")[0]["payload"]["capabilities"]
+    assert "step_injection" not in capabilities
+    # the control arm still writes notes: a fix the worker found on its own is worth keeping
+    assert NOTE_CAPABILITIES[0] in capabilities
+    assert plugin.totals["recall_asked"] == 0
+
+
+async def test_a_hook_call_that_is_no_failure_or_of_an_unknown_session_changes_nothing(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker)
+
+    # a session of another console, a body that names no call, a call that went fine
+    assert await plugin.after_tool({**HOOK_CALL, "session_id": "ses_other"}) == {}
+    assert await plugin.after_tool({"tool": "bash"}) == {}
+    assert (
+        await plugin.after_tool({**HOOK_CALL, "exit": 0, "output": "make: nothing to be done"})
+        == {}
+    )
+
+    assert runtime.requests == []
+    assert plugin.totals["hook_calls"] == 3
+    # a callback for a session this plugin does not track is told apart from one that was no failure
+    assert (plugin.totals["hook_untracked"], plugin.totals["hook_failures"]) == (2, 0)
+    # the session's state exists (it is made on the first callback) but holds no failure
+    assert plugin.listing()[0]["failed"] == 0
+
+
+async def test_a_hook_failure_the_runtime_refused_is_left_to_the_kernels_event(
+    runtime: FakeRuntime,
+) -> None:
+    refused = (500, {"ok": False, "error": {"code": "schema_invalid", "message": "bad"}})
+    runtime.answer("tool.result", refused)
+    worker = Worker("s1", native="ses_root")
+    plugin, bus = wire_plugin(runtime, worker)
+    assert await plugin.after_tool(dict(HOOK_CALL)) == {}
+    assert plugin.totals["recall_asked"] == 0
+
+    await tool_call(bus, worker, 1, "prt_1", "bash", ok=False, command="make", error=FAILED_BUILD)
+    assert await boundary(bus, worker, 1) is None
+
+    # the hook's try, then the kernel's own event of the call: the runtime took neither
+    assert [item["payload"]["call_ref"] for item in runtime.sent("tool.result")] == [
+        "h1:call_1",
+        "m1:prt_1",
+    ]
+    view = plugin.session_view("s1")
+    assert view is not None
+    assert [(item["call_ref"], item["status"]) for item in view["recent"]] == [
+        ("m1:prt_1", "dropped")
+    ]
+
+
+class _Request:
+    """What the hook server hands a route: a JSON body, or one that is not JSON."""
+
+    def __init__(self, body: Any) -> None:
+        self._body = body
+
+    async def json(self) -> Any:
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+async def test_the_hook_route_is_registered_on_the_hook_server_and_answers_through_the_live_plugin(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall())
+    server = HookServer()
+    plugin, _ = wire_plugin(runtime, Worker("s1", native="ses_root"), hook_server=server)
+    assert list(server.routes) == [("POST", HOOK_PATH)]
+    route = server.routes[("POST", HOOK_PATH)]
+
+    response = await route(_Request(dict(HOOK_CALL)))
+    assert response.status == 200
+    assert json.loads(response.text)["inject"]["text"] == step_recall(CARD)
+    # a body that is not what the hook sends gets an empty object back, never an error
+    empty = await route(_Request(json.JSONDecodeError("no json", "{", 0)))
+    assert (empty.status, json.loads(empty.text)) == (200, {})
+
+    # the route stays on the server across a plugin reload: it answers through the instance that is live now
+    newer = make_plugin({"endpoint": str(runtime.endpoint)})
+    newer.install(plugin_context(Worker("s2", native="ses_2")))
+    plugin._ctx.services.find_plugin = lambda name: newer
+    await route(_Request({**HOOK_CALL, "session_id": "ses_2"}))
+    assert (plugin.totals["hook_calls"], newer.totals["hook_calls"]) == (1, 1)
+
+
+async def test_a_failure_the_shell_hid_behind_an_echo_is_seen_and_held_to_the_end(
+    runtime: FakeRuntime,
+) -> None:
+    # The tool call itself succeeded (the shell exited 0): only the agent's own echo of the status says the
+    # step failed. That is no pit by the Runtime's rule — it is reported when the session ends, and never recalled.
+    worker = Worker("s1")
+    plugin, bus = wire_plugin(runtime, worker)
+    runtime.answer("step.before", recall())
+    await tool_call(
+        bus, worker, 1, "t1", "bash", ok=True, command=MASKED_TTK, output="kernel exit=1\n"
+    )
+
+    assert await boundary(bus, worker, 1) is None
+    assert runtime.requests == []
+    view = plugin.session_view("s1")
+    assert view is not None
+    assert (view["failed"], view["held"], view["recent"][0]["status"]) == (1, 1, "held")
+
+    await outcome(bus, worker, "completed", "reviewer_complete")
+
+    assert runtime.kinds() == ["session.start", "tool.result", "goal.changed", "session.end"]
+    assert runtime.sent("tool.result")[0]["payload"] == {
+        "session_handle": "ash_1",
+        "tool_name": "bash",
+        "ok": False,
+        "call_ref": "m1:t1",
+        "command": MASKED_TTK,
+        "exit_code": 1,
+        "error_tail": "kernel exit=1",
+    }
+    assert "step.before" not in runtime.kinds()
+    await unload(plugin)
+
+
+async def test_a_command_that_echoes_a_zero_status_is_still_a_success(runtime: FakeRuntime) -> None:
+    worker = Worker("s1")
+    plugin, bus = wire_plugin(runtime, worker)
+    passed = MASKED_TTK.replace("kernel", "info")
+
+    await tool_call(bus, worker, 1, "t1", "bash", ok=True, command=passed, output="info exit=0\n")
+
+    assert await boundary(bus, worker, 1) is None
+    assert runtime.requests == []
+    await unload(plugin)
+
+
+async def test_the_status_view_names_the_hook_file_and_the_line_that_loads_it(
+    runtime: FakeRuntime,
+) -> None:
+    plugin, _ = wire_plugin(runtime, Worker("s1"), hook_server=HookServer())
+    status, _ = (route.endpoint for route in plugin.get_web_router().routes)
+
+    assert (await status())["step_hook"] == {
+        "file": str(HOOK_FILE),
+        "url": "http://localhost:18785",
+        "config": hook_config_line("http://localhost:18785"),
+    }
+    # a console started without its hook server has no address for the hook to call
+    bare, _ = wire_plugin(runtime, Worker("s2"))
+    assert bare.step_hook_view() == {"file": str(HOOK_FILE), "url": None, "config": None}
+
+
+# ---- the verdict of a graph node ----
+
+
+def _graph_executor(
+    runtime: FakeRuntime, tmp_path: Path, *, session_id: str = "exec"
+) -> tuple[Worker, Path, CrowdMemoryPlugin, Any]:
+    """An executor session of a graph run, with the run's event log the plugin reads node verdicts from."""
+    worker = Worker(session_id, role="executor", native="ses_exec")
+    worker.config.run_id = "run1"
+    log = run_event_log(tmp_path / "events.db")
+    plugin, bus = wire_plugin(runtime, worker, events_db=log)
+    return worker, log, plugin, bus
+
+
+async def _failed_build_of(bus: Any, worker: Worker) -> None:
+    await tool_call(bus, worker, 1, "t1", "bash", ok=False, command="make", error=FAILED_BUILD)
+
+
+async def _sealed(plugin: CrowdMemoryPlugin, session_id: str) -> dict[str, Any]:
+    """Wait until the plugin sealed the session's Runtime session; its view then."""
+    for _ in range(500):
+        view = plugin.session_view(session_id)
+        if view is not None and view["ended"]:
+            return view
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"the plugin did not seal {session_id}")
+
+
+def _poll_quickly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(plugin_module, "VERDICT_FIRST_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(plugin_module, "VERDICT_POLL_SECONDS", 0.01)
+
+
+@pytest.mark.parametrize(
+    ("node", "operation"), [("passed", "complete"), ("failed", "block"), ("skipped", None)]
+)
+async def test_a_graph_node_executor_is_sealed_with_the_nodes_verdict_not_its_own_exit(
+    runtime: FakeRuntime,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    node: str,
+    operation: str | None,
+) -> None:
+    _poll_quickly(monkeypatch)
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    node_history(log, worker, "running")
+    await _failed_build_of(bus, worker)
+    await outcome(bus, worker, "completed", "evaluator_complete")
+
+    # the executor stopped "complete", but its node is still being verified: nothing is sealed yet
+    assert "session.end" not in runtime.kinds()
+    assert plugin.listing()[0]["verdict"] == "pending"
+
+    node_history(log, worker, node)
+    view = await _sealed(plugin, "exec")
+
+    goals = runtime.sent("goal.changed")
+    assert [item["payload"]["operation"] for item in goals] == ([operation] if operation else [])
+    assert runtime.sent("session.end")[0]["payload"]["reason"] == f"node:{node}"
+    assert (view["verdict"], plugin.listing()[0]["verdict"]) == (node, node)
+    assert plugin.totals[f"verdict_{node}"] == 1
+
+
+async def test_a_verdict_the_event_log_already_holds_seals_the_session_at_once(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    await _failed_build_of(bus, worker)
+    node_history(log, worker, "running")
+    node_history(log, worker, "failed")
+
+    await outcome(bus, worker, "completed", "evaluator_complete")
+
+    assert runtime.kinds() == ["session.start", "tool.result", "goal.changed", "session.end"]
+    assert runtime.sent("goal.changed")[0]["payload"]["operation"] == "block"
+    assert plugin.listing()[0]["verdict"] == "failed"
+
+
+async def test_the_latest_verdict_counts_so_a_rejected_first_attempt_is_still_a_failure(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    # the engine records "failed" for the first attempt before it starts a second one with a new session
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    await _failed_build_of(bus, worker)
+    node_history(log, worker, "running")
+    node_history(log, worker, "failed")
+
+    await outcome(bus, worker, "completed", "evaluator_complete")
+
+    assert [item["payload"]["operation"] for item in runtime.sent("goal.changed")] == ["block"]
+    await unload(plugin)
+
+
+async def test_no_verdict_within_the_wait_seals_the_session_with_its_own_outcome(
+    runtime: FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _poll_quickly(monkeypatch)
+    monkeypatch.setattr(plugin_module, "VERDICT_WAIT_SECONDS", 0)
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    node_history(log, worker, "running")
+    await _failed_build_of(bus, worker)
+    await outcome(bus, worker, "completed", "evaluator_complete")
+
+    await _sealed(plugin, "exec")
+
+    assert runtime.sent("goal.changed")[0]["payload"]["operation"] == "complete"
+    assert runtime.sent("session.end")[0]["payload"]["reason"] == "completed:evaluator_complete"
+    assert plugin.totals["verdict_timeout"] == 1
+
+
+async def test_a_session_deleted_while_it_waits_for_a_verdict_is_forgotten(
+    runtime: FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _poll_quickly(monkeypatch)
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    node_history(log, worker, "running")
+    await _failed_build_of(bus, worker)
+    await outcome(bus, worker, "completed", "evaluator_complete")
+    assert plugin.listing()[0]["verdict"] == "pending"
+
+    await bus.emit(Event.create("exec", 0, "session_delete", {"session_id": "exec"}))
+    node_history(log, worker, "failed")
+    await asyncio.sleep(0.05)
+
+    assert plugin.sessions == {}
+    assert "session.end" not in runtime.kinds()
+
+
+async def test_a_session_that_stops_again_while_it_waits_keeps_a_single_wait(
+    runtime: FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _poll_quickly(monkeypatch)
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    node_history(log, worker, "running")
+    await _failed_build_of(bus, worker)
+    await outcome(bus, worker, "completed", "evaluator_complete")
+    first = plugin.sessions["exec"].verdict_timer
+    await outcome(bus, worker, "completed", "evaluator_complete")
+
+    second = plugin.sessions["exec"].verdict_timer
+    assert second is not None and second is not first
+    # the earlier wait is asked to stop and does so on its next turn
+    await asyncio.sleep(0.05)
+    assert first.cancelled()
+
+    node_history(log, worker, "passed")
+    await _sealed(plugin, "exec")
+    assert len(runtime.sent("session.end")) == 1
+
+
+async def test_an_executor_stopped_by_a_timeout_is_sealed_with_the_nodes_verdict(
+    runtime: FakeRuntime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the engine stops a member that overran the node's time budget, then fails the node: that failure is
+    # the goal's outcome, not the stop itself
+    monkeypatch.setattr(plugin_module, "VERDICT_FIRST_POLL_SECONDS", 0.2)
+    monkeypatch.setattr(plugin_module, "VERDICT_POLL_SECONDS", 0.2)
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    node_history(log, worker, "running")
+    await _failed_build_of(bus, worker)
+    await outcome(bus, worker, "stopped", "user_pause")
+
+    assert plugin.listing()[0]["verdict"] == "pending"
+    assert "session.end" not in runtime.kinds()
+
+    node_history(log, worker, "failed")
+    view = await _sealed(plugin, "exec")
+
+    assert [item["payload"]["operation"] for item in runtime.sent("goal.changed")] == ["block"]
+    assert runtime.sent("session.end")[0]["payload"]["reason"] == "node:failed"
+    assert view["verdict"] == "failed"
+    await unload(plugin)
+
+
+@pytest.mark.parametrize("broken", ["no-node", "no-log", "stopped"])
+async def test_a_session_the_event_log_holds_no_verdict_for_is_sealed_as_it_stops(
+    runtime: FakeRuntime, tmp_path: Path, broken: str
+) -> None:
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    await _failed_build_of(bus, worker)
+    kind = "stopped" if broken == "stopped" else "completed"
+    if broken == "no-log":
+        log.unlink()
+    await outcome(bus, worker, kind, "user_stop" if kind == "stopped" else "reviewer_complete")
+
+    goals = [item["payload"]["operation"] for item in runtime.sent("goal.changed")]
+    assert runtime.kinds()[-1] == "session.end"
+    # a run member that is no node's executor, or one nobody can look up, keeps its own outcome
+    assert goals == ([] if kind == "stopped" else ["complete"])
+    assert plugin.listing()[0]["ended"] is True
+
+
+async def test_a_graph_executor_that_never_reached_the_runtime_is_sealed_as_it_stops(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    worker, log, plugin, bus = _graph_executor(runtime, tmp_path)
+    node_history(log, worker, "running")
+
+    await outcome(bus, worker, "completed", "evaluator_complete")
+
+    assert runtime.requests == []
+    assert plugin.listing()[0]["ended"] is True
+
+
+# ---- notes: the pits the worker fixed itself, written down for the next one ----
+
+MAKE_ERROR = "make: *** [Makefile:120: all] Error 2"
+
+
+def _hook_failure(
+    command: str, error: str, call_id: str = "call_f", **changes: Any
+) -> dict[str, Any]:
+    """A hook callback for a bash command that failed."""
+    return {
+        "session_id": "ses_root",
+        "native_session_id": "ses_root",
+        "subagent": False,
+        "call_id": call_id,
+        "tool": "bash",
+        "args": {"command": command},
+        "exit": 2,
+        "output": error + "\n",
+        "error": None,
+        **changes,
+    }
+
+
+def _hook_success(call_id: str, **fields: Any) -> dict[str, Any]:
+    """A hook callback for a tool call that went fine."""
+    return {
+        "session_id": "ses_root",
+        "native_session_id": "ses_root",
+        "subagent": False,
+        "call_id": call_id,
+        "exit": 0,
+        "output": "",
+        "error": None,
+        **fields,
+    }
+
+
+async def test_a_pit_the_worker_fixed_becomes_a_note_right_after_the_passing_rerun(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker)
+    runtime.answer("step.before", recall())
+    runtime.answer(
+        "note", (200, {"ok": True, "result": {"record_ref": "problem-abc", "revision": 1}})
+    )
+
+    assert await plugin.after_tool(_hook_failure("make", MAKE_ERROR)) != {}
+    # the worker edits a file, then runs the same command again and it passes
+    await plugin.after_tool(
+        _hook_success(
+            "call_e",
+            tool="edit",
+            args={
+                "file_path": "src/a.cpp",
+                "old_string": "#include <cstdio>",
+                "new_string": "#include <cstring>",
+            },
+        )
+    )
+    await plugin.after_tool(_hook_success("call_r", tool="bash", args={"command": "make"}))
+
+    assert runtime.kinds() == [
+        "session.start",
+        "tool.result",
+        "step.before",
+        "tool.result",
+        "tool.result",
+        "note",
+    ]
+    note = runtime.sent("note")[0]["payload"]
+    assert note["title"] == f"{MAKE_ERROR} → 已修复"
+    assert (note["type"], note["scope"]) == ("bugfix", "project")
+    assert note["fix"] == {
+        "kind": "diff",
+        "diff": "--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ @@\n-#include <cstdio>\n+#include <cstring>\n",
+    }
+    assert note["evidence_refs"] == ["call:h1:call_f", "call:h1:call_r", "call:h1:call_e"]
+    assert note["content"]["what"] == f"运行下面的命令失败：\nmake\n报错：{MAKE_ERROR}"
+    assert note["content"]["learned"] == (
+        "改动：\n- src/a.cpp：把「#include <cstdio>」改成「#include <cstring>」\n"
+        "验证：重新运行同一条命令通过：\n      make"
+    )
+    assert note["content"]["where"] == f"worker，目录 {worker.config.cwd}"
+    assert re.fullmatch(r"[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*", note["topic_key"])
+    view = plugin.session_view("s1")
+    assert view is not None
+    assert [
+        (item["title"], item["record_ref"], item["fix_kind"]) for item in view["notes_detail"]
+    ] == [(f"{MAKE_ERROR} → 已修复", "problem-abc", "diff")]
+    assert (plugin.totals["notes_written"], plugin.totals["notes_failed"]) == (1, 0)
+
+
+async def test_a_pit_the_event_stream_alone_tells_of_is_noted_at_the_boundary(
+    runtime: FakeRuntime,
+) -> None:
+    # without the hook every result reaches the plugin through the kernel's events, all at the boundary
+    worker = Worker("s1")
+    plugin, bus = wire_plugin(runtime, worker)
+    await tool_call(bus, worker, 1, "t1", "bash", ok=False, command="make", error=MAKE_ERROR)
+    await tool_call(bus, worker, 1, "t2", "write", ok=True, path="CMakeLists.txt")
+    await tool_call(bus, worker, 1, "t3", "bash", ok=True, command="make")
+
+    assert await boundary(bus, worker, 1) is None
+
+    # the note follows the result that closed the pit, and the worker recovered, so nothing is recalled
+    assert runtime.kinds() == ["session.start", "tool.result", "tool.result", "tool.result", "note"]
+    note = runtime.sent("note")[0]["payload"]
+    assert note["evidence_refs"] == ["call:m1:t1", "call:m1:t3", "call:m1:t2"]
+    # a whole file was written, not an edit: the fix can only name the command that passed
+    assert note["fix"] == {"kind": "command", "command": "make"}
+    assert "- CMakeLists.txt：写入文件" in note["content"]["learned"]
+    await unload(plugin)
+
+
+@pytest.mark.parametrize(
+    ("script", "why"),
+    [
+        (
+            [
+                ("fail", "make -j8", MAKE_ERROR),
+                ("edit", "src/a.cpp", None),
+                ("pass", "make", None),
+            ],
+            "another command passed, not the one that failed",
+        ),
+        (
+            [("fail", "make", MAKE_ERROR), ("pass", "ls -la", None), ("pass", "make", None)],
+            "nothing was changed, only retried",
+        ),
+        (
+            [
+                ("fail", "ls missing-dir", "ls: cannot access 'missing-dir'"),
+                ("edit", "a.cpp", None),
+                ("pass", "ls missing-dir", None),
+            ],
+            "a read-only command failing is no pit",
+        ),
+        (
+            [
+                ("fail", "make", MAKE_ERROR),
+                ("fail", "pytest -q", "1 failed"),
+                ("edit", "tests/t.cpp", None),
+                ("pass", "make", None),
+            ],
+            "another real failure came in between: the note would hang on it",
+        ),
+    ],
+    ids=["other-command", "no-change", "read-only", "later-failure"],
+)
+async def test_what_does_not_become_a_note(
+    runtime: FakeRuntime, script: list[tuple[str, str, str | None]], why: str
+) -> None:
+    worker = Worker("s1")
+    plugin, bus = wire_plugin(runtime, worker)
+    for index, (kind, target, error) in enumerate(script):
+        if kind == "edit":
+            await tool_call(bus, worker, 1, f"t{index}", "edit", ok=True, path=target)
+        else:
+            await tool_call(
+                bus, worker, 1, f"t{index}", "bash", ok=kind == "pass", command=target, error=error
+            )
+    await outcome(bus, worker, "completed", "reviewer_complete")
+
+    assert "note" not in runtime.kinds(), why
+    assert plugin.session_view("s1") is not None and plugin.session_view("s1")["notes_detail"] == []
+
+
+async def test_a_read_only_failure_is_held_to_the_end_and_never_recalled(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker)
+    runtime.answer("step.before", recall())
+    ls_error = "ls: cannot access 'missing-dir': No such file or directory"
+
+    # through the hook: not reported now, not asked about
+    assert await plugin.after_tool(_hook_failure("ls missing-dir", ls_error)) == {}
+    assert runtime.requests == []
+    # through the event stream of the same call: not reported either
+    await tool_call(
+        plugin._ctx.bus,
+        worker,
+        1,
+        "prt_1",
+        "bash",
+        ok=False,
+        command="ls missing-dir",
+        error=ls_error,
+    )
+    assert await boundary(plugin._ctx.bus, worker, 1) is None
+    await outcome(plugin._ctx.bus, worker, "completed", "reviewer_complete")
+
+    # it goes out once, when the session ends, before the outcome
+    assert runtime.kinds() == ["session.start", "tool.result", "goal.changed", "session.end"]
+    assert runtime.sent("tool.result")[0]["payload"]["error_tail"] == ls_error
+    view = plugin.session_view("s1")
+    assert view is not None
+    assert (view["failed"], view["held"], view["recent"][0]["status"]) == (1, 0, "sent")
+    assert plugin.totals["hook_probes"] == 1
+    await unload(plugin)
+
+
+async def test_a_fixed_pit_is_noted_when_a_probe_failed_around_it(runtime: FakeRuntime) -> None:
+    # probes around the pit never reach the note: they are held until the session has ended
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker)
+    ls_error = "ls: cannot access 'x': No such file or directory"
+    await plugin.after_tool(_hook_failure("ls x", ls_error, call_id="call_p1"))
+    await plugin.after_tool(_hook_failure("make", MAKE_ERROR))
+    await plugin.after_tool(
+        _hook_success(
+            "call_e", tool="edit", args={"file_path": "a.cpp", "old_string": "1", "new_string": "2"}
+        )
+    )
+    await plugin.after_tool(_hook_failure("ls y", ls_error, call_id="call_p2"))
+    await plugin.after_tool(_hook_success("call_r", tool="bash", args={"command": "make"}))
+
+    assert [kind for kind in runtime.kinds() if kind in ("tool.result", "note")] == [
+        "tool.result",
+        "tool.result",
+        "tool.result",
+        "note",
+    ]
+
+
+async def test_with_notes_off_the_session_declares_no_note_capabilities_and_none_are_written(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker, write_notes=False)
+    await plugin.after_tool(_hook_failure("make", MAKE_ERROR))
+    await plugin.after_tool(_hook_success("call_e", tool="edit", args={"file_path": "a.cpp"}))
+    await plugin.after_tool(_hook_success("call_r", tool="bash", args={"command": "make"}))
+
+    assert "note" not in runtime.kinds()
+    capabilities = runtime.sent("session.start")[0]["payload"]["capabilities"]
+    assert not set(NOTE_CAPABILITIES) & set(capabilities)
+    assert plugin.config_view()["write_notes"] is False
+
+
+async def test_a_success_before_the_first_failure_is_not_sent_and_not_kept(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker)
+    await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls -la"}))
+    await plugin.after_tool(_hook_success("call_2", tool="bash", args={"command": "make"}))
+    await plugin.after_tool(_hook_failure("make", MAKE_ERROR, call_id="call_3"))
+    # the kernel's events for the same calls arrive afterwards: none is forwarded a second time
+    bus = plugin._ctx.bus
+    for index in (1, 2):
+        await tool_call(
+            bus,
+            worker,
+            1,
+            f"prt_{index}",
+            "bash",
+            ok=True,
+            command="ls -la" if index == 1 else "make",
+        )
+    await outcome(bus, worker, "completed", "reviewer_complete")
+
+    # only the failure went out (and was asked about): the successes before it never do
+    assert runtime.kinds() == [
+        "session.start",
+        "tool.result",
+        "step.before",
+        "goal.changed",
+        "session.end",
+    ]
+    assert plugin.totals["sent"] == 1
+    await unload(plugin)

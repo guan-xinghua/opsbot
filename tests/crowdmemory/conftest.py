@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -23,6 +24,12 @@ if TYPE_CHECKING:
 
 TOKEN = "f" * 64
 OK: tuple[int, dict[str, Any]] = (200, {"ok": True, "result": {}})
+FAILED_BUILD = "make: *** [Makefile:120: all] Error 2"
+# a failing step behind an echo of the status it captured: the shell exits 0, the tool call looks fine
+MASKED_TTK = (
+    "python3 -m ttk kernel -i cases.csv > kernel.log 2>&1; ec=$?; "
+    'echo "kernel => exit $ec" >> exit-codes.txt; echo "kernel exit=$ec"'
+)
 UNBOUND: tuple[int, dict[str, Any]] = (
     409,
     {
@@ -183,10 +190,26 @@ async def runtime(tmp_path: Path) -> AsyncIterator[FakeRuntime]:
 class Worker:
     """A stand-in for a session: the fields the plugin reads."""
 
-    def __init__(self, session_id: str = "s1", *, role: str = "worker") -> None:
+    def __init__(
+        self, session_id: str = "s1", *, role: str = "worker", native: str | None = None
+    ) -> None:
         self.id = session_id
-        self.config = SimpleNamespace(role=role, cwd=str(Path.cwd()), env_overrides={})
+        self.native_session_id = native
+        # run_id：graph 运行里的成员会话带着它，普通会话没有
+        self.config = SimpleNamespace(role=role, cwd=str(Path.cwd()), env_overrides={}, run_id=None)
         self.plugin_metadata: dict[str, Any] = {}
+
+
+class HookServer:
+    """A stand-in for the kernel's hook server: it keeps the routes a plugin registers on it."""
+
+    def __init__(self, *, host: str = "localhost", port: int = 18785) -> None:
+        self.host = host
+        self.port = port
+        self.routes: dict[tuple[str, str], Any] = {}
+
+    def register_route(self, method: str, path: str, handler: Any) -> None:
+        self.routes[(method, path)] = handler
 
 
 class _Store:
@@ -197,15 +220,23 @@ class _Store:
         return None
 
 
-def plugin_context(*sessions: Worker) -> PluginContext:
-    """A real EventBus whose session pool holds the given sessions."""
+def plugin_context(
+    *sessions: Worker,
+    hook_server: HookServer | None = None,
+    events_db: Path | None = None,
+) -> PluginContext:
+    """A real EventBus whose session pool holds the given sessions, and optionally the console's event database."""
     bus = EventBus(_Store(), EventTypeRegistry())
     pool = {session.id: session for session in sessions}
     return PluginContext(
         bus=bus,
         type_registry=bus.type_registry,
-        hook_server=None,
-        services=PluginServices(session_finder=pool.get),
+        hook_server=hook_server,
+        services=PluginServices(
+            session_finder=pool.get,
+            session_lister=lambda: list(pool.values()),
+            events_db_resolver=(lambda _session_id: events_db) if events_db is not None else None,
+        ),
     )
 
 
@@ -216,11 +247,15 @@ def make_plugin(settings: dict[str, Any]) -> CrowdMemoryPlugin:
 
 
 def wire_plugin(
-    runtime: FakeRuntime, *sessions: Worker, **settings: Any
+    runtime: FakeRuntime,
+    *sessions: Worker,
+    hook_server: HookServer | None = None,
+    events_db: Path | None = None,
+    **settings: Any,
 ) -> tuple[CrowdMemoryPlugin, EventBus]:
     """A plugin installed on a real EventBus, wired to the fake Runtime."""
     plugin = make_plugin({"endpoint": str(runtime.endpoint), **settings})
-    context = plugin_context(*sessions)
+    context = plugin_context(*sessions, hook_server=hook_server, events_db=events_db)
     plugin.install(context)
     return plugin, context.bus
 
@@ -251,8 +286,9 @@ async def tool_call(
     command: str | None = None,
     path: str | None = None,
     error: str | None = None,
+    output: str | None = None,
 ) -> None:
-    """Emit the TOOL_USE + TOOL_CALL pair a driver emits for one tool call."""
+    """Emit what a driver emits for one tool call: TOOL_USE, its TOOL_RESULT when ``output`` is given, then TOOL_CALL."""
     tool_input: dict[str, Any] = {"command": command} if command else {"file_path": path}
     await bus.emit(
         Event.create(
@@ -262,6 +298,15 @@ async def tool_call(
             {"id": call_id, "name": name, "input": tool_input},
         )
     )
+    if output is not None:
+        await bus.emit(
+            Event.create(
+                worker.id,
+                iteration,
+                EventType.TOOL_RESULT,
+                {"tool_use_id": call_id, "tool_name": name, "is_error": not ok, "content": output},
+            )
+        )
     data: dict[str, Any] = {
         "tool_use_id": call_id,
         "name": name,
@@ -271,6 +316,63 @@ async def tool_call(
     if error is not None:
         data["error"] = error
     await bus.emit(Event.create(worker.id, iteration, EventType.TOOL_CALL, data))
+
+
+async def tool_result(
+    bus: EventBus, worker: Worker, iteration: int, call_id: str, content: str
+) -> None:
+    """Emit the TOOL_RESULT event that carries a tool call's output text."""
+    await bus.emit(
+        Event.create(
+            worker.id,
+            iteration,
+            EventType.TOOL_RESULT,
+            {"tool_use_id": call_id, "tool_name": "bash", "is_error": False, "content": content},
+        )
+    )
+
+
+def run_event_log(path: Path) -> Path:
+    """An event database with the table the kernel keeps a run's events in."""
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "CREATE TABLE run_events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, "
+            "context TEXT, timestamp TEXT NOT NULL, event_type TEXT NOT NULL, data TEXT NOT NULL)"
+        )
+    return path
+
+
+def node_history(path: Path, worker: Worker, status: str, *, node_id: str = "build") -> None:
+    """Record what the graph engine records when a node changes state: a node_history row in the run's event log."""
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO run_events (run_id, context, timestamp, event_type, data) VALUES (?, NULL, '', ?, ?)",
+            (
+                worker.config.run_id,
+                "node_history",
+                json.dumps(
+                    {
+                        "graph_id": "op-develop",
+                        "node_id": node_id,
+                        "status": status,
+                        "workflow_controller_session_id": worker.id,
+                    }
+                ),
+            ),
+        )
+
+
+HOOK_CALL = {
+    "session_id": "ses_root",
+    "native_session_id": "ses_root",
+    "subagent": False,
+    "call_id": "call_1",
+    "tool": "bash",
+    "args": {"command": "make"},
+    "exit": 2,
+    "output": FAILED_BUILD + "\n",
+    "error": None,
+}
 
 
 async def boundary(bus: EventBus, worker: Worker, iteration: int) -> InterceptResult | None:

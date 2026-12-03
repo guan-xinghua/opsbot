@@ -18,12 +18,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import sqlite3
+import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Any
 
+from aiohttp import web
 from markupsafe import Markup
 
 from workflow_controller.event.event_bus import InterceptResult
@@ -38,11 +43,19 @@ from .bridge import (
     flatten,
     goal_operation,
     recall_feedback,
+    step_recall,
     undigested_failure,
 )
 from .client import EndpointError, IngressClient, Reply, load_endpoint
+from .notes import NoteDraft, NoteTaker, is_probe
 from .router import build_router
-from .tools import ToolObservation, from_normalized_messages, from_tool_call
+from .tools import (
+    ToolObservation,
+    from_hook_call,
+    from_normalized_messages,
+    from_tool_call,
+    tool_key,
+)
 
 if TYPE_CHECKING:
     from workflow_controller.plugin.base import PluginConfig
@@ -62,6 +75,24 @@ ENDED_SESSIONS_KEPT = 300
 # 会话角色：普通会话是 worker（或空），graph 工作流的执行节点是 executor。
 # 复核节点（verifier）、reviewer、handoff 不做开发工作，它们的失败是“检查没过”，不进记忆。
 DOING_ROLES = ("worker", "", "executor")
+# 步级召回：opencode 内的钩子文件（随包分发，由运行目录的 .opencode/opencode.json 加载）回调内核 hook 服务时走的路径
+HOOK_FILE = Path(__file__).with_name("opencode_recall.ts")
+HOOK_PATH = "/plugins/crowdmemory/after-tool"
+# 代写笔记要向 Runtime 声明的能力：能发 note，并且本机证据按它的规则来算
+NOTE_CAPABILITIES = ("note_tool", "local_evidence_facts")
+# 一个 Runtime 会话最多代写这么多条笔记
+MAX_NOTES_PER_SESSION = 20
+# graph 引擎把节点的每次状态变化记进运行的事件日志（events.db 的 run_events 表，事件类型 node_history）。
+# 这些事件不经过总线，插件只能自己只读地查日志。
+NODE_HISTORY = "node_history"
+NODE_VERDICT_QUERY = "SELECT data FROM run_events WHERE run_id = ? AND event_type = ? ORDER BY id"
+# 节点的结论 → goal.changed 的 operation：passed 目标达成，failed 目标受阻；其余（skipped、stopped）不表达目标
+NODE_OPERATIONS = {"passed": "complete", "failed": "block"}
+NODE_TERMINAL = ("passed", "failed", "skipped", "stopped")
+# 等节点结论：先等一小会儿再查，之后间隔渐长。复核可能很慢，所以最多等半小时
+VERDICT_FIRST_POLL_SECONDS = 2.0
+VERDICT_POLL_SECONDS = 15.0
+VERDICT_WAIT_SECONDS = 30 * 60
 
 
 @dataclass(frozen=True)
@@ -72,6 +103,7 @@ class BridgeSettings:
     project: str
     inject: bool
     timeout: float
+    write_notes: bool
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -81,6 +113,7 @@ class BridgeSettings:
             project=str(extra.get("project") or "work").strip()[:256] or "work",
             inject=_flag(extra.get("inject"), default=True),
             timeout=_positive_number(extra.get("timeout_seconds"), default=2.0),
+            write_notes=_flag(extra.get("write_notes"), default=True),
         )
 
 
@@ -165,6 +198,11 @@ def _check_result(lines: list[_CheckLine]) -> dict[str, Any]:
     }
 
 
+def hook_config_line(url: str) -> str:
+    """The ``.opencode/opencode.json`` body that loads the step-recall hook, with the given hook server address."""
+    return json.dumps({"plugin": [[str(HOOK_FILE), {"url": url}]]}, ensure_ascii=False)
+
+
 class CrowdMemoryPlugin(Plugin):
     """Reports worker sessions to a CrowdMemory Runtime and injects the cards that match a failure."""
 
@@ -192,6 +230,11 @@ class CrowdMemoryPlugin(Plugin):
             "project": "会话归属的项目，要与卡片适用范围里的 project 一致；卡片按项目隔离。",
             "inject": "命中经验卡时是否注入给 worker。false 是对照组：只上报失败与结局，不推送卡片。",
             "timeout_seconds": "单次调用记忆服务的超时（秒）；超时按这次没有召回处理，不影响会话。",
+            "write_notes": (
+                "会话里出现“真实的命令失败 → 改了文件 → 同一条命令重跑通过”时，是否代写一条经验笔记"
+                "（卡片草稿）交给记忆服务。只读命令的失败、agent 自己打印的退出码不算坑。"
+                "改动只对此后新开的会话生效。"
+            ),
         }
 
     @classmethod
@@ -208,6 +251,16 @@ class CrowdMemoryPlugin(Plugin):
                 "工作方式",
                 True,
                 "命中卡片时注入给 worker" if settings.inject else "对照组：只上报，不推送卡片",
+            )
+        )
+        # the class has no hook server to read the port from: the status view's step_hook.config has the exact line
+        lines.append(
+            (
+                "步级召回",
+                True,
+                "把这一行的端口换成控制台的 hook 端口，写进运行目录的 .opencode/opencode.json，"
+                "卡片就会在失败后的下一步送到模型面前："
+                + hook_config_line("http://localhost:<hook 端口>"),
             )
         )
         if settings.endpoint is None:
@@ -289,11 +342,15 @@ class CrowdMemoryPlugin(Plugin):
         super().install(ctx)
         bus = ctx.bus
         bus.observe_awaited(EventType.TOOL_USE, self._on_tool_use)
+        bus.observe_awaited(EventType.TOOL_RESULT, self._on_tool_result)
         bus.observe_awaited(EventType.TOOL_CALL, self._on_tool_call)
         bus.observe_awaited(EventType.SUBAGENT_STOP, self._on_subagent_stop)
         bus.observe_awaited(EventType.SESSION_OUTCOME, self._on_outcome)
         bus.observe_awaited("session_delete", self._on_session_delete)
         bus.intercept("iteration_boundary", self._on_boundary, priority=BOUNDARY_PRIORITY)
+        # 步级召回的入口：opencode 内的钩子带着刚结束的工具调用回调这里
+        if ctx.hook_server is not None:
+            self.register_hook_routes(ctx.hook_server, [("POST", HOOK_PATH, self._on_hook_request)])
         if self.client is None:
             logger.warning("crowdmemory plugin loaded without an endpoint; recall stays inactive")
         else:
@@ -308,11 +365,14 @@ class CrowdMemoryPlugin(Plugin):
         """Detach from the bus and release the HTTP session."""
         bus = self._ctx.bus
         bus.detach_awaited_observer(EventType.TOOL_USE, self._on_tool_use)
+        bus.detach_awaited_observer(EventType.TOOL_RESULT, self._on_tool_result)
         bus.detach_awaited_observer(EventType.TOOL_CALL, self._on_tool_call)
         bus.detach_awaited_observer(EventType.SUBAGENT_STOP, self._on_subagent_stop)
         bus.detach_awaited_observer(EventType.SESSION_OUTCOME, self._on_outcome)
         bus.detach_awaited_observer("session_delete", self._on_session_delete)
         bus.detach_interceptor("iteration_boundary", self._on_boundary)
+        for state in self.sessions.values():
+            self._cancel_verdict_timer(state)
         self.sessions.clear()
         if self.client is not None:
             with contextlib.suppress(RuntimeError):
@@ -334,17 +394,37 @@ class CrowdMemoryPlugin(Plugin):
             data = event.data
             state.remember_input(str(data.get("id") or ""), data.get("input"))
 
+    async def _on_tool_result(self, event: Event) -> None:
+        """Keep a tool result's text for the TOOL_CALL that follows: a failure can hide behind a zero exit status."""
+        state = self._tracked_state(event.session_id)
+        if state is not None:
+            data = event.data
+            state.remember_output(str(data.get("tool_use_id") or ""), data.get("content"))
+
     async def _on_tool_call(self, event: Event) -> None:
         session = self._worker(event.session_id)
         if session is None:
             return
         state = self._state_for(event.session_id, session)
         data = event.data
+        call_id = str(data.get("tool_use_id") or "")
+        tool_input = state.take_input(call_id)
+        # 钩子已经把这次失败报给 Runtime 了：内核为同一次调用发来的事件不再上报
+        hooked = state.was_hooked(
+            str(data.get("name") or "").lower(),
+            tool_key(tool_input, str(data.get("name") or "").lower())
+            if isinstance(tool_input, dict)
+            else None,
+            time.monotonic(),
+        )
+        if hooked:
+            return
         observation = from_tool_call(
             data,
-            state.take_input(str(data.get("tool_use_id") or "")),
+            tool_input,
             iteration=event.iteration,
             fallback_ref=event.id,
+            output=state.take_output(call_id),
         )
         if observation is not None:
             state.iteration = event.iteration or state.iteration
@@ -372,7 +452,14 @@ class CrowdMemoryPlugin(Plugin):
             else []
         )
         state.note_subagent(
-            SubagentStop(agent_id=agent_id, agent_type=agent_type, observations=observations)
+            SubagentStop(
+                agent_id=agent_id,
+                agent_type=agent_type,
+                # 钩子在失败发生时已经报过这些调用（子代理的消息流要等它结束才到）：按调用 id 认出来
+                observations=[
+                    item for item in observations if not state.hook_reported(item.call_id)
+                ],
+            )
         )
 
     # ---- the boundary: flush, and inject when a failure went unrecovered ----
@@ -385,9 +472,11 @@ class CrowdMemoryPlugin(Plugin):
         iteration = int(event.data.get("iteration") or 0)
         async with state.lock:
             reachable = await self._settle(state, session)
-            failure = undigested_failure(state.window)
+            failure = undigested_failure(state.live_window())
+            # 钩子已经在失败的那一刻为它要过卡片了：这里不再要第二遍
+            asked = failure is not None and state.asked_about(failure.call_ref)
             state.roll()
-            if failure is None or not reachable or not self.settings.inject:
+            if failure is None or asked or not reachable or not self.settings.inject:
                 return None
             limit = self._iteration_limit(session)
             if iteration >= limit:
@@ -399,11 +488,13 @@ class CrowdMemoryPlugin(Plugin):
                     "no_next_iteration",
                     f"会话最多跑 {limit} 轮，已是最后一轮：召回没有可注入的下一轮",
                 )
+                self.totals["no_next_iteration"] += 1
                 return None
-            inject = await self._recall_after_failure(state, session, iteration + 1)
+            step = state.next_step()
+            inject = await self._ask_for_card(state, session, step, failure.call_ref)
             if inject is None:
                 return None
-            refs = state.record_push(iteration, inject)
+            refs = state.record_push(iteration, inject, where="boundary", step=step)
             logger.info(
                 "crowdmemory: recall for %s after iteration %d (%s)",
                 event.session_id[:12],
@@ -436,30 +527,344 @@ class CrowdMemoryPlugin(Plugin):
                 return
             await self._settle(state, session)
             state.roll()
-            await self._finish(
-                state, session, goal_operation(kind, reason), f"{kind}:{reason}"[:64]
-            )
+            await self._send_held(state, session)
+            state.outcome = (kind, reason)
+            # A graph node is judged after its executor stopped — by its verifier, or by the engine when it
+            # stops the executor for a timeout — so the executor's own exit says nothing about the goal, whichever
+            # way it stopped. The run's event log tells whether this session executes a node at all, and what
+            # the node came to so far; a session the log does not know is sealed as it stopped.
+            node = None
+            if state.handle is not None:
+                node = await asyncio.to_thread(self._node_verdict, session)
+            if node is not None and node not in NODE_TERMINAL:
+                self._await_verdict(state, session)
+                return
+            state.verdict = node
+            await self._finish(state, session, *self._sealing(state))
+
+    def _sealing(self, state: RecallSession) -> tuple[str | None, str]:
+        """The goal signal and the reason to seal a session with: the node's verdict when it has one."""
+        if state.verdict is not None:
+            self.totals[f"verdict_{state.verdict}"] += 1
+            return NODE_OPERATIONS.get(state.verdict), f"node:{state.verdict}"[:64]
+        kind, reason = state.outcome or ("", "")
+        return goal_operation(kind, reason), f"{kind}:{reason}"[:64]
+
+    def _await_verdict(self, state: RecallSession, session: Any) -> None:
+        """Hold the Runtime session open until the node this session executed has a verdict."""
+        # the session may stop again while an earlier wait is still on: one wait at a time
+        self._cancel_verdict_timer(state)
+        state.verdict_timer = asyncio.create_task(self._seal_with_verdict(state, session))
+
+    async def _seal_with_verdict(self, state: RecallSession, session: Any) -> None:
+        """Look the node's verdict up at growing intervals; seal with it, or without it once the wait is over."""
+        delay = VERDICT_FIRST_POLL_SECONDS
+        waited = 0.0
+        while True:
+            await asyncio.sleep(delay)
+            waited += delay
+            delay = min(delay * 2, VERDICT_POLL_SECONDS)
+            status = await asyncio.to_thread(self._node_verdict, session)
+            if status not in NODE_TERMINAL and waited < VERDICT_WAIT_SECONDS:
+                continue
+            async with state.lock:
+                state.verdict_timer = None
+                if state.ended:
+                    return
+                if status in NODE_TERMINAL:
+                    state.verdict = status
+                else:
+                    self.totals["verdict_timeout"] += 1
+                await self._finish(state, session, *self._sealing(state))
+            return
+
+    def _node_verdict(self, session: Any) -> str | None:
+        """The latest state the graph engine recorded for the node this session executed; None when it kept none."""
+        resolver = self._ctx.services.events_db_resolver
+        run_id = getattr(getattr(session, "config", None), "run_id", None)
+        if resolver is None or not run_id:
+            return None
+        try:
+            uri = f"{Path(resolver(session.id)).as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                rows = db.execute(NODE_VERDICT_QUERY, (run_id, NODE_HISTORY)).fetchall()
+        except (OSError, SQLiteError, TypeError, ValueError):
+            return None
+        status = None
+        for (data,) in rows:
+            try:
+                entry = json.loads(data)
+            except ValueError:
+                continue
+            if (
+                isinstance(entry, dict)
+                and entry.get("workflow_controller_session_id") == session.id
+            ):
+                status = str(entry.get("status") or "") or None
+        return status
+
+    @staticmethod
+    def _cancel_verdict_timer(state: RecallSession) -> None:
+        if state.verdict_timer is not None:
+            state.verdict_timer.cancel()
+            state.verdict_timer = None
 
     async def _on_session_delete(self, event: Event) -> None:
-        self.sessions.pop(event.session_id, None)
+        state = self.sessions.pop(event.session_id, None)
+        if state is not None:
+            self._cancel_verdict_timer(state)
+
+    # ---- step recall: the opencode-side hook reports a finished tool call ----
+
+    async def _on_hook_request(self, request: web.Request) -> web.Response:
+        """The route on the kernel's hook server; it answers through the live plugin instance after a reload too."""
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            body = None
+        live = None
+        if getattr(self, "_ctx", None) is not None:
+            live = self._ctx.services.plugin_by_name(self.config.name)
+        return web.json_response(
+            await (live or self).after_tool(body) if isinstance(body, dict) else {}
+        )
+
+    async def after_tool(self, body: dict[str, Any]) -> dict[str, Any]:
+        """See the tool call the hook just reported: forward it, answer with the card for the model's next step."""
+        self.totals["hook_calls"] += 1
+        session = self._session_for_native(str(body.get("session_id") or ""))
+        if session is None:
+            self.totals["hook_untracked"] += 1
+            return {}
+        state = self._state_for(session.id, session)
+        observation = from_hook_call(body, iteration=state.iteration or 1)
+        if observation is None:
+            return {}
+        async with state.lock:
+            if not observation.ok:
+                return await self._report_failure_at_step(state, session, observation)
+            if observation.worth_forwarding():
+                await self._report_success_at_step(state, session, observation)
+            return {}
+
+    async def _report_failure_at_step(
+        self, state: RecallSession, session: Any, observation: ToolObservation
+    ) -> dict[str, Any]:
+        """Report one failure the moment it happened and ask for the card; what the hook should insert, or nothing."""
+        self.totals["hook_failures"] += 1
+        if is_probe(observation.command):
+            # a read-only command, or a status the agent printed: no pit and nothing to recall. It is reported
+            # when the session ends — reported now, it would hang its signature on the next note.
+            self.totals["hook_probes"] += 1
+            self._remember_hooked(state, observation)
+            state.hold(observation)
+            return {}
+        reply = await self._event(
+            state,
+            session,
+            "tool.result",
+            observation.payload(state.root),
+            f"tool:{observation.call_ref}",
+        )
+        if reply is None or not reply.ok:
+            # not reported from here, so the kernel's own event for the call carries it at the boundary
+            if reply is None or reply.outage:
+                self.totals["dropped"] += 1
+            return {}
+        state.observe(observation)
+        self._accepted(state, observation)
+        self._remember_hooked(state, observation)
+        # the pit taker sees the failure now: a note may be written when the worker has fixed it
+        self._feed(state, observation)
+        if not self.settings.inject:
+            return {}
+        step = state.next_step()
+        inject = await self._ask_for_card(state, session, step, observation.call_ref)
+        if inject is None:
+            return {}
+        refs = state.record_push(observation.iteration, inject, where="step", step=step)
+        logger.info(
+            "crowdmemory: step recall for %s at step %d (%s)",
+            session.id[:12],
+            step,
+            ", ".join(refs) or "no record",
+        )
+        return {"inject": {"text": step_recall(str(inject["text"])), "record_refs": refs}}
+
+    async def _report_success_at_step(
+        self, state: RecallSession, session: Any, observation: ToolObservation
+    ) -> None:
+        """A tool call that went fine: from the session's first failure on it reaches the Runtime at once.
+
+        The Runtime judges a note against the task's tool results in the order they arrive, so the order has to
+        be the one the worker lived: a success held back until the boundary would come in after failures that
+        happened later.
+        """
+        if not state.seen_failure:
+            # before the first failure a success tells the Runtime nothing worth a call; the kernel's own
+            # event of the call is dropped the same way
+            self._remember_hooked(state, observation)
+            return
+        reply = await self._event(
+            state,
+            session,
+            "tool.result",
+            observation.payload(state.root),
+            f"tool:{observation.call_ref}",
+        )
+        if reply is None or not reply.ok:
+            if reply is None or reply.outage:
+                self.totals["dropped"] += 1
+            return
+        state.observe(observation)
+        self._accepted(state, observation)
+        self._remember_hooked(state, observation)
+        await self._close_pit(state, session, observation)
+
+    @staticmethod
+    def _remember_hooked(state: RecallSession, observation: ToolObservation) -> None:
+        """The kernel tells the same call again through its event stream: that report is not forwarded a second time."""
+        state.remember_hooked_call(observation.call_id, time.monotonic())
+        if observation.source == "main":
+            # 主会话的事件用的是 part id，对不上调用 id：按“跑了什么”在随后的一分钟里认它
+            state.remember_hooked(
+                observation.tool, observation.command or observation.path, time.monotonic()
+            )
+
+    def _accepted(self, state: RecallSession, observation: ToolObservation) -> None:
+        """Account for a tool result the Runtime took."""
+        state.mark(observation.call_ref, "sent")
+        self.totals["sent"] += 1
+        state.counts["sent"] += 1
+        if not observation.ok:
+            state.seen_failure = True
+            state.latest_real_failure = observation.call_ref
+
+    def _feed(self, state: RecallSession, observation: ToolObservation) -> NoteDraft | None:
+        """Show a forwarded tool result to the pit taker; the note for a pit that just closed, if any."""
+        if not state.notes_enabled or state.taker is None:
+            return None
+        draft = state.taker.feed(observation)
+        if draft is None:
+            return None
+        if draft.failure_ref != state.latest_real_failure:
+            # another real failure came in between: the Runtime would hang this note on that one
+            self.totals["notes_skipped"] += 1
+            return None
+        return draft
+
+    async def _close_pit(
+        self, state: RecallSession, session: Any, observation: ToolObservation
+    ) -> None:
+        """Write the note for a pit this tool result closed, unless the session wrote all it may."""
+        draft = self._feed(state, observation)
+        if draft is None:
+            return
+        if state.counts["notes_written"] >= MAX_NOTES_PER_SESSION:
+            self.totals["notes_skipped"] += 1
+            return
+        await self._write_note(state, session, draft)
+
+    async def _write_note(self, state: RecallSession, session: Any, draft: NoteDraft) -> None:
+        """Send one note for a pit the worker fixed; the Runtime keeps it as a draft only if its own checks pass."""
+        self.totals["notes_attempted"] += 1
+        logger.info(
+            "crowdmemory: note for %s (%s): %s",
+            session.id[:12],
+            draft.fix_kind,
+            draft.title[:100],
+        )
+        reply = await self._event(
+            state, session, "note", dict(draft.payload), f"note:{draft.failure_ref}"
+        )
+        if reply is not None and reply.ok:
+            state.record_note(draft, reply.result)
+            self.totals["notes_written"] += 1
+        else:
+            self.totals["notes_failed"] += 1
+
+    async def _send_held(self, state: RecallSession, session: Any) -> None:
+        """Report the failures that were held back, now that no more notes will be written in this session."""
+        held, state.held = state.held, []
+        for index, observation in enumerate(held):
+            reply = await self._event(
+                state,
+                session,
+                "tool.result",
+                observation.payload(state.root),
+                f"tool:{observation.call_ref}",
+            )
+            if reply is not None and reply.ok:
+                state.mark(observation.call_ref, "sent")
+                self.totals["sent"] += 1
+                state.counts["sent"] += 1
+                state.seen_failure = True
+            elif reply is None or reply.outage:
+                self._drop(state, held[index:])
+                return
+            else:
+                state.mark(observation.call_ref, "dropped")
+
+    @staticmethod
+    def _note_where(session: Any) -> str:
+        """The ``where`` of a note: which worker, in which directory, hit the pit."""
+        config = getattr(session, "config", None)
+        name = str(getattr(config, "name", "") or "worker")
+        cwd = str(getattr(config, "cwd", "") or "")
+        return f"{name}，目录 {cwd}" if cwd else name
+
+    def _session_for_native(self, native_session_id: str) -> Any | None:
+        """The tracked session an agent-runtime session id belongs to (the kernel remembers the mapping)."""
+        lister = self._ctx.services.session_lister
+        if not native_session_id or lister is None:
+            return None
+        for session in lister():
+            if getattr(session, "native_session_id", None) == native_session_id:
+                found = self._worker(session.id)
+                if found is not None:
+                    return found
+        return None
 
     # ---- sequencing ----
+
+    async def _recall_after_failure(
+        self, state: RecallSession, session: Any, step: int
+    ) -> dict[str, Any] | None:
+        """Ask the Runtime for what matches the failure; None when it pushes nothing."""
+        reply = await self._event(state, session, "step.before", {"step": step}, f"step:{step}")
+        inject = reply.result.get("inject") if reply is not None and reply.ok else None
+        if not isinstance(inject, dict) or not str(inject.get("text") or "").strip():
+            return None
+        return inject
 
     async def _settle(self, state: RecallSession, session: Any) -> bool:
         """Hand the Runtime what it has not seen yet; False when it was not reached."""
         return await self._flush(state, session)
 
     async def _flush(self, state: RecallSession, session: Any) -> bool:
-        """Forward the window's tool results; before the session's first failure only failures go out.
+        """Forward what the window still holds, in the order the worker lived it.
 
+        Results the hook already reported are left alone; failures that are no pit are held back until the
+        session ends, and every result that closes a pit is followed by its note.
         Returns False when the Runtime was not reached, so the caller does not ask it for more.
         """
-        observations = flatten(state.window)
+        observations = [
+            item
+            for item in flatten(state.window)
+            if not state.reported(item.call_ref) and state.status(item.call_ref) != "held"
+        ]
         if not observations:
             return True
         for observation in observations:
+            if not observation.ok and is_probe(observation.command):
+                state.hold(observation, remembered=True)
+                continue
             state.mark(observation.call_ref, "skipped")
-        forwardable = [item for item in observations if item.worth_forwarding()]
+        forwardable = [
+            item
+            for item in observations
+            if item.worth_forwarding() and state.status(item.call_ref) != "held"
+        ]
         if not state.seen_failure:
             first_failure = next(
                 (index for index, item in enumerate(forwardable) if not item.ok), None
@@ -478,14 +883,12 @@ class CrowdMemoryPlugin(Plugin):
                     state,
                     session,
                     "tool.result",
-                    observation.payload(),
+                    observation.payload(state.root),
                     f"tool:{observation.call_ref}",
                 )
             if reply is not None and reply.ok:
-                state.mark(observation.call_ref, "sent")
-                self.totals["sent"] += 1
-                state.counts["sent"] += 1
-                state.seen_failure = state.seen_failure or not observation.ok
+                self._accepted(state, observation)
+                await self._close_pit(state, session, observation)
             elif reply is None or reply.outage:
                 # nothing can reach the Runtime from here on: stop spending the worker's time
                 self._drop(state, forwardable[index:])
@@ -494,20 +897,24 @@ class CrowdMemoryPlugin(Plugin):
                 state.mark(observation.call_ref, "dropped")
         return True
 
-    async def _recall_after_failure(
-        self, state: RecallSession, session: Any, step: int
+    async def _ask_for_card(
+        self, state: RecallSession, session: Any, step: int, failure: str
     ) -> dict[str, Any] | None:
-        """Ask the Runtime for what matches the failure; None when it pushes nothing."""
-        reply = await self._event(state, session, "step.before", {"step": step}, f"step:{step}")
-        inject = reply.result.get("inject") if reply is not None and reply.ok else None
-        if not isinstance(inject, dict) or not str(inject.get("text") or "").strip():
-            return None
+        """Ask the Runtime for what matches a failure; None when it pushes nothing (asked / hit / missed counted)."""
+        self.totals["recall_asked"] += 1
+        state.counts["recall_asked"] += 1
+        state.remember_asked(failure)
+        inject = await self._recall_after_failure(state, session, step)
+        verdict = "recall_hit" if inject is not None else "recall_miss"
+        self.totals[verdict] += 1
+        state.counts[verdict] += 1
         return inject
 
     async def _finish(
         self, state: RecallSession, session: Any, operation: str | None, reason: str
     ) -> None:
         """Translate the outcome and seal the Runtime session; a session never reported leaves no trace."""
+        self._cancel_verdict_timer(state)
         if state.handle is None:
             state.ended = True
             self._forget_binding(session)
@@ -556,14 +963,28 @@ class CrowdMemoryPlugin(Plugin):
         saved = _saved_binding(session)
         if saved is not None:
             state.adopt(str(saved["handle"]), str(saved["session_ref"]))
+            # the capabilities were declared when this Runtime session started: keep writing notes only if it may
+            if saved.get("notes") is True and state.taker is None:
+                state.notes_enabled = True
+                state.taker = NoteTaker(where=self._note_where(session))
             self.totals["reattached"] += 1
             return True
         cwd = getattr(session.config, "cwd", None)
+        # what this Runtime session may do is fixed here: notes need their capabilities from the start
+        state.notes_enabled = self.settings.write_notes
+        state.taker = (
+            NoteTaker(
+                where=self._note_where(session), root=str(cwd) if isinstance(cwd, str) else ""
+            )
+            if state.notes_enabled
+            else None
+        )
         payload: dict[str, Any] = {
             "project": self.settings.project,
             "capabilities": [
                 *CAPTURE_CAPABILITIES,
                 *(["step_injection"] if self.settings.inject else []),
+                *(NOTE_CAPABILITIES if state.notes_enabled else []),
             ],
             "adapter_version": f"opsbot-crowdmemory/{self.config.version}",
         }
@@ -581,6 +1002,7 @@ class CrowdMemoryPlugin(Plugin):
                 "handle": handle,
                 "session_ref": state.session_ref,
                 "generation": state.generation,
+                "notes": state.notes_enabled,
             }
         return True
 
@@ -648,14 +1070,16 @@ class CrowdMemoryPlugin(Plugin):
         if state is None:
             saved = _saved_binding(session)
             generation = saved.get("generation") if saved is not None else None
+            cwd = str(getattr(getattr(session, "config", None), "cwd", "") or "")
             state = (
                 RecallSession(
                     session_id=session_id,
                     session_ref=str(saved["session_ref"]),
                     generation=generation if isinstance(generation, int) else 0,
+                    root=cwd,
                 )
                 if saved is not None
-                else RecallSession(session_id=session_id, session_ref=f"{session_id}#1")
+                else RecallSession(session_id=session_id, session_ref=f"{session_id}#1", root=cwd)
             )
         elif state.ended:
             state.reopen()
@@ -668,14 +1092,26 @@ class CrowdMemoryPlugin(Plugin):
     # ---- views ----
 
     def config_view(self) -> dict[str, Any]:
-        """The settings and the counters, for the status view."""
+        """The settings, the counters and the step-recall hook, for the status view."""
         return {
             "adapter_id": ADAPTER_ID,
             "endpoint": str(self.settings.endpoint) if self.settings.endpoint is not None else None,
             "project": self.settings.project,
             "inject": self.settings.inject,
+            "write_notes": self.settings.write_notes,
             "runtime_down": self.client.is_down() if self.client is not None else None,
             "totals": dict(self.totals),
+            "step_hook": self.step_hook_view(),
+        }
+
+    def step_hook_view(self) -> dict[str, Any]:
+        """The opencode-side hook file, the hook server it calls back, and the config line that loads the file."""
+        server = getattr(getattr(self, "_ctx", None), "hook_server", None)
+        url = f"http://{server.host}:{server.port}" if server is not None else None
+        return {
+            "file": str(HOOK_FILE),
+            "url": url,
+            "config": hook_config_line(url) if url else None,
         }
 
     def session_view(self, session_id: str) -> dict[str, Any] | None:

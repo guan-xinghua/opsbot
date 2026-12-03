@@ -1,0 +1,251 @@
+"""代写笔记：什么算坑、失败与修复怎么配对、笔记里写什么。"""
+
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from workflow_controller.plugins.crowdmemory.notes import (
+    NoteTaker,
+    is_printed,
+    is_probe,
+    is_read_only,
+    step_key,
+    topic_key,
+)
+from workflow_controller.plugins.crowdmemory.tools import ToolObservation
+
+MAKE_ERROR = "make: *** [Makefile:120: all] Error 2"
+WHERE = "worker，目录 /work/op"
+
+
+def _bash(call_ref: str, command: str, *, ok: bool, error: str | None = None) -> ToolObservation:
+    return ToolObservation(
+        call_ref=call_ref,
+        tool="bash",
+        ok=ok,
+        source="main",
+        iteration=1,
+        command=command,
+        error_tail=error if not ok else None,
+    )
+
+
+def _edit(call_ref: str, path: str = "src/a.cpp", old: str | None = None, new: str | None = None):
+    return ToolObservation(
+        call_ref=call_ref,
+        tool="edit",
+        ok=True,
+        source="main",
+        iteration=1,
+        path=path,
+        edit_old=old,
+        edit_new=new,
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls -la build",
+        "grep -rn tilt src | head -20",
+        "git status",
+        "cd /data1/x && ls",
+        "wc -l a.cpp",
+    ],
+    ids=["ls", "grep-pipe", "git-status", "cd-ls", "wc"],
+)
+def test_commands_that_only_look_are_probes(command: str) -> None:
+    assert is_probe(command)
+    assert is_read_only(command)
+
+
+def test_a_status_the_agent_prints_itself_is_a_probe_whatever_ran_before() -> None:
+    assert is_printed('cmake --build . > build.log 2>&1; ec=$?; echo "exit=$ec"')
+    assert is_probe('cmake --build . > build.log 2>&1; ec=$?; echo "exit=$ec"')
+    assert is_printed("test -f out && echo yes")
+    assert not is_printed("make 2>&1 | tail -20")
+
+
+def test_an_environment_assignment_in_front_does_not_hide_what_runs() -> None:
+    assert is_read_only("FOO=bar ls -la")
+    assert not is_read_only("FOO=bar make")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "make -j8",
+        "python3 -m pytest -q",
+        "cmake .. && cmake --build .",
+        "git commit -m fix",
+        "./scripts/build.sh",
+        "bash tests/run.sh",
+        # the Runtime's rule is deliberately simple: an echo in the middle, or git with a path option,
+        # makes a command a real step; the plugin judges exactly as the Runtime will
+        "cat a/b.md; echo ---; find . -name '*.cpp'",
+        "git -C repo diff --stat",
+    ],
+    ids=[
+        "make",
+        "pytest",
+        "cmake",
+        "git-commit",
+        "script",
+        "bash-script",
+        "echo-inside",
+        "git-path-option",
+    ],
+)
+def test_commands_that_do_something_are_real_steps(command: str) -> None:
+    assert not is_probe(command)
+
+
+def test_the_same_command_with_another_spacing_is_the_same_step() -> None:
+    assert step_key("make  -j8   all") == step_key("make -j8 all")
+
+
+def test_a_fixed_pit_closes_on_the_passing_rerun_and_makes_a_diff_note() -> None:
+    taker = NoteTaker(where=WHERE)
+    taker.feed(_bash("f", "make", ok=False, error=f"compiling…\n{MAKE_ERROR}"))
+    taker.feed(_edit("e", old="#include <cstdio>", new="#include <cstring>"))
+
+    draft = taker.feed(_bash("r", "make", ok=True))
+
+    assert draft is not None
+    assert (draft.failure_ref, draft.rerun_ref, draft.fix_kind) == ("f", "r", "diff")
+    payload = draft.payload
+    assert payload["title"] == f"{MAKE_ERROR} → 已修复"
+    assert (payload["type"], payload["scope"]) == ("bugfix", "project")
+    assert payload["fix"] == {
+        "kind": "diff",
+        "diff": "--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ @@\n-#include <cstdio>\n+#include <cstring>\n",
+    }
+    assert payload["evidence_refs"] == ["call:f", "call:r", "call:e"]
+    assert payload["content"] == {
+        "what": f"运行下面的命令失败：\nmake\n报错：{MAKE_ERROR}",
+        "why": "同一会话里随后修改了文件，重新运行同一条命令后通过：这是一个已经修好的坑。",
+        "where": WHERE,
+        "learned": (
+            "改动：\n- src/a.cpp：把「#include <cstdio>」改成「#include <cstring>」\n"
+            "验证：重新运行同一条命令通过：\n      make"
+        ),
+    }
+    assert re.fullmatch(r"bash/[a-z0-9-]+-[a-z0-9]{10}", payload["topic_key"])
+    # the pit is closed: a later run of the same step makes no second note
+    assert taker.feed(_bash("r2", "make", ok=True)) is None
+
+
+def test_a_whole_file_written_names_the_command_that_passed_as_the_fix() -> None:
+    taker = NoteTaker(where=WHERE)
+    taker.feed(_bash("f", "make", ok=False, error=MAKE_ERROR))
+    taker.feed(
+        ToolObservation(
+            call_ref="w", tool="write", ok=True, source="main", iteration=1, path="CMakeLists.txt"
+        )
+    )
+
+    draft = taker.feed(_bash("r", "make", ok=True))
+
+    assert draft is not None and draft.fix_kind == "command"
+    assert draft.payload["fix"] == {"kind": "command", "command": "make"}
+    assert "- CMakeLists.txt：写入文件" in draft.payload["content"]["learned"]
+
+
+@pytest.mark.parametrize(
+    ("after", "why"),
+    [
+        ([_bash("x", "make -j8", ok=True)], "another command passed"),
+        ([_bash("r", "make", ok=True)], "nothing was changed before the rerun"),
+        (
+            [
+                _edit("e"),
+                _bash("f2", "make", ok=False, error=MAKE_ERROR),
+                _bash("r", "make", ok=True),
+            ],
+            "the step failed again after the change: that change was not the fix",
+        ),
+    ],
+    ids=["other-command", "no-change", "failed-again"],
+)
+def test_what_does_not_close_a_pit(after: list[ToolObservation], why: str) -> None:
+    taker = NoteTaker(where=WHERE)
+    taker.feed(_bash("f", "make", ok=False, error=MAKE_ERROR))
+
+    assert [taker.feed(item) for item in after] == [None] * len(after), why
+
+
+def test_a_failure_that_is_no_pit_never_opens_one() -> None:
+    taker = NoteTaker(where=WHERE)
+
+    taker.feed(_bash("f", "ls missing", ok=False, error="ls: cannot access 'missing'"))
+    taker.feed(_edit("e"))
+
+    assert taker.pits == {}
+    assert taker.feed(_bash("r", "ls missing", ok=True)) is None
+
+
+def test_a_failure_without_any_error_text_never_opens_one() -> None:
+    taker = NoteTaker(where=WHERE)
+    taker.feed(_bash("f", "make", ok=False))
+
+    assert taker.pits == {}
+
+
+def test_the_same_error_line_always_gets_the_same_topic_and_another_one_another() -> None:
+    assert topic_key(MAKE_ERROR) == topic_key(MAKE_ERROR)
+    assert topic_key(MAKE_ERROR) != topic_key("make: *** [Makefile:121: all] Error 2")
+    assert re.fullmatch(
+        r"[a-z0-9][a-z0-9_.-]{0,63}/[a-z0-9][a-z0-9_.-]{0,127}", topic_key(MAKE_ERROR)
+    )
+    assert re.fullmatch(
+        r"[a-z0-9][a-z0-9_.-]{0,63}/[a-z0-9][a-z0-9_.-]{0,127}", topic_key("错误：未知")
+    )
+
+
+def test_a_long_edit_is_cut_to_what_a_note_may_hold() -> None:
+    taker = NoteTaker(where=WHERE)
+    taker.feed(_bash("f", "make", ok=False, error=MAKE_ERROR))
+    taker.feed(_edit("e1", old="x" * 90000, new="y" * 90000))
+    taker.feed(_edit("e2", path="src/b.cpp", old="1", new="2"))
+
+    draft = taker.feed(_bash("r", "make", ok=True))
+
+    assert draft is not None
+    diff = draft.payload["fix"]["diff"]
+    # within the Runtime's limit for a diff fix, and the second file is not crowded out by the first
+    assert len(diff) <= 60000 < 65536
+    assert "+++ b/src/b.cpp" in diff
+    assert all(len(value) <= 2000 for value in draft.payload["content"].values())
+    assert len(draft.payload["title"]) <= 160
+    assert len(draft.payload["topic_key"]) <= 128
+
+
+def test_without_a_location_the_note_still_says_where_it_comes_from() -> None:
+    taker = NoteTaker()
+    taker.feed(_bash("f", "make", ok=False, error=MAKE_ERROR))
+    taker.feed(_edit("e"))
+
+    draft = taker.feed(_bash("r", "make", ok=True))
+
+    assert draft is not None
+    assert draft.payload["content"]["where"].strip()
+
+
+def test_a_file_under_the_workers_directory_is_named_relative_to_it() -> None:
+    root = "/work/op"
+    taker = NoteTaker(where=WHERE, root=root)
+    taker.feed(_bash("f", "make", ok=False, error=MAKE_ERROR))
+    taker.feed(_edit("e", path=f"{root}/src/a.cpp", old="1", new="2"))
+    taker.feed(_edit("e2", path="/etc/config.ini", old="3", new="4"))
+
+    draft = taker.feed(_bash("r", "make", ok=True))
+
+    assert draft is not None
+    diff = draft.payload["fix"]["diff"]
+    assert diff.startswith("--- a/src/a.cpp\n+++ b/src/a.cpp\n")
+    # a file elsewhere keeps its full path
+    assert "--- a/etc/config.ini\n" in diff
+    assert "- src/a.cpp：把「1」改成「2」" in draft.payload["content"]["learned"]
+    assert "- /etc/config.ini：把「3」改成「4」" in draft.payload["content"]["learned"]

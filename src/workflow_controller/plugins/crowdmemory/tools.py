@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,8 @@ ERROR_TAIL_CHARS = 4096
 COMMAND_CHARS = 4096
 PATH_CHARS = 1024
 TOOL_NAME_CHARS = 128
+# 一处编辑的新旧文本各留这么多字符：够看出改了什么，不至于把整份文件塞进笔记
+EDIT_CHARS = 4000
 
 # 动手类工具：它们的一次成功说明一次失败已经被消化
 DOER_TOOLS = frozenset({"bash", "edit", "write"})
@@ -31,6 +34,8 @@ DOER_TOOLS = frozenset({"bash", "edit", "write"})
 WRITE_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit"})
 
 _PATH_KEYS = ("file_path", "filePath", "path", "file")
+_OLD_KEYS = ("old_string", "oldString", "old_str")
+_NEW_KEYS = ("new_string", "newString", "new_str")
 
 
 @dataclass(frozen=True)
@@ -46,14 +51,23 @@ class ToolObservation:
     path: str | None = None
     exit_code: int | None = None
     error_tail: str | None = None
+    # the agent runtime's own id of the call where it is known (the hook, a subagent's message stream): the
+    # same id tells a later report of the same call; it is not part of what goes to the Runtime
+    call_id: str | None = None
+    # an edit tool's old and new text: the change a fix was made of; never sent as a tool.result
+    edit_old: str | None = None
+    edit_new: str | None = None
 
-    def payload(self) -> dict[str, Any]:
-        """The ``tool.result`` payload fields this observation carries (None-valued ones left out)."""
+    def payload(self, root: str = "") -> dict[str, Any]:
+        """The ``tool.result`` payload fields this observation carries (None-valued ones left out).
+
+        ``root`` is the worker's directory: a file under it is reported by its path there.
+        """
         value: dict[str, Any] = {"tool_name": self.tool, "ok": self.ok, "call_ref": self.call_ref}
         if self.command is not None:
             value["command"] = self.command
         if self.path is not None:
-            value["path"] = self.path
+            value["path"] = relative_path(self.path, root)
         if self.exit_code is not None:
             value["exit_code"] = self.exit_code
         if self.error_tail is not None:
@@ -76,6 +90,41 @@ def clip(value: Any, limit: int, *, tail: bool = False) -> str | None:
     return text[-limit:] if tail else text[:limit]
 
 
+def _edit_texts(raw_input: dict[str, Any], tool: str) -> tuple[str | None, str | None]:
+    """What a single edit replaced, and with what (write tools other than a plain edit carry none)."""
+    if tool != "edit":
+        return None, None
+    # runtimes name the two texts differently (opencode: oldString / newString)
+    old = next(
+        (raw_input.get(key) for key in _OLD_KEYS if isinstance(raw_input.get(key), str)), None
+    )
+    new = next(
+        (raw_input.get(key) for key in _NEW_KEYS if isinstance(raw_input.get(key), str)), None
+    )
+    if not isinstance(old, str) or not isinstance(new, str) or not old.strip():
+        return None, None
+    return clip(old, EDIT_CHARS), clip(new, EDIT_CHARS)
+
+
+def tool_key(raw_input: dict[str, Any], tool: str) -> str | None:
+    """What names a call for the kernel's event and the hook's report of it: the command it ran, or the file it wrote."""
+    command, path = _command_and_path(raw_input, tool)
+    return command if command is not None else path
+
+
+def relative_path(path: str | None, root: str) -> str | None:
+    """A file under ``root`` by its path there, any other file as it is.
+
+    The wire contract asks for the worker's logical path, and it is what the Runtime matches a note's diff
+    against to see that a fix was applied; an absolute path would only ever match in the directory it came from.
+    """
+    root = root.replace("\\", "/").rstrip("/")
+    if not path or not root:
+        return path
+    name = path.replace("\\", "/")
+    return name[len(root) + 1 :] if name.startswith(root + "/") else name
+
+
 def _command_and_path(raw_input: dict[str, Any], tool: str) -> tuple[str | None, str | None]:
     """The shell command it ran, and the file it wrote (write tools only)."""
     command = next((raw_input[key] for key in ("command", "query") if raw_input.get(key)), None)
@@ -84,9 +133,17 @@ def _command_and_path(raw_input: dict[str, Any], tool: str) -> tuple[str | None,
 
 
 def from_tool_call(
-    data: dict[str, Any], tool_input: Any, *, iteration: int, fallback_ref: str
+    data: dict[str, Any],
+    tool_input: Any,
+    *,
+    iteration: int,
+    fallback_ref: str,
+    output: Any = None,
 ) -> ToolObservation | None:
-    """A main-session ``TOOL_CALL`` (``{tool_use_id, name, arg, is_error, error?}`` plus its ``TOOL_USE.input``)."""
+    """A main-session ``TOOL_CALL`` (``{tool_use_id, name, arg, is_error, error?}`` plus its ``TOOL_USE.input``).
+
+    ``output`` is the matching ``TOOL_RESULT``'s text: it tells a failure the shell's own exit status hid.
+    """
     tool = clip(data.get("name"), TOOL_NAME_CHARS)
     if tool is None:
         return None
@@ -95,23 +152,145 @@ def from_tool_call(
     if command is None and tool.lower() == "bash":
         # TOOL_USE was not seen: the driver's summary carries the command, or else a path or pattern
         command = clip(data.get("arg"), COMMAND_CHARS)
-    ok = data.get("is_error") is not True
+    failed = data.get("is_error") is True
+    masked = None if failed else masked_exit(command, output)
+    edit_old, edit_new = _edit_texts(raw_input, tool.lower())
     return ToolObservation(
         call_ref=f"m{iteration}:{data.get('tool_use_id') or fallback_ref}"[:256],
         tool=tool.lower(),
-        ok=ok,
+        ok=not failed and masked is None,
         source="main",
         iteration=iteration,
         command=command,
         path=path,
-        error_tail=None if ok else clip(data.get("error"), ERROR_TAIL_CHARS, tail=True),
+        edit_old=edit_old,
+        edit_new=edit_new,
+        exit_code=masked,
+        error_tail=clip(data.get("error") or output, ERROR_TAIL_CHARS, tail=True)
+        if failed or masked is not None
+        else None,
     )
+
+
+def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation | None:
+    """A finished tool call as the opencode-side hook reports it: the tool, its input, its output and exit status."""
+    tool = clip(body.get("tool"), TOOL_NAME_CHARS)
+    call_id = clip(body.get("call_id"), 128)
+    if tool is None or call_id is None:
+        return None
+    args = body.get("args") if isinstance(body.get("args"), dict) else {}
+    command, path = _command_and_path(args, tool.lower())
+    exit_code = body.get("exit")
+    exit_code = (
+        exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
+    )
+    output = body.get("output")
+    masked = (
+        masked_exit(command, output) if exit_code in (None, 0) and tool.lower() == "bash" else None
+    )
+    failed = (
+        (exit_code is not None and exit_code != 0) or masked is not None or bool(body.get("error"))
+    )
+    edit_old, edit_new = _edit_texts(args, tool.lower())
+    return ToolObservation(
+        call_ref=f"h{iteration}:{call_id}"[:256],
+        call_id=call_id,
+        tool=tool.lower(),
+        ok=not failed,
+        source="subagent:opencode" if body.get("subagent") else "main",
+        iteration=iteration,
+        command=command,
+        path=path,
+        edit_old=edit_old,
+        edit_new=edit_new,
+        exit_code=exit_code if masked is None else masked,
+        error_tail=clip(body.get("error") or output, ERROR_TAIL_CHARS, tail=True)
+        if failed
+        else None,
+    )
+
+
+# ---- a failure the shell's own exit status hid ----
+
+_MASK_WINDOW = 1024
+_MARKER_LINE_CHARS = 256
+# ``[exit code: 1]``、``status=2``，或 agent 自己起的标签：``kernel exit=1``
+_MARKER = re.compile(
+    r"^[\s([]*"
+    r"(?P<label>[^\r\n]{0,80}?[ \t:=>-])?"
+    r"(?:exit(?:[ _-]?(?:code|status))?|rc|return[ _-]?code|status)"
+    r"[ \t]*[:=][ \t]*(?P<code>-?[0-9]{1,9})"
+    r"[ \t]*[\])]?\s*$",
+    re.IGNORECASE,
+)
+_STATUS_WORD = re.compile(r"^(?:echo|printf)(?![A-Za-z0-9_-])")
+_CAPTURED = re.compile(r"(?:^|[;&|\n\s])([A-Za-z_][A-Za-z0-9_]*)=\$\?(?:$|[;&|\n\s])")
+
+
+def _last_line(text: Any) -> str | None:
+    """The last non-empty line of ``text``, right-stripped; None when there is none."""
+    if not isinstance(text, str):
+        return None
+    end = len(text.rstrip())
+    if end == 0:
+        return None
+    return text[max(text.rfind("\n", 0, end), text.rfind("\r", 0, end)) + 1 : end]
+
+
+def _prints_status(command: str) -> bool:
+    """The command's last statement prints an exit status: ``$?`` itself, or a variable it was saved into."""
+    quote = ""
+    escaped = False
+    start = 0
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char in ";\n" or command[index : index + 2] in ("&&", "||"):
+            start = index + (2 if char in "&|" else 1)
+        index += 1
+    statement = command[start:].strip()
+    if _STATUS_WORD.match(statement) is None:
+        return False
+    if "$?" in statement:
+        return True
+    saved = {match.group(1) for match in _CAPTURED.finditer(command[-_MASK_WINDOW:])}
+    return any(
+        re.search(rf"\$\{{?{re.escape(name)}\}}?(?![A-Za-z0-9_])", statement) for name in saved
+    )
+
+
+def masked_exit(command: str | None, output: Any) -> int | None:
+    """The non-zero exit status a shell command printed although the tool call itself succeeded.
+
+    An agent that runs ``cmd > log 2>&1; ec=$?; echo "kernel exit=$ec"`` hides the failure behind the echo. It
+    counts only when the command ends by printing the status it captured and that status is the output's last
+    line: a loop that prints ``status: $?`` for each attempt and then succeeds is not a failure.
+    """
+    if not command or "$?" not in command[-_MASK_WINDOW:] or not _prints_status(command):
+        return None
+    line = _last_line(output)
+    if line is None or len(line) > _MARKER_LINE_CHARS:
+        return None
+    match = _MARKER.match(line)
+    if match is None:
+        return None
+    code = int(match.group("code"))
+    return code if code != 0 else None
 
 
 def from_normalized_messages(
     messages: list[dict[str, Any]], *, source: str, iteration: int, agent_key: str
 ) -> list[ToolObservation]:
-    """Tool pairs of a subagent's normalized message stream, where only ``is_error`` tells a failure."""
+    """Tool pairs of a subagent's normalized message stream, where ``is_error`` and a printed exit status tell a failure."""
     uses: dict[str, dict[str, Any]] = {}
     observations: list[ToolObservation] = []
     for index, message in enumerate(messages):
@@ -125,18 +304,29 @@ def from_normalized_messages(
             if tool is None:
                 continue
             failed = message.get("is_error") is True
-            command, path = _command_and_path(use.get("input") or {}, tool.lower())
+            raw_input = use.get("input") or {}
+            command, path = _command_and_path(raw_input, tool.lower())
+            edit_old, edit_new = _edit_texts(raw_input, tool.lower())
+            masked = (
+                masked_exit(command, message.get("content"))
+                if not failed and tool.lower() == "bash"
+                else None
+            )
             observations.append(
                 ToolObservation(
                     call_ref=f"s{iteration}:{agent_key}:{call_id or index}"[:256],
+                    call_id=call_id or None,
                     tool=tool.lower(),
-                    ok=not failed,
+                    ok=not failed and masked is None,
                     source=source,
                     iteration=iteration,
                     command=command,
                     path=path,
+                    edit_old=edit_old,
+                    edit_new=edit_new,
+                    exit_code=masked,
                     error_tail=clip(message.get("content"), ERROR_TAIL_CHARS, tail=True)
-                    if failed
+                    if failed or masked is not None
                     else None,
                 )
             )

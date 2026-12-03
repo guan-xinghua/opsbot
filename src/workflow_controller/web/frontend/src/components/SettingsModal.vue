@@ -64,7 +64,7 @@ const pluginPresentation = new Map([
   }],
   ['crowdmemory', {
     label: '经验召回',
-    description: '工具失败命中历史经验卡时，把卡片作为下一轮输入送给 worker，并上报失败与结局。',
+    description: '工具失败命中历史经验卡时把卡片送给 worker（失败后的下一步，或下一轮输入），上报失败与结局，并为 worker 自己修好的坑代写经验笔记。',
   }],
 ])
 

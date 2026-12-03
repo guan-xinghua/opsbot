@@ -22,11 +22,26 @@ export type RecallCard = {
   reasons: string[]
 }
 
+// where：step = 失败之后、模型下一步之前送到的卡片；boundary = 轮次结尾成为下一轮 prompt 的卡片
 export type RecallPush = {
   iteration: number
+  where: 'step' | 'boundary'
+  step: number | null
   trigger: string
   records: string[]
   cards: RecallCard[]
+}
+
+// 插件代写的经验笔记：worker 自己修好的一个坑（真实的命令失败 → 改了文件 → 同一条命令重跑通过）
+export type RecallNote = {
+  iteration: number
+  title: string
+  topic_key: string
+  fix_kind: string
+  failure_ref: string
+  rerun_ref: string
+  record_ref: string | null
+  revision: number | null
 }
 
 export type RecallToolResult = {
@@ -39,7 +54,7 @@ export type RecallToolResult = {
   path?: string | null
   exit_code?: number | null
   error_tail?: string | null
-  status: 'pending' | 'sent' | 'skipped' | 'dropped'
+  status: 'pending' | 'sent' | 'skipped' | 'held' | 'dropped'
 }
 
 export type RecallError = {
@@ -58,7 +73,14 @@ export type RecallSessionView = {
   failed: number
   sent: number
   injected: number
+  notes: number
+  // graph 节点的结论：passed / failed / skipped / stopped，等复核时是 pending；普通会话为 null
+  verdict: string | null
   pushes: RecallPush[]
+  // 为 worker 修好的坑代写的笔记；held 是留到会话结束才上报的失败数（只读命令、agent 自己打印的退出码）
+  notes_detail?: RecallNote[]
+  held?: number
+  open_pits?: number
   counts: Record<string, number>
   recent: RecallToolResult[]
   errors: RecallError[]
@@ -94,6 +116,8 @@ export type RecallStatusView = {
     sent: number
     injected: number
     pushes: number
+    notes: number
+    verdict: string | null
     last_error: RecallError | null
   }>
 }

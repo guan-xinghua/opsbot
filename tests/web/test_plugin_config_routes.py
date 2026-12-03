@@ -191,6 +191,11 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
         "project": "会话归属的项目，要与卡片适用范围里的 project 一致；卡片按项目隔离。",
         "inject": "命中经验卡时是否注入给 worker。false 是对照组：只上报失败与结局，不推送卡片。",
         "timeout_seconds": "单次调用记忆服务的超时（秒）；超时按这次没有召回处理，不影响会话。",
+        "write_notes": (
+            "会话里出现“真实的命令失败 → 改了文件 → 同一条命令重跑通过”时，是否代写一条经验笔记"
+            "（卡片草稿）交给记忆服务。只读命令的失败、agent 自己打印的退出码不算坑。"
+            "改动只对此后新开的会话生效。"
+        ),
     }
     # the same lookups the routes perform, on the real plugin class through real discovery
     client = _client({"crowdmemory": type(plugin)})

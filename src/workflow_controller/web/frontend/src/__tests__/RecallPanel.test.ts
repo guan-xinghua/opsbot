@@ -31,9 +31,13 @@ const VIEW = {
   failed: 2,
   sent: 4,
   injected: 1,
+  notes: 0,
+  verdict: null,
   pushes: [
     {
       iteration: 1,
+      where: 'boundary',
+      step: 2,
       trigger: 'after_failure',
       records: ['rr_problem-1'],
       cards: [
@@ -132,5 +136,99 @@ describe('RecallPanel', () => {
     await flushPromises()
 
     expect(wrapper.text()).toContain('本会话没有可投递的工具活动')
+  })
+
+  it('tells a card sent right after the failed step from one that became the next prompt', async () => {
+    const card = VIEW.pushes[0]
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({
+        ...VIEW,
+        verdict: 'pending',
+        pushes: [
+          { ...card, where: 'step', step: 1 },
+          { ...card, where: 'boundary', step: 4 },
+        ],
+      }),
+    )
+    const wrapper = mount(RecallPanel, { props: { sessionId: 's1' } })
+    await flushPromises()
+
+    // newest first
+    expect(wrapper.findAll('.recall-push-head').map((item) => item.text())).toEqual([
+      '第 1 轮后 · 失败后召回',
+      '第 1 轮 · 第 1 步前 · 失败后召回',
+    ])
+    // the executor stopped, and the plugin holds the session open until the node is judged
+    expect(wrapper.text()).toContain('已绑定 · 等待节点结论')
+  })
+
+  it('shows the notes written for the pits the worker fixed, and failures held to the end', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({
+        ...VIEW,
+        notes: 2,
+        notes_detail: [
+          {
+            iteration: 1,
+            title: "make: *** [Makefile:120: all] Error 2 → 已修复",
+            topic_key: 'bash/make-error',
+            fix_kind: 'diff',
+            failure_ref: 'h1:call_f',
+            rerun_ref: 'h1:call_r',
+            record_ref: 'problem-0123456789abcdef',
+            revision: 1,
+          },
+          {
+            iteration: 1,
+            title: 'CMake Error at CMakeLists.txt:3 → 已修复',
+            topic_key: 'bash/cmake',
+            fix_kind: 'command',
+            failure_ref: 'h1:call_g',
+            rerun_ref: 'h1:call_s',
+            record_ref: null,
+            revision: null,
+          },
+        ],
+        recent: [
+          {
+            call_ref: 'h1:call_p',
+            tool: 'bash',
+            ok: false,
+            source: 'main',
+            iteration: 1,
+            command: 'ls missing',
+            error_tail: "ls: cannot access 'missing'",
+            status: 'held',
+          },
+        ],
+      }),
+    )
+    const wrapper = mount(RecallPanel, { props: { sessionId: 's1' } })
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('经验笔记')
+    expect(text).toContain('2 条')
+    // newest first, each with what kind of fix it carries
+    const titles = wrapper.findAll('.recall-note .recall-card-title').map((item) => item.text())
+    expect(titles).toEqual([
+      'CMake Error at CMakeLists.txt:3 → 已修复',
+      'make: *** [Makefile:120: all] Error 2 → 已修复',
+    ])
+    expect(wrapper.findAll('.recall-note')[1].text()).toContain('修法：文件改动')
+    expect(wrapper.findAll('.recall-note')[1].text()).toContain('已成草稿 problem-0123456789')
+    expect(wrapper.findAll('.recall-note')[0].text()).toContain('修法：重跑通过的命令')
+    // a failure held back to the end of the session says so
+    expect(wrapper.text()).toContain('会话结束时报')
+  })
+
+  it('shows the verdict of the graph node the session executed', async () => {
+    globalThis.fetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(reply({ ...VIEW, ended: true, verdict: 'failed' }))
+    const wrapper = mount(RecallPanel, { props: { sessionId: 's1' } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('节点未通过')
   })
 })

@@ -214,10 +214,10 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
 
 _MASK_WINDOW = 1024
 _MARKER_LINE_CHARS = 256
-# ``[exit code: 1]``、``status=2``，或 agent 自己起的标签：``kernel exit=1``
+# ``[exit code: 1]``、``status=2``，或 agent 自己起的标签：``kernel exit=1``；标签也常与状态词连写：``KERNEL_EXIT=1``、``build.status=2``
 _MARKER = re.compile(
     r"^[\s([]*"
-    r"(?P<label>[^\r\n]{0,80}?[ \t:=>-])?"
+    r"(?P<label>[^\r\n]{0,80}?[ \t:=>\-_.])?"
     r"(?:exit(?:[ _-]?(?:code|status))?|rc|return[ _-]?code|status)"
     r"[ \t]*[:=][ \t]*(?P<code>-?[0-9]{1,9})"
     r"[ \t]*[\])]?\s*$",
@@ -271,7 +271,7 @@ def _prints_status(command: str) -> bool:
 def masked_exit(command: str | None, output: Any) -> int | None:
     """The non-zero exit status a shell command printed although the tool call itself succeeded.
 
-    An agent that runs ``cmd > log 2>&1; ec=$?; echo "kernel exit=$ec"`` hides the failure behind the echo. It
+    An agent that runs ``cmd > log 2>&1; ec=$?; echo "KERNEL_EXIT=$ec"`` hides the failure behind the echo. It
     counts only when the command ends by printing the status it captured and that status is the output's last
     line: a loop that prints ``status: $?`` for each attempt and then succeeds is not a failure.
     """

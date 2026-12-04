@@ -140,6 +140,9 @@ def test_only_write_tools_name_a_file_the_runtime_will_take_as_written() -> None
         ('cmd; echo "exit=$?" | tee out.txt', "exit=1", 1),
         ('cmd; echo "a; exit=$?"', "a; exit=3", 3),
         ('cmd\necho "rc: $?"', "rc: 9\n\n\n", 9),
+        # the agent's own label glued to the status word, as a run whose output went to a log reports it
+        ('cmd > log 2>&1; RC=$?; echo "KERNEL_EXIT=$RC"', "KERNEL_EXIT=1", 1),
+        ('cmd; s=$?; echo "build.status=$s"', "build.status=2", 2),
         # a status printed for each attempt of a loop that then succeeded is not a failure
         (
             'for i in 1 2 3; do cmd && break; echo "status: $?"; done; echo done',
@@ -153,6 +156,8 @@ def test_only_write_tools_name_a_file_the_runtime_will_take_as_written() -> None
         # the status is not the last line, or the line is not a status
         ("cmd; echo rc=$?", "rc=1\nmore output\n", None),
         ("cmd; echo " + "x" * 90 + " exit=$?", "x" * 90 + " exit=1", None),
+        # letters glued to the status word without a separator are some other word
+        ('cmd; echo "Xexit=$?"', "Xexit=1", None),
         ("cmd; echo exit=$?", "", None),
         ("cmd; s=$?; echo done rc=$s ok", "done rc=4 ok", None),
         ('name=foo; cmd; echo "exit=$name"', "exit=5", None),
@@ -166,12 +171,15 @@ def test_only_write_tools_name_a_file_the_runtime_will_take_as_written() -> None
         "piped-to-tee",
         "separator-in-quotes",
         "newline-separated",
+        "label-glued-underscore",
+        "label-glued-dot",
         "retry-loop",
         "log-viewer",
         "traceback-viewer",
         "traceback-then-echo",
         "not-last-line",
         "label-too-long",
+        "letters-glued-to-status-word",
         "no-output",
         "text-after-status",
         "not-a-status-variable",

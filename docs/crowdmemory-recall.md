@@ -73,9 +73,10 @@ agent 常把真实命令包一层，自己接管退出码：
 
 ```bash
 python3 -m ttk kernel -i cases.csv > kernel.log 2>&1; ec=$?; echo "kernel => exit $ec" >> exit-codes.txt; echo "kernel exit=$ec"
+python3 -m ttk kernel -i cases.csv > kernel.log 2>&1; RC=$?; echo "… # exit_code=$RC" >> exit-codes.txt; echo "KERNEL_EXIT=$RC"
 ```
 
-shell 的退出码是 0，运行时不会把它标成失败，而那条命令其实失败了（上面这条取自一次真实运行，三条 ttk 命令都是这样报错的）。规则：命令的**最后一条语句**在打印退出码（`$?` 本身，或先存进变量再打印），并且输出的**最后一个非空行**是退出码标记——`[exit code: 1]`、`status=2`、`kernel exit=1`，标记前允许一段不超过 80 字符的标签——且数值非零，才算失败；退出码取标记里的数。
+shell 的退出码是 0，运行时不会把它标成失败，而那条命令其实失败了（两条都取自真实运行：前一条的末行是 `kernel exit=1`，后一条的末行是 `KERNEL_EXIT=1`；后一种写法原先认不出来，那次运行里三条 ttk 命令都失败了，全被当成成功）。规则：命令的**最后一条语句**在打印退出码（`$?` 本身，或先存进变量再打印），并且输出的**最后一个非空行**是退出码标记——`[exit code: 1]`、`status=2`、`kernel exit=1`；标记前允许一段不超过 80 字符的标签，标签与状态词之间用空格、冒号、下划线、点等分隔，连写的 `KERNEL_EXIT=1`、`build.status=2` 也算——且数值非零，才算失败；退出码取标记里的数。
 
 只认 agent 自己打印的状态，不按输出文本猜：`cat` 一份带 traceback 的日志不是失败，循环里先打印每次尝试的 `status: $?` 最后成功的也不是。代价是输出里只有 traceback、命令没打印状态的失败识别不了。
 

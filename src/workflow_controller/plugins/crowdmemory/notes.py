@@ -15,9 +15,9 @@
 """Notes written for the worker: the pits it fixed itself, found in its tool results as they are forwarded.
 
 CrowdMemory 的设计里，笔记由 agent 自己在阶段边界调 ``memory_note`` 写；经 Workflow Controller 驱动的 worker
-没有这个工具，所以由插件代写——机械地，只凭工具做过的事：一条真实的命令失败了，随后有文件被修改，
-同一条命令重新运行后通过。Runtime 收到笔记后按它自己的本机证据规则（``local@1``）判定能不能成草稿，
-这里的判定与那条规则对齐：只读命令的失败、agent 自己打印退出码的失败都不算坑。
+没有这个工具，所以由插件代写——机械地，只凭工具做过的事：一条真实的命令失败了，随后改了文件、或者执行了别的
+真实命令，同一条命令重新运行后通过。Runtime 收到笔记后按它自己的本机证据规则（``local@1``）判定能不能成草稿，
+这里的判定与那条规则对齐：只读命令的失败、agent 自己打印退出码的失败都不算坑，只读命令和打印状态也不算修法。
 """
 
 from __future__ import annotations
@@ -40,6 +40,10 @@ ERROR_LINE_CHARS = 200
 MAX_PITS = 64
 # 一条笔记最多列出这么多次文件修改
 MAX_EDITS = 6
+# 一条笔记最多列出这么多条失败之后执行的命令（列最早的那几条）
+MAX_FIX_COMMANDS = 6
+# 命令型修法的正文最多这么长
+FIX_COMMAND_CHARS = 2000
 
 # 与 Runtime 的 local_evidence 同一份名单：只读的工具、只读的程序、git 的只读子命令、打印用的程序
 READ_ONLY_TOOLS = frozenset(
@@ -197,7 +201,7 @@ def step_key(command: str) -> str:
     return " ".join(command.split())
 
 
-# ---- pairing: a real failure, then file changes, then the same step passing ----
+# ---- pairing: a real failure, then file changes or other real commands, then the same step passing ----
 
 
 @dataclass
@@ -207,6 +211,10 @@ class Pit:
     failure: ToolObservation
     # successful file changes since the failure
     writes: list[ToolObservation] = field(default_factory=list)
+    # the first successful real commands since the failure
+    commands: list[ToolObservation] = field(default_factory=list)
+    # how many successful real commands ran since the failure
+    command_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -251,7 +259,14 @@ class NoteTaker:
                 self.pits[key] = Pit(failure=observation)
             return None
         pit = self.pits.pop(key, None)
-        if pit is None or not pit.writes:
+        if not is_probe(observation.command):
+            # what the worker ran besides looking around may be what fixed another pit that is still open
+            for other in self.pits.values():
+                other.command_count += 1
+                if len(other.commands) < MAX_FIX_COMMANDS:
+                    other.commands.append(observation)
+        if pit is None or not (pit.writes or pit.commands):
+            # nothing happened before the rerun passed, or the worker only looked around: not a fix
             return None
         return note_draft(pit, observation, where=self.where, root=self.root)
 
@@ -327,16 +342,39 @@ def _diff_fix(writes: list[ToolObservation], root: str) -> dict[str, Any] | None
     return {"kind": "diff", "diff": "".join(hunks)} if hunks else None
 
 
-def _learned(writes: list[ToolObservation], rerun: ToolObservation, root: str) -> str:
-    lines = ["改动："]
-    for write in writes:
-        path = _relative(write.path or "", root)
-        if write.edit_old is not None and write.edit_new is not None:
-            lines.append(
-                f"- {path}：把「{_excerpt(write.edit_old)}」改成「{_excerpt(write.edit_new)}」"
-            )
-        else:
-            lines.append(f"- {path}：写入文件")
+def _command_fix(commands: list[ToolObservation]) -> dict[str, Any] | None:
+    """The real commands that ran between the failure and the passing rerun as the fix; None when there was none.
+
+    One command per line in the order they ran: the worker ran all of them before the step passed, and nothing in
+    the results says which of them did it.
+    """
+    texts = [(item.command or "").strip() for item in commands]
+    return {"kind": "command", "command": "\n".join(texts)[:FIX_COMMAND_CHARS]} if texts else None
+
+
+def _learned(
+    writes: list[ToolObservation],
+    commands: list[ToolObservation],
+    command_count: int,
+    rerun: ToolObservation,
+    root: str,
+) -> str:
+    lines: list[str] = []
+    if writes:
+        lines.append("改动：")
+        for write in writes:
+            path = _relative(write.path or "", root)
+            if write.edit_old is not None and write.edit_new is not None:
+                lines.append(
+                    f"- {path}：把「{_excerpt(write.edit_old)}」改成「{_excerpt(write.edit_new)}」"
+                )
+            else:
+                lines.append(f"- {path}：写入文件")
+    if commands:
+        lines.append("失败之后执行的命令：")
+        lines.extend(f"- {(item.command or '').strip()}" for item in commands)
+        if command_count > len(commands):
+            lines.append(f"- 另有 {command_count - len(commands)} 条，没有列出")
     command = (rerun.command or "").strip()
     lines.append(f"验证：重新运行同一条命令通过：\n      {command[:COMMAND_CHARS]}")
     return "\n".join(lines)
@@ -350,20 +388,33 @@ def topic_key(error_line: str) -> str:
 
 
 def note_draft(pit: Pit, rerun: ToolObservation, *, where: str = "", root: str = "") -> NoteDraft:
-    """The note for a pit that closed: what failed, what was changed, what passed — nothing but what the tools did."""
+    """The note for a pit that closed: what failed, what the worker did, what passed — nothing but what the tools did."""
     failure = pit.failure
     diagnosis = error_line(failure.error_tail)
     writes = pit.writes[:MAX_EDITS]
-    fix = _diff_fix(writes, root) or {
-        "kind": "command",
-        "command": (rerun.command or "")[:COMMAND_CHARS],
-    }
+    commands = pit.commands[:MAX_FIX_COMMANDS]
+    # the edits say most exactly what was changed; with none, the commands that ran are the fix; a whole file
+    # written with no text to show leaves only the command that passed
+    fix = (
+        _diff_fix(writes, root)
+        or _command_fix(commands)
+        or {
+            "kind": "command",
+            "command": (rerun.command or "")[:COMMAND_CHARS],
+        }
+    )
     command = (failure.command or "").strip()[:SEGMENT_CHARS]
+    if not commands:
+        why = "同一会话里随后修改了文件，重新运行同一条命令后通过：这是一个已经修好的坑。"
+    elif writes:
+        why = "同一会话里随后修改了文件，也执行了别的命令，重新运行同一条命令后通过：这是一个已经修好的坑。"
+    else:
+        why = "同一会话里没有改文件，只执行了别的命令，重新运行同一条命令就通过了：多半是这些命令修好的。"
     content = {
         "what": f"运行下面的命令失败：\n{command}\n报错：{diagnosis}"[:SEGMENT_CHARS],
-        "why": "同一会话里随后修改了文件，重新运行同一条命令后通过：这是一个已经修好的坑。",
+        "why": why,
         "where": where[:SEGMENT_CHARS],
-        "learned": _learned(writes, rerun, root)[:SEGMENT_CHARS],
+        "learned": _learned(writes, commands, pit.command_count, rerun, root)[:SEGMENT_CHARS],
     }
     title = f"{diagnosis[: TITLE_CHARS - 6]} → 已修复"
     payload = {
@@ -373,7 +424,7 @@ def note_draft(pit: Pit, rerun: ToolObservation, *, where: str = "", root: str =
         "topic_key": topic_key(diagnosis),
         "content": content,
         "evidence_refs": [
-            *(f"call:{item.call_ref}" for item in (failure, rerun, *writes[:3])),
+            *(f"call:{item.call_ref}" for item in (failure, rerun, *writes[:3], *commands[:3])),
         ],
         "fix": fix,
     }
@@ -388,6 +439,7 @@ def note_draft(pit: Pit, rerun: ToolObservation, *, where: str = "", root: str =
 
 __all__ = [
     "MAX_EDITS",
+    "MAX_FIX_COMMANDS",
     "MAX_PITS",
     "NoteDraft",
     "NoteTaker",

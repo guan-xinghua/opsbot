@@ -1372,6 +1372,51 @@ async def test_a_pit_the_worker_fixed_becomes_a_note_right_after_the_passing_rer
     assert (plugin.totals["notes_written"], plugin.totals["notes_failed"]) == (1, 0)
 
 
+async def test_a_pit_the_worker_fixed_with_a_command_alone_becomes_a_command_note(
+    runtime: FakeRuntime,
+) -> None:
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker)
+    runtime.answer("step.before", recall())
+    runtime.answer(
+        "note", (200, {"ok": True, "result": {"record_ref": "problem-abc", "revision": 1}})
+    )
+    error = "ModuleNotFoundError: No module named 'numpy'"
+
+    assert await plugin.after_tool(_hook_failure("python3 -m ttk info", error)) != {}
+    # the worker installs what was missing, then runs the same command again and it passes; no file was edited
+    await plugin.after_tool(_hook_success("call_l", tool="bash", args={"command": "ls -la venv"}))
+    await plugin.after_tool(
+        _hook_success("call_i", tool="bash", args={"command": "pip install numpy"})
+    )
+    await plugin.after_tool(
+        _hook_success("call_r", tool="bash", args={"command": "python3 -m ttk info"})
+    )
+
+    assert runtime.kinds() == [
+        "session.start",
+        "tool.result",
+        "step.before",
+        "tool.result",
+        "tool.result",
+        "tool.result",
+        "note",
+    ]
+    note = runtime.sent("note")[0]["payload"]
+    assert note["title"] == f"{error} → 已修复"
+    assert note["fix"] == {"kind": "command", "command": "pip install numpy"}
+    assert note["evidence_refs"] == ["call:h1:call_f", "call:h1:call_r", "call:h1:call_i"]
+    assert note["content"]["learned"] == (
+        "失败之后执行的命令：\n- pip install numpy\n验证：重新运行同一条命令通过：\n      python3 -m ttk info"
+    )
+    view = plugin.session_view("s1")
+    assert view is not None
+    assert [
+        (item["title"], item["record_ref"], item["fix_kind"]) for item in view["notes_detail"]
+    ] == [(f"{error} → 已修复", "problem-abc", "command")]
+    assert (plugin.totals["notes_written"], plugin.totals["notes_failed"]) == (1, 0)
+
+
 async def test_a_pit_the_event_stream_alone_tells_of_is_noted_at_the_boundary(
     runtime: FakeRuntime,
 ) -> None:
@@ -1407,7 +1452,7 @@ async def test_a_pit_the_event_stream_alone_tells_of_is_noted_at_the_boundary(
         ),
         (
             [("fail", "make", MAKE_ERROR), ("pass", "ls -la", None), ("pass", "make", None)],
-            "nothing was changed, only retried",
+            "the worker only looked around before the retry: nothing that could be the fix",
         ),
         (
             [

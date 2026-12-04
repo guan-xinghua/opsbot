@@ -7,6 +7,7 @@ import re
 import pytest
 
 from workflow_controller.plugins.crowdmemory.notes import (
+    MAX_FIX_COMMANDS,
     NoteTaker,
     is_printed,
     is_probe,
@@ -153,11 +154,90 @@ def test_a_whole_file_written_names_the_command_that_passed_as_the_fix() -> None
     assert "- CMakeLists.txt：写入文件" in draft.payload["content"]["learned"]
 
 
+def test_a_pit_fixed_by_commands_alone_names_those_commands_as_the_fix() -> None:
+    taker = NoteTaker(where=WHERE)
+    error = "ModuleNotFoundError: No module named 'numpy'"
+    taker.feed(_bash("f", "python3 -m ttk info", ok=False, error=f"Traceback …\n{error}"))
+    # looking around is not a fix, so it is not listed
+    taker.feed(_bash("l", "ls -la venv", ok=True))
+    taker.feed(_bash("i", 'pip install "numpy>=1.19,<2.0"', ok=True))
+    taker.feed(_bash("c", 'python3 -c "import numpy; print(numpy.__version__)"', ok=True))
+
+    draft = taker.feed(_bash("r", "python3 -m ttk info", ok=True))
+
+    assert draft is not None and draft.fix_kind == "command"
+    payload = draft.payload
+    assert payload["title"] == f"{error} → 已修复"
+    # one command per line, in the order they ran
+    assert payload["fix"] == {
+        "kind": "command",
+        "command": (
+            'pip install "numpy>=1.19,<2.0"\npython3 -c "import numpy; print(numpy.__version__)"'
+        ),
+    }
+    assert payload["evidence_refs"] == ["call:f", "call:r", "call:i", "call:c"]
+    assert payload["content"] == {
+        "what": f"运行下面的命令失败：\npython3 -m ttk info\n报错：{error}",
+        "why": "同一会话里没有改文件，只执行了别的命令，重新运行同一条命令就通过了：多半是这些命令修好的。",
+        "where": WHERE,
+        "learned": (
+            "失败之后执行的命令：\n"
+            '- pip install "numpy>=1.19,<2.0"\n'
+            '- python3 -c "import numpy; print(numpy.__version__)"\n'
+            "验证：重新运行同一条命令通过：\n      python3 -m ttk info"
+        ),
+    }
+
+
+def test_with_an_edit_the_diff_is_the_fix_and_the_commands_are_listed_too() -> None:
+    taker = NoteTaker(where=WHERE)
+    taker.feed(_bash("f", "make", ok=False, error=MAKE_ERROR))
+    taker.feed(_bash("i", "apt-get install -y libssl-dev", ok=True))
+    taker.feed(_edit("e", old="#include <cstdio>", new="#include <cstring>"))
+
+    draft = taker.feed(_bash("r", "make", ok=True))
+
+    assert draft is not None and draft.fix_kind == "diff"
+    payload = draft.payload
+    assert payload["evidence_refs"] == ["call:f", "call:r", "call:e", "call:i"]
+    assert payload["content"]["why"] == (
+        "同一会话里随后修改了文件，也执行了别的命令，重新运行同一条命令后通过：这是一个已经修好的坑。"
+    )
+    assert payload["content"]["learned"] == (
+        "改动：\n- src/a.cpp：把「#include <cstdio>」改成「#include <cstring>」\n"
+        "失败之后执行的命令：\n- apt-get install -y libssl-dev\n"
+        "验证：重新运行同一条命令通过：\n      make"
+    )
+
+
+def test_only_the_first_commands_after_a_failure_are_listed_and_the_rest_are_counted() -> None:
+    taker = NoteTaker(where=WHERE)
+    taker.feed(_bash("f", "make", ok=False, error=MAKE_ERROR))
+    for index in range(MAX_FIX_COMMANDS + 2):
+        taker.feed(_bash(f"c{index}", f"step-{index}", ok=True))
+
+    draft = taker.feed(_bash("r", "make", ok=True))
+
+    assert draft is not None
+    assert draft.payload["fix"]["command"].splitlines() == [
+        f"step-{index}" for index in range(MAX_FIX_COMMANDS)
+    ]
+    assert draft.payload["content"]["learned"].splitlines()[-3:] == [
+        "- 另有 2 条，没有列出",
+        "验证：重新运行同一条命令通过：",
+        "      make",
+    ]
+
+
 @pytest.mark.parametrize(
     ("after", "why"),
     [
-        ([_bash("x", "make -j8", ok=True)], "another command passed"),
-        ([_bash("r", "make", ok=True)], "nothing was changed before the rerun"),
+        ([_bash("x", "make -j8", ok=True)], "another command passing does not close the pit"),
+        ([_bash("r", "make", ok=True)], "nothing happened before the rerun passed"),
+        (
+            [_bash("l", "ls -la", ok=True), _bash("r", "make", ok=True)],
+            "the worker only looked around: nothing that could be the fix",
+        ),
         (
             [
                 _edit("e"),
@@ -167,7 +247,7 @@ def test_a_whole_file_written_names_the_command_that_passed_as_the_fix() -> None
             "the step failed again after the change: that change was not the fix",
         ),
     ],
-    ids=["other-command", "no-change", "failed-again"],
+    ids=["other-command", "no-change", "looked-around", "failed-again"],
 )
 def test_what_does_not_close_a_pit(after: list[ToolObservation], why: str) -> None:
     taker = NoteTaker(where=WHERE)

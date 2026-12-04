@@ -6,4 +6,4 @@ endpoint: ""         # Runtime 的 endpoint.json 路径（或其所在目录）�
 project: work        # 与卡片 applicability.project 对齐
 inject: true         # 命中经验卡时是否注入给 worker；false = 对照组（只上报失败与结局，不推送卡片）
 timeout_seconds: 2.0 # 单次 Runtime 调用超时
-write_notes: true      # 会话里出现“真实的命令失败 → 改了文件 → 同一条命令重跑通过”时代写一条经验笔记（卡片草稿）
+write_notes: true      # 会话里出现“真实的命令失败 → 改了文件或执行了别的命令 → 同一条命令重跑通过”时代写一条经验笔记（卡片草稿）

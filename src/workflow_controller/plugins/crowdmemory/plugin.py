@@ -89,10 +89,11 @@ NODE_VERDICT_QUERY = "SELECT data FROM run_events WHERE run_id = ? AND event_typ
 # 节点的结论 → goal.changed 的 operation：passed 目标达成，failed 目标受阻；其余（skipped、stopped）不表达目标
 NODE_OPERATIONS = {"passed": "complete", "failed": "block"}
 NODE_TERMINAL = ("passed", "failed", "skipped", "stopped")
-# 等节点结论：先等一小会儿再查，之后间隔渐长。复核可能很慢，所以最多等半小时
+# 等节点结论：先等一小会儿再查，之后间隔渐长。复核可能很慢——op-develop 里“分析需求”的复核超过了半小时
+# （2026-12-04 实测）——所以上限放到 6 小时。节点终归会随运行结束拿到终态，上限只防运行卡死时会话永远不封存。
 VERDICT_FIRST_POLL_SECONDS = 2.0
 VERDICT_POLL_SECONDS = 15.0
-VERDICT_WAIT_SECONDS = 30 * 60
+VERDICT_WAIT_SECONDS = 6 * 60 * 60
 
 
 @dataclass(frozen=True)

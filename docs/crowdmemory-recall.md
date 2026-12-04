@@ -188,8 +188,8 @@ Runtime 判定一条笔记靠的是任务的工具结果**按到达顺序**排�
 | passed | `complete` | `node:passed` |
 | failed | `block` | `node:failed` |
 | skipped / stopped | 不发 | `node:skipped` / `node:stopped` |
-| 还在 running | 先不封存：2 秒后首查，间隔渐长到 15 秒，最多等 30 分钟 | — |
-| 等满 30 分钟仍没有结论 | 按会话自己的结局 | `{kind}:{stop_reason}` |
+| 还在 running | 先不封存：2 秒后首查，间隔渐长到 15 秒，最多等 6 小时（复核可能很慢：op-develop 里“分析需求”的复核超过了半小时） | — |
+| 等满 6 小时仍没有结论 | 按会话自己的结局 | `{kind}:{stop_reason}` |
 
 被否决后重试的节点：引擎在开始下一次尝试之前，就为上一次尝试记了 failed，所以那一次仍然按失败封存。等结论期间会话被删除，或者插件被卸载，等待随之作废。
 

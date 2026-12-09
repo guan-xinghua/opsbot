@@ -22,10 +22,11 @@ export type RecallCard = {
   reasons: string[]
 }
 
-// where：step = 失败之后、模型下一步之前送到的卡片；boundary = 轮次结尾成为下一轮 prompt 的卡片
+// where：step = 失败之后、模型下一步之前送到的卡片；node_start = 节点第一条工具调用之后送到的卡片；
+// boundary = 轮次结尾成为下一轮 prompt 的卡片
 export type RecallPush = {
   iteration: number
-  where: 'step' | 'boundary'
+  where: 'step' | 'node_start' | 'boundary'
   step: number | null
   trigger: string
   records: string[]

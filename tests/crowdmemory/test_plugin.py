@@ -19,13 +19,19 @@ from workflow_controller.config.settings import LoopConfig
 from workflow_controller.core.loop import SingleLoopEngine
 from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.plugin.registry import PluginRegistry
-from workflow_controller.plugins.crowdmemory.bridge import RECALL_LEAD, recall_feedback, step_recall
+from workflow_controller.plugins.crowdmemory.bridge import (
+    RECALL_LEAD,
+    node_start_recall,
+    recall_feedback,
+    step_recall,
+)
 from workflow_controller.plugins.crowdmemory.plugin import (
     HOOK_FILE,
     HOOK_PATH,
     BridgeSettings,
     CrowdMemoryPlugin,
     hook_config_line,
+    node_tags,
 )
 from workflow_controller.plugins.crowdmemory.router import build_router
 from workflow_controller.session.events import Event, EventType
@@ -910,6 +916,120 @@ async def test_a_hook_report_from_a_subagent_does_not_swallow_a_later_main_sessi
     assert [item["payload"]["call_ref"] for item in runtime.sent("tool.result")] == [
         "h1:call_1",
         "m1:prt_1",
+    ]
+    await unload(plugin)
+
+
+# ---- node start: the node's opening cards, asked for by the node's tags before anything is reported ----
+
+OPENING_CARD = "【群体记忆】跑 ttk 之前先加 --plat Ascend950PR_957b"
+CARD_REF = "problem-1183514018f3a4770ce6c605a1d2ea29"
+
+
+def _node_executor(name: str) -> Worker:
+    """An executor session of a graph node, named the way the graph engine names it."""
+    executor = Worker("exec", role="executor", native="ses_root")
+    executor.config.name = name
+    return executor
+
+
+@pytest.mark.parametrize(
+    ("name", "tags"),
+    [
+        ("graph:blackbox-run-l2-100pct", ["blackbox-run-l2-100pct"]),
+        ("graph:kernel-impl:branch-2-kernel-bringup", ["kernel-impl", "kernel-bringup"]),
+        ("graph:design-branches:branch-0", ["design-branches"]),
+        ("graph:verify:kernel-impl:branch-1-run-20pct", []),
+        ("worker", []),
+    ],
+)
+def test_node_tags_name_a_node_s_work_without_its_branch_number(name: str, tags: list[str]) -> None:
+    assert node_tags(name) == tags
+
+
+async def test_the_first_call_of_a_graph_node_asks_for_the_opening_cards_with_the_node_tags(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall(OPENING_CARD))
+    plugin, _ = wire_plugin(
+        runtime, _node_executor("graph:kernel-impl:branch-1-run-20pct"), node_start_push=True
+    )
+
+    first = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    second = await plugin.after_tool(
+        _hook_success("call_2", tool="bash", args={"command": "ls op"})
+    )
+
+    assert first == {"inject": {"text": node_start_recall(OPENING_CARD), "record_refs": [CARD_REF]}}
+    assert second == {}
+    assert runtime.kinds() == ["session.start", "step.before"]
+    assert runtime.sent("step.before")[0]["payload"] == {
+        "session_handle": "ash_1",
+        "step": 1,
+        "query_text": "`kernel-impl` `run-20pct`",
+    }
+    view = plugin.session_view("exec")
+    assert view is not None
+    assert [(push["where"], push["step"]) for push in view["pushes"]] == [("node_start", 1)]
+    assert (plugin.totals["node_start_asked"], plugin.totals["node_start_pushed"]) == (1, 1)
+    # an opening card is not a recall after a failure
+    assert plugin.totals["recall_asked"] == 0
+    await unload(plugin)
+
+
+async def test_the_opening_cards_are_asked_only_with_the_setting_on_in_a_node_that_can_be_pushed_to(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall(OPENING_CARD))
+    for executor, settings in (
+        (_node_executor("graph:blackbox-run-l2-100pct"), {}),
+        (Worker("plain", native="ses_root"), {"node_start_push": True}),
+        (
+            _node_executor("graph:blackbox-run-l2-100pct"),
+            {"inject": False, "node_start_push": True},
+        ),
+    ):
+        plugin, _ = wire_plugin(runtime, executor, **settings)
+        call = _hook_success("call_1", tool="bash", args={"command": "ls"})
+        assert await plugin.after_tool(call) == {}
+        await unload(plugin)
+    assert "step.before" not in runtime.kinds()
+
+    plugin, _ = wire_plugin(
+        runtime, _node_executor("graph:blackbox-run-l2-100pct"), node_start_push=True
+    )
+    call = _hook_success("call_1", tool="bash", args={"command": "ls"})
+    assert await plugin.after_tool(call) != {}
+    asked = runtime.sent("step.before")[0]["payload"]
+    assert asked["query_text"] == "`blackbox-run-l2-100pct`"
+    await unload(plugin)
+
+
+async def test_a_first_call_that_fails_gets_the_opening_cards_and_the_failure_card_together(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall(OPENING_CARD), recall())
+    plugin, _ = wire_plugin(
+        runtime, _node_executor("graph:kernel-impl:branch-1-kernel-bringup"), node_start_push=True
+    )
+
+    answer = await plugin.after_tool(dict(HOOK_CALL))
+
+    assert answer == {
+        "inject": {
+            "text": node_start_recall(OPENING_CARD) + "\n\n" + step_recall(CARD),
+            "record_refs": [CARD_REF, CARD_REF],
+        }
+    }
+    # the opening cards are asked for before the failure is reported: the Runtime pushes at a session's start
+    # only while no failure is waiting for it
+    assert runtime.kinds() == ["session.start", "step.before", "tool.result", "step.before"]
+    assert [sent["payload"]["step"] for sent in runtime.sent("step.before")] == [1, 2]
+    view = plugin.session_view("exec")
+    assert view is not None
+    assert [(push["where"], push["step"]) for push in view["pushes"]] == [
+        ("node_start", 1),
+        ("step", 2),
     ]
     await unload(plugin)
 

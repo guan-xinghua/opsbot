@@ -134,12 +134,13 @@ function reasonLabel(signal: string): string {
 
 function triggerLabel(trigger: string): string {
   if (trigger === 'after_failure') return '失败后召回'
-  if (trigger === 'session_start') return '会话开始'
+  if (trigger === 'session_start') return '节点开始召回'
   return trigger
 }
 
 function whereLabel(push: RecallPush): string {
-  // 步级召回发生在失败之后、模型下一步之前；轮次结尾的召回成为下一轮的 prompt
+  // 节点开始的召回在节点第一条工具调用之后；步级召回在失败之后、模型下一步之前；轮次结尾的召回成为下一轮的 prompt
+  if (push.where === 'node_start') return `第 ${push.iteration} 轮 · 节点开始`
   return push.where === 'step'
     ? `第 ${push.iteration} 轮 · 第 ${push.step} 步前`
     : `第 ${push.iteration} 轮后`

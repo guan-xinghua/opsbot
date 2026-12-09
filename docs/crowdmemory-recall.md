@@ -1,6 +1,6 @@
 # CrowdMemory 经验召回插件
 
-> 把 worker 会话里的工具失败与任务结局翻译成 CrowdMemory 的 `memory-agent-ingress/v1` 事件。失败命中历史经验卡时，把卡片送给 worker——工具调用一失败就送到它下一步的面前（步级召回），或者在轮次结尾作为下一轮的 prompt。worker 自己修好的坑，由插件代写成经验笔记，经 Runtime 与中心变成下一张卡片。插件只讲这份公开线协议，不依赖 CrowdMemory 的任何包；`enabled: false`（默认）时对既有行为零影响。
+> 把 worker 会话里的工具失败与任务结局翻译成 CrowdMemory 的 `memory-agent-ingress/v1` 事件。失败命中历史经验卡时，把卡片送给 worker——工具调用一失败就送到它下一步的面前（步级召回），或者在轮次结尾作为下一轮的 prompt。graph 执行节点一开始，也把适用于这个节点的卡送到它第一步之后（节点开始召回，可选）。worker 自己修好的坑，由插件代写成经验笔记，经 Runtime 与中心变成下一张卡片。插件只讲这份公开线协议，不依赖 CrowdMemory 的任何包；`enabled: false`（默认）时对既有行为零影响。
 
 ## 1. 定位
 
@@ -54,7 +54,7 @@ crowdmemory 插件 ──note（worker 修好的坑）──▶ Runtime（本机
 | `TOOL_RESULT`（`{tool_use_id, content}`） | awaited 观察者 | 留下输出的尾部，供紧随其后的 `TOOL_CALL` 判断退出码有没有被掩盖 | — |
 | `TOOL_CALL`（`{tool_use_id, name, arg, is_error, error?}`） | awaited 观察者 | 归一成一条工具观察，进缓冲 | 冲刷时 `tool.result` |
 | `SUBAGENT_STOP`（`{agent_id, agent_type, messages}`） | awaited 观察者 | 把事件里带的工具结果归一成工具观察，记在该子代理停下的位置 | 冲刷时 `tool.result` |
-| 内核 hook 服务 `POST /plugins/crowdmemory/after-tool` | 插件装载时注册的路由 | 每条 bash/edit/write 的结果按发生顺序到达：失败立刻上报并要卡（步级召回），首次失败之后带命令的成功结果也立刻上报，配对闭合时写笔记 | `tool.result` + `step.before` + `note` |
+| 内核 hook 服务 `POST /plugins/crowdmemory/after-tool` | 插件装载时注册的路由 | 执行节点的第一次回调先按节点名要一次卡（节点开始召回），然后每条 bash/edit/write 的结果按发生顺序到达：失败立刻上报并要卡（步级召回），首次失败之后带命令的成功结果也立刻上报，配对闭合时写笔记 | `tool.result` + `step.before` + `note` |
 | `iteration_boundary` | 拦截器，priority 9 | 冲刷 → 未消化失败则 `step.before` → 命中则 block | `step.before` |
 | `SESSION_OUTCOME`（`{kind, stop_reason, …}`） | awaited 观察者 | 冲刷 → 上报留到最后的失败 → 等节点结论（graph 节点的执行者）→ 结局翻译 → 封存 | `tool.result` + `goal.changed` + `session.end` |
 | `session_delete` | awaited 观察者 | 丢弃内存状态 | — |
@@ -99,17 +99,21 @@ shell 的退出码是 0，运行时不会把它标成失败，而那条命令其
 
 ## 4. 何时触发召回
 
-两个时机，规则不同。
+三个时机，规则不同。
+
+**节点开始——执行节点的第一次工具调用之后。** `node_start_push` 为 true 时，graph 工作流每个执行节点的第一次钩子回调先做一件事：把这个节点的名字拆成标签（子图名，和去掉分支号的节点名——`graph:kernel-impl:branch-1-run-20pct` 是 `` `kernel-impl` `run-20pct` ``），放进反引号作为 `query_text`，发一次 `step.before {session_handle, step, query_text}`。Runtime 在会话的第一次 `step.before` 上走它自己的 `session_start` 触发：按符号命中找适用于这个节点的卡。这一步必须排在任何失败上报之前——Runtime 只在没有待处理失败时才走 `session_start`。每个节点只问一次；普通会话（名字不是 `graph:` 开头）没有节点可依据，不问。卡片那边的约定是在适用范围（`where`）里用反引号列出适用节点，Runtime 写笔记时会把反引号里的词记作符号。
+
+这一路推的是“动手之前就该知道”的卡：环境配方、工具约束、规范。它们没有报错签名可挂，失败之后再推已经晚了。Runtime 侧要把 `session_start` 推送策略配成“必须命中符号”（`require: [code_symbol]`），否则它会把得分最高的前三张推给每一个节点——那是 profile 的默认值。
 
 **步级——工具调用一结束。** 钩子只在看起来失败时回调：退出码非 0，或者 shell 退出码是 0 但输出最后一行是非零的退出码标记（插件再按上一节的规则判定）。插件收到回调后把这条失败立刻发给 Runtime，接着发 `step.before`；命中卡片就把卡片交回钩子。这里不看“有没有恢复”——卡片赶在模型下一步之前送到，恢复得再快也还没发生。`inject: false`（对照组）时只上报失败，不发 `step.before`。
 
 **轮次结尾。** 只看一件事：**未消化失败**。把上次边界以来的工具观察按 worker 实际经历的顺序排开（子代理的结果排在该子代理停下的位置），若最近一次失败晚于最近一次成功的动手类动作（bash / edit / write），即为未消化——worker 撞了坑之后没有再做成任何事。失败之后只要有一次成功的动手动作，就算已消化，不打扰。步级已经为同一次失败问过卡片时，这个边界不再问第二遍。
 
-Runtime 侧的 `pending_failure` 与两者都一致：每次失败覆盖前一次，`step.before` 时取的就是最近那次失败。每次 `step.before` 的 `step` 是该 Runtime 会话内的调用序号。探测型失败留到会话结束才上报，所以从不出现在 `pending_failure` 里。
+Runtime 侧的 `pending_failure` 与后两者一致：每次失败覆盖前一次，`step.before` 时取的就是最近那次失败；节点开始的那一次发出时还没有失败，Runtime 取的是请求里的 `query_text`。每次 `step.before` 的 `step` 是该 Runtime 会话内的调用序号。探测型失败留到会话结束才上报，所以从不出现在 `pending_failure` 里。
 
 工具结果的投递量也按失败裁剪：会话首次失败之前的成功结果不投递（读文件、列目录之类对记忆没有价值）；首次失败之后，失败的、带命令的和带路径的成功结果全部投递——Runtime 据此确认推送过的修法是否真的被执行（applied 回执）。路径只跟写类工具（edit / write 等）走：Runtime 把“成功且带 path”记作一次文件写入，读文件不能被记成写文件。
 
-控制台能分清三件事的计数（插件级 `totals` 与会话级 `counts` 里都有）：`recall_asked` 问过几次卡片、`recall_hit` 命中几次、`recall_miss` 没命中几次（Runtime 没有匹配的卡，或者卡片被试验扣留）。插件级另有 `hook_calls`（钩子回调次数——钩子对每条 bash/edit/write 的结果都回调，所以它接近工具调用数）、`hook_untracked`（其中会话不是本控制台跟踪的执行会话：别的会话、复核会话、或手工发的检查请求）、`hook_failures`（其中是失败的）、`hook_probes`（其中是探测型的）、`notes_written` / `notes_failed` / `notes_skipped`（代写的笔记：Runtime 收下的、被拒的、因为后来又有一次真实失败而没写的）与 `no_next_iteration`（最后一轮没法召回的次数）。
+控制台能分清三件事的计数（插件级 `totals` 与会话级 `counts` 里都有）：`recall_asked` 问过几次卡片、`recall_hit` 命中几次、`recall_miss` 没命中几次（Runtime 没有匹配的卡，或者卡片被试验扣留）。插件级另有 `hook_calls`（钩子回调次数——钩子对每条 bash/edit/write 的结果都回调，所以它接近工具调用数）、`hook_untracked`（其中会话不是本控制台跟踪的执行会话：别的会话、复核会话、或手工发的检查请求）、`hook_failures`（其中是失败的）、`hook_probes`（其中是探测型的）、`notes_written` / `notes_failed` / `notes_skipped`（代写的笔记：Runtime 收下的、被拒的、因为后来又有一次真实失败而没写的）与 `no_next_iteration`（最后一轮没法召回的次数）。节点开始那一路另有两个：`node_start_asked`（问过几个节点）与 `node_start_pushed`（其中 Runtime 推了卡的；没推的是没有适用于这个节点的卡，或者卡被试验扣留）。节点开始的召回不计入 `recall_asked` / `recall_hit` / `recall_miss`——那三个数说的是失败后的召回。
 
 ## 5. 注入
 
@@ -138,6 +142,8 @@ Runtime 侧的 `pending_failure` 与两者都一致：每次失败覆盖前一�
 ```
 
 选“单独一条消息”而不是把卡片追加进工具输出，是为了让工具输出保持原样：agent 看到的失败、上报给 Runtime 的失败、回流挖卡用的失败里都不会混进卡片本身。这条消息不落盘，所以之后的每一步都重新插回原位；上下文压缩那一次不插。钩子全程 fail-open：回调最多等 8 秒，任何一步出错都照常放行，模型只是拿不到卡片。这条路径不经过 Jinja 模板，没有转义问题。
+
+**节点开始**：走和步级同一条路。钩子把插件交回的文本作为一条 synthetic user 消息，挂在节点第一条工具调用的那条消息后面，模型第二步就读到（节点的第一条调用通常是读任务、看目录）。开头一句换成“当前节点刚开始。下面的经验卡来自历史会话，适用于这个节点……”。钩子每次回调只接受一条注入，所以万一头一条调用就失败，节点开始的卡和失败的卡合在同一条消息里，前者在前。
 
 **优先级为什么是 9**（只关乎轮次结尾那条路径）：边界拦截器按优先级降序执行，首个 block/stop 胜出。结构门禁（staged-pipeline 的首阶段与跳步拦截、breather 的交接停机）在 10，LLM reviewer 在 0。9 意味着：
 
@@ -247,7 +253,10 @@ project: work           # 与卡片 applicability.project 对齐
 inject: true            # 命中经验卡时是否注入给 worker；false = 对照组（只上报失败与结局，不推送卡片）
 timeout_seconds: 2.0    # 单次 Runtime 调用超时
 write_notes: true       # worker 修好了自己的坑（真实的命令失败 → 改了文件或执行了别的命令 → 同一条命令重跑通过）时代写经验笔记
+node_start_push: false  # graph 执行节点一开始，按节点名向 Runtime 要适用于这个节点的卡，在第一条工具调用之后送到；见第 4 节
 ```
+
+`node_start_push` 默认关闭，因为它要另外两样东西才对题：Runtime 侧的 `session_start` 推送策略配成“必须命中符号”（Runtime 启动参数 `--push-config` 指向的文件里写 `{"session_start": {"enabled": true, "max_items": 4, "max_chars": 6000, "min_score": 0.30, "require": ["code_symbol"]}}`；`min_score` 不要高于 0.35，否则只命中一个标签的卡会被滤掉），以及卡库里有用反引号列出适用节点的卡。缺前者时每个节点都会被推得分最高的前三张。`inject: false` 时即使开着也不问。保存后立即生效：还没问过的会话从下一次钩子回调起开始问，已经问过的不补问。
 
 设置页里改这几项并保存后立即生效（内核保存后会调用插件的 `apply_config()`），不需要停用再启用插件；换 `endpoint` 或 `timeout_seconds` 时插件会换一个新的连接。`inject` 从 true 改成 false 对已在跑的会话也立即生效；从 false 改成 true 只对此后新开的会话生效，因为 Runtime 会话能否接收注入是在它开始时就定下的。
 
@@ -281,7 +290,7 @@ write_notes: true       # worker 修好了自己的坑（真实的命令失败 �
 - **卡片有一半的概率不推送，这是 Runtime 的设计**。`trust == "trial"` 的记录处于在线试验中：每个（卡片、任务、触发点）以中心声明的比率（默认 0.5）被扣留，“never shown, logged with the same trigger and score”，Runtime 记一张 `withheld` 回执，中心据此比较推送组与扣留组的成功率（FR-42 ①）。当前卡库 36 张全是 trial，所以同一个失败在一个会话里命中、在另一个会话里被扣留是正常现象；卡级对照由 Runtime 自己完成，`inject: false` 是会话级的另一层对照。想让卡片必推，要中心在记录的 gate 里声明 `withhold_rate: 0` 或把信任档升出 trial，Runtime 侧没有开关。
 - **轮次结尾的召回需要还有下一轮**。graph 工作流的 agent 节点默认只跑一轮（`max_iterations=1`、评估器 always_complete），循环引擎会拒绝最后一轮上的 block，召回文本到不了 worker；插件在这种会话里不去向 Runtime 要卡片（否则 Runtime 会记下一次并没有发生的推送），只在“召回”tab 留一条 `no_next_iteration`。步级召回不受这个限制——它不占轮次。
 - **步级召回只对 opencode，且要每个运行目录各自装钩子**。它用的是 opencode 的插件钩子（`tool.execute.after`、`experimental.chat.messages.transform`、`experimental.session.compacting`、`event`）。本机 opencode 1.19.4 上实测通过；服务器上的工作流用的是 1.19.5，同一版本线，但还没在真实工作流里跑过。正式做法是让内核通用地加载插件自带的钩子文件（文件溯源的钩子就是内核这样加载的，只是入口目前写死给了它），那需要改 axcor。
-- **session_start 推送未实现**（节点开头按任务文本推卡）。内核其实有同步的 `prompt_prefix(config)` 钩子，会话启动、第一条 prompt 发出之前被调用，对 executor 生效；没做的原因是它的返回值会经循环模板被 HTML 转义（下面一条），而这条路没有 `Markup` 那样的绕法，卡片里的命令会被改写。另外现有卡库都是按报错签名匹配的“失败→修法”卡，按任务文本基本匹配不上。
+- **节点开始的推送晚于第一条 prompt，且靠约定匹配**。内核有同步的 `prompt_prefix(config)` 钩子，能在第一条 prompt 发出之前给 executor 加内容，但它的返回值会经循环模板被 HTML 转义（下面一条），而这条路没有 `Markup` 那样的绕法，卡片里的命令会被改写；所以节点开始的卡走钩子那条路，在节点的第一条工具调用之后才到。匹配靠的是约定（卡片用反引号列节点、插件把节点名拆成标签放进反引号）和 Runtime 的符号命中，不是结构化字段：Runtime 的 `session-default` profile 不启用阶段（`phase_source: none`），笔记的传输格式也不带节点或符号字段。拿节点原始的任务文本做查询不行——词面匹配是相对分，分不开相关与否（对着一次真实运行的 54 个节点试过：加阈值后几乎全被滤掉，不加阈值每个节点都推前三张）。节点开始的推送算一次注入（会话默认 5 次），推几张卡由 Runtime 侧 `session_start` 的 `max_items` 和 `max_chars` 决定；节点标签并列的卡之间没有优先级，同一个节点列了多于 `max_items` 张卡时多出的会被截掉，所以每张卡的适用节点要按需列。现有卡库 36 张都没有列节点，开启前要先有带节点标签的卡。
 - **代写笔记只认“同一条命令重跑通过”**。修法如果是换一条命令跑（比如前面加环境变量），Runtime 的 L2 不会通过，这样的坑成不了卡。靠命令修好的坑（装个包、生成个文件）能成卡，但期间的命令会被全部列进修法，可能混进无关的命令，偶发的失败重跑即过也会被写成一条卡（第 7 节）。笔记是机械的，读起来是“报错行 → 已修复”加改动、期间执行的命令与重跑命令；让模型润色叙述是后续工作。
 - **按输出识别失败只认退出码标记**。agent 把输出重定向进日志、也不在最后打印状态时（`cmd > log 2>&1; echo done`），工具结果里没有任何失败迹象，插件看不到；这种情况只有节点的结论能表达出来。
 - **上传需要预先开好的代际分支**。Runtime 只往 raw 仓上已存在的 `refs/heads/g<N>/host/<host_id>` 追加，自己从不建分支；分支不存在时 outbox 一直 pending（同步报告里是 `generation_branch_missing`）。serve-dev 模式没有启动时的 outbox flush，上传由 L1 同步线程按 `interval_seconds` 周期执行。

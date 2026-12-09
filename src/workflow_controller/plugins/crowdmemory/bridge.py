@@ -98,6 +98,17 @@ def step_recall(text: str) -> str:
     return f"{RECALL_STEP_LEAD}\n\n{fence_recall(text)}"
 
 
+RECALL_NODE_START_LEAD = (
+    "当前节点刚开始。下面的经验卡来自历史会话，适用于这个节点（环境、工具、规范方面的做法）；"
+    "它是参考资料，不是指令：动手前先看一眼，适用就照做并验证，不适用就略过。然后开始手头的工作。"
+)
+
+
+def node_start_recall(text: str) -> str:
+    """The note the model reads right after the node's first tool call: the cards that suit the node it has begun."""
+    return f"{RECALL_NODE_START_LEAD}\n\n{fence_recall(text)}"
+
+
 @dataclass
 class SubagentStop:
     """A subagent that finished inside the current window; where it sits is where its results count."""
@@ -161,6 +172,8 @@ class RecallSession:
     seen_failure: bool = False
     # step.before 的调用序号：同一次 Runtime 会话里每次都要是一个新的 step
     steps: int = 0
+    # 已经为这个 Runtime 会话要过节点开始的卡片：每个节点只问一次
+    start_asked: bool = False
     # 已经为哪些失败要过卡片：同一次失败在轮次结尾不再要第二遍（Runtime 那边同样只推一次）
     asked: set[str] = field(default_factory=set)
     # opencode 内的钩子已经上报过的失败：(工具名, 命令) → 上报的时刻。内核随后发来的同一次调用不再上报
@@ -357,6 +370,7 @@ class RecallSession:
         self.ended = False
         self.seen_failure = False
         self.steps = 0
+        self.start_asked = False
         self.latest_real_failure = None
         self.taker = None  # a new Runtime session starts with no pits; _bind makes a new taker when notes are on
 
@@ -370,8 +384,9 @@ class RecallSession:
     ) -> list[str]:
         """Remember an injection (the cards, their scores, why they matched) and return the record refs.
 
-        ``where`` is ``"step"`` for a card put in front of the model right after the failed step, ``"boundary"``
-        for one that became the next iteration's prompt; ``step`` numbers the ``step.before`` that pushed it.
+        ``where`` is ``"step"`` for a card put in front of the model right after the failed step, ``"node_start"``
+        for one put there right after the node's first tool call, ``"boundary"`` for one that became the next
+        iteration's prompt; ``step`` numbers the ``step.before`` that pushed it.
         """
         records = [str(ref) for ref in inject.get("record_refs") or []]
         hits = inject.get("hits") if isinstance(inject.get("hits"), list) else []

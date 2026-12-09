@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -42,6 +43,7 @@ from .bridge import (
     SubagentStop,
     flatten,
     goal_operation,
+    node_start_recall,
     recall_feedback,
     step_recall,
     undigested_failure,
@@ -105,6 +107,7 @@ class BridgeSettings:
     inject: bool
     timeout: float
     write_notes: bool
+    node_start_push: bool
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -115,6 +118,7 @@ class BridgeSettings:
             inject=_flag(extra.get("inject"), default=True),
             timeout=_positive_number(extra.get("timeout_seconds"), default=2.0),
             write_notes=_flag(extra.get("write_notes"), default=True),
+            node_start_push=_flag(extra.get("node_start_push"), default=False),
         )
 
 
@@ -204,8 +208,39 @@ def hook_config_line(url: str) -> str:
     return json.dumps({"plugin": [[str(HOOK_FILE), {"url": url}]]}, ensure_ascii=False)
 
 
+def node_tags(name: str) -> list[str]:
+    """The tags that name a graph node's work, from its executor's session name ``graph:<node>``: the sub-graph and
+    the node without its branch number (``graph:kernel-impl:branch-1-run-20pct`` → ``kernel-impl``, ``run-20pct``).
+    A card lists the tags it suits in backticks; empty for a session that is not a graph node."""
+    if not name.startswith("graph:") or name.startswith("graph:verify:"):
+        return []
+    node = name[len("graph:") :]
+    if ":" not in node:
+        return [node]
+    graph, leaf = node.split(":", 1)
+    leaf = re.sub(r"^branch-\d+-", "", leaf)
+    # a node that is itself one branch (``design-branches:branch-0``) has no name a card could list
+    return [graph, leaf] if not re.fullmatch(r"branch-\d+", leaf) else [graph]
+
+
+def _with_start(start: dict[str, Any] | None, answer: dict[str, Any]) -> dict[str, Any]:
+    """The hook takes one injection per call: the node's opening cards come first, then the card for a first call
+    that failed."""
+    if start is None:
+        return answer
+    if "inject" not in answer:
+        return start
+    return {
+        "inject": {
+            "text": f"{start['inject']['text']}\n\n{answer['inject']['text']}",
+            "record_refs": [*start["inject"]["record_refs"], *answer["inject"]["record_refs"]],
+        }
+    }
+
+
 class CrowdMemoryPlugin(Plugin):
-    """Reports worker sessions to a CrowdMemory Runtime and injects the cards that match a failure."""
+    """Reports worker sessions to a CrowdMemory Runtime and injects the cards that match a failure, and the ones
+    that suit the node a graph executor has just begun."""
 
     def __init__(self, config: PluginConfig, config_path: Path | None) -> None:
         super().__init__(config, config_path)
@@ -236,6 +271,12 @@ class CrowdMemoryPlugin(Plugin):
                 "（卡片草稿）交给记忆服务。只读命令的失败、agent 自己打印的退出码不算坑；只看不动手的命令也不算修法。"
                 "改动只对此后新开的会话生效。"
             ),
+            "node_start_push": (
+                "graph 工作流的执行节点一开始，就按节点名向记忆服务要适用于这个节点的经验卡（环境配方、工具约束、"
+                "规范），在第一条工具调用之后送到模型面前，每个节点只问一次。卡片要在适用范围里用反引号列出适用节点。"
+                "记忆服务那边要把 session_start 推送策略配成“必须命中符号”（否则每个节点都会被推前三张）；"
+                "inject 为 false 时不推。"
+            ),
         }
 
     @classmethod
@@ -254,6 +295,16 @@ class CrowdMemoryPlugin(Plugin):
                 "命中卡片时注入给 worker" if settings.inject else "对照组：只上报，不推送卡片",
             )
         )
+        if settings.node_start_push:
+            lines.append(
+                (
+                    "节点开始推送",
+                    settings.inject,
+                    "执行节点一开始按节点名要卡；记忆服务的 session_start 策略需为 require: [code_symbol]"
+                    if settings.inject
+                    else "inject 为 false：节点开始时不问也不推",
+                )
+            )
         # the class has no hook server to read the port from: the status view's step_hook.config has the exact line
         lines.append(
             (
@@ -642,11 +693,45 @@ class CrowdMemoryPlugin(Plugin):
         if observation is None:
             return {}
         async with state.lock:
+            # the node's opening cards are asked for before anything is reported: the Runtime pushes at a session's
+            # start only while no failure is waiting for it
+            start = await self._push_at_node_start(state, session)
             if not observation.ok:
-                return await self._report_failure_at_step(state, session, observation)
-            if observation.worth_forwarding():
-                await self._report_success_at_step(state, session, observation)
-            return {}
+                answer = await self._report_failure_at_step(state, session, observation)
+            else:
+                if observation.worth_forwarding():
+                    await self._report_success_at_step(state, session, observation)
+                answer = {}
+            return _with_start(start, answer)
+
+    async def _push_at_node_start(
+        self, state: RecallSession, session: Any
+    ) -> dict[str, Any] | None:
+        """Ask once per Runtime session for the cards that suit the node the executor has just begun; what the hook
+        should insert after the node's first tool call, or nothing."""
+        if state.start_asked or not (self.settings.inject and self.settings.node_start_push):
+            return None
+        state.start_asked = True
+        tags = node_tags(str(getattr(getattr(session, "config", None), "name", "") or ""))
+        if not tags:
+            return None
+        step = state.next_step()
+        self.totals["node_start_asked"] += 1
+        state.counts["node_start_asked"] += 1
+        inject = await self._recall_before_step(
+            state, session, step, query_text=" ".join(f"`{tag}`" for tag in tags)
+        )
+        if inject is None:
+            return None
+        refs = state.record_push(state.iteration or 1, inject, where="node_start", step=step)
+        self.totals["node_start_pushed"] += 1
+        state.counts["node_start_pushed"] += 1
+        logger.info(
+            "crowdmemory: node-start recall for %s (%s)",
+            session.id[:12],
+            ", ".join(refs) or "no record",
+        )
+        return {"inject": {"text": node_start_recall(str(inject["text"])), "record_refs": refs}}
 
     async def _report_failure_at_step(
         self, state: RecallSession, session: Any, observation: ToolObservation
@@ -828,11 +913,15 @@ class CrowdMemoryPlugin(Plugin):
 
     # ---- sequencing ----
 
-    async def _recall_after_failure(
-        self, state: RecallSession, session: Any, step: int
+    async def _recall_before_step(
+        self, state: RecallSession, session: Any, step: int, *, query_text: str | None = None
     ) -> dict[str, Any] | None:
-        """Ask the Runtime for what matches the failure; None when it pushes nothing."""
-        reply = await self._event(state, session, "step.before", {"step": step}, f"step:{step}")
+        """Ask the Runtime for what matches now; None when it pushes nothing. With ``query_text`` the Runtime matches
+        the node's tags instead of the failure that is waiting."""
+        payload: dict[str, Any] = {"step": step}
+        if query_text is not None:
+            payload["query_text"] = query_text
+        reply = await self._event(state, session, "step.before", payload, f"step:{step}")
         inject = reply.result.get("inject") if reply is not None and reply.ok else None
         if not isinstance(inject, dict) or not str(inject.get("text") or "").strip():
             return None
@@ -905,7 +994,7 @@ class CrowdMemoryPlugin(Plugin):
         self.totals["recall_asked"] += 1
         state.counts["recall_asked"] += 1
         state.remember_asked(failure)
-        inject = await self._recall_after_failure(state, session, step)
+        inject = await self._recall_before_step(state, session, step)
         verdict = "recall_hit" if inject is not None else "recall_miss"
         self.totals[verdict] += 1
         state.counts[verdict] += 1
@@ -1100,6 +1189,7 @@ class CrowdMemoryPlugin(Plugin):
             "project": self.settings.project,
             "inject": self.settings.inject,
             "write_notes": self.settings.write_notes,
+            "node_start_push": self.settings.node_start_push,
             "runtime_down": self.client.is_down() if self.client is not None else None,
             "totals": dict(self.totals),
             "step_hook": self.step_hook_view(),

@@ -196,6 +196,12 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
             "（卡片草稿）交给记忆服务。只读命令的失败、agent 自己打印的退出码不算坑；只看不动手的命令也不算修法。"
             "改动只对此后新开的会话生效。"
         ),
+        "node_start_push": (
+            "graph 工作流的执行节点一开始，就按节点名向记忆服务要适用于这个节点的经验卡（环境配方、工具约束、"
+            "规范），在第一条工具调用之后送到模型面前，每个节点只问一次。卡片要在适用范围里用反引号列出适用节点。"
+            "记忆服务那边要把 session_start 推送策略配成“必须命中符号”（否则每个节点都会被推前三张）；"
+            "inject 为 false 时不推。"
+        ),
     }
     # the same lookups the routes perform, on the real plugin class through real discovery
     client = _client({"crowdmemory": type(plugin)})

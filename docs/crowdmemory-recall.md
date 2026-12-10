@@ -269,11 +269,12 @@ node_start_push: false  # graph 执行节点一开始，按节点名向 Runtime 
 ```yaml
 operator: {file: spec/spec.yaml, path: op.name}       # 标量：正在开发的算子
 paradigm: {file: spec/spec.yaml, path: op.paradigms}  # 集合：实现遵循的范式
-npu_arch: {file: npu-arch.json, path: npu_arch}       # 标量：跑测试的 NPU 是哪一代
+npu_arch: {file: npu-arch.json, path: [npu_arch, arch]}  # 标量：跑测试的 NPU 是哪一代
 ```
 
 - **作用**：记忆服务那边声明为硬维度的名字，卡片和任务两边的值都有且不一致时，这张卡不进候选；任一方没有值就照常。所以不带维度值的卡（通用卡）对谁都适用，只有写了适用范围的卡才会被挡。维度只做过滤，不参与打分。
 - **读不到的值不报**：文件不存在（比如 spec 还没生成的前几个节点）、解析失败、值为空，这一项就留空，任务只报读到的那几项。
+- **字段名不固定时列候选**：`path` 可以写成一个列表，按顺序取第一个读得到的，写成字符串就是只有一个候选。这些文件是模型写的，同一个值在不同运行里叫过不同的名字：`npu-arch.json` 里一次是 `npu_arch`，一次是 `arch`。值是数字时按文本报。
 - **前提**：记忆服务的 profile 必须声明这些维度名（我们是 `cannbot-opdev`），否则 `session.start` 会被判 `schema_invalid`，这个会话没有召回。所以顺序是先让 Runtime 换 profile，再在插件里填这一项。
 - **连带的影响**：会话里写的笔记继承会话的维度值。单一来源的卡经中心门禁后会带上“只推给这些值”的范围（`scope_limit`），所以在一个报了三个维度的会话里代写出的卡，默认只对同一个算子、同一组范式、同一代 NPU 适用。手工写的卡要给多大范围，就在写卡的那个会话里只报哪几项。
 

@@ -146,27 +146,45 @@ MAX_DIMENSION_VALUE_CHARS = 256
 MAX_DIMENSION_SET = 32
 
 
-def parse_dimension_sources(text: str) -> dict[str, dict[str, str]]:
-    """The ``dimension_sources`` setting as ``{dimension: {file, path}}`` (YAML or JSON); an entry without both is left out."""
+def parse_dimension_sources(text: str) -> dict[str, dict[str, Any]]:
+    """The ``dimension_sources`` setting as ``{dimension: {file, paths}}`` (YAML or JSON): ``path`` is one field path or
+    a list of them, tried in order; an entry without a file and a path is left out."""
     try:
         value = yaml.safe_load(text) if text.strip() else {}
     except yaml.YAMLError:
         return {}
-    sources: dict[str, dict[str, str]] = {}
+    sources: dict[str, dict[str, Any]] = {}
     if isinstance(value, dict):
         for name, source in value.items():
             if not isinstance(source, dict):
                 continue
             file = source.get("file")
-            path = source.get("path")
-            if isinstance(file, str) and file.strip() and isinstance(path, str) and path.strip():
-                sources[str(name)] = {"file": file.strip(), "path": path.strip()}
+            paths = source.get("path")
+            paths = [paths] if isinstance(paths, str) else paths
+            if isinstance(file, str) and file.strip() and isinstance(paths, list):
+                paths = [path.strip() for path in paths if isinstance(path, str) and path.strip()]
+                if paths:
+                    sources[str(name)] = {"file": file.strip(), "paths": paths}
     return sources
 
 
-def read_dimensions(sources: Mapping[str, Mapping[str, str]], root: Path | None) -> dict[str, Any]:
-    """The task's dimension values read from files under the session's work dir: ``{dimension: text}``, a set dimension
-    as a list. A value that cannot be read is left out: the Runtime admits a card when a side lacks the value."""
+def _dimension_value(field: Any) -> str | list[str] | None:
+    """A field of the file as a dimension value: text, a number as text, a list as its distinct items; None if none of these."""
+    if isinstance(field, str) and field.strip():
+        return field.strip()[:MAX_DIMENSION_VALUE_CHARS]
+    if isinstance(field, (int, float)) and not isinstance(field, bool):
+        return str(field)
+    if isinstance(field, (list, tuple)):
+        items = sorted(
+            {str(item).strip()[:MAX_DIMENSION_VALUE_CHARS] for item in field if str(item).strip()}
+        )
+        return items[:MAX_DIMENSION_SET] if items else None
+    return None
+
+
+def read_dimensions(sources: Mapping[str, Mapping[str, Any]], root: Path | None) -> dict[str, Any]:
+    """The task's dimension values read from files under ``root`` (the run's work dir): ``{dimension: text}``, a set
+    dimension as a list. A value that cannot be read is left out: the Runtime admits a card when a side lacks the value."""
     values: dict[str, Any] = {}
     for name, source in sorted(sources.items()):
         path = root / source["file"] if root is not None else None
@@ -180,22 +198,14 @@ def read_dimensions(sources: Mapping[str, Mapping[str, str]], root: Path | None)
             )
         except (OSError, UnicodeError, ValueError, yaml.YAMLError):
             continue
-        for key in source["path"].split("."):
-            document = document.get(key) if isinstance(document, dict) else None
-            if document is None:
+        for field_path in source["paths"]:
+            field: Any = document
+            for key in field_path.split("."):
+                field = field.get(key) if isinstance(field, dict) else None
+            value = _dimension_value(field)
+            if value is not None:
+                values[name] = value
                 break
-        if isinstance(document, str) and document.strip():
-            values[name] = document.strip()[:MAX_DIMENSION_VALUE_CHARS]
-        elif isinstance(document, (list, tuple)):
-            items = sorted(
-                {
-                    str(item).strip()[:MAX_DIMENSION_VALUE_CHARS]
-                    for item in document
-                    if str(item).strip()
-                }
-            )
-            if items:
-                values[name] = items[:MAX_DIMENSION_SET]
     return values
 
 
@@ -377,7 +387,8 @@ class CrowdMemoryPlugin(Plugin):
             "dimension_sources": (
                 "任务维度：从运行目录（graph 运行的工作目录）的文件里读出这次任务的维度值（哪个算子、哪些范式、"
                 "哪代 NPU），在会话开始时报给记忆服务；写了适用范围的卡只在维度值对得上时才推。填 YAML，每项"
-                "“维度名: {file: 相对运行目录的路径, path: 文件里的字段路径}”：标量给字符串，列表给字符串数组。"
+                "“维度名: {file: 相对运行目录的路径, path: 文件里的字段路径}”：标量给字符串，列表给字符串数组；"
+                "文件是模型写的、字段名不固定时，path 可以列几个候选，按顺序取第一个读得到的。"
                 "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
             ),
         }
@@ -415,7 +426,7 @@ class CrowdMemoryPlugin(Plugin):
                     "任务维度",
                     bool(sources),
                     "、".join(
-                        f"{name} ← {source['file']} 的 {source['path']}"
+                        f"{name} ← {source['file']} 的 {' 或 '.join(source['paths'])}"
                         for name, source in sorted(sources.items())
                     )
                     if sources

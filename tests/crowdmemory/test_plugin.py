@@ -594,7 +594,7 @@ async def test_the_check_names_the_dimensions_the_sessions_will_report(
     line = _line(good, "任务维度")
     assert (line["ok"], line["text"]) == (
         True,
-        "npu_arch ← npu-arch.json 的 npu_arch、operator ← spec/spec.yaml 的 op.name、"
+        "npu_arch ← npu-arch.json 的 npu_arch 或 arch、operator ← spec/spec.yaml 的 op.name、"
         "paradigm ← spec/spec.yaml 的 op.paradigms",
     )
     bad = await CrowdMemoryPlugin.check_config(
@@ -1155,7 +1155,7 @@ async def test_a_fixed_note_that_cannot_be_read_is_complained_about_once_and_not
 DIMENSION_SOURCES = """
 operator: {file: spec/spec.yaml, path: op.name}
 paradigm: {file: spec/spec.yaml, path: op.paradigms}
-npu_arch: {file: npu-arch.json, path: npu_arch}
+npu_arch: {file: npu-arch.json, path: [npu_arch, arch]}
 """
 
 
@@ -1243,6 +1243,38 @@ async def test_a_dimension_value_that_cannot_be_read_is_left_out(
     await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
 
     assert runtime.sent("session.start")[0]["payload"]["dimensions"] == {"operator": "xlogy"}
+    await unload(plugin)
+
+
+async def test_a_dimension_comes_from_the_first_of_its_field_paths_that_the_file_has(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    # the file is written by a model: the same value has been seen under two names, and as a number
+    arch = tmp_path / "npu-arch.json"
+
+    def node(native: str) -> Worker:
+        executor = _node_executor("graph:kernel-impl:branch-1-kernel-bringup")
+        executor.config.cwd = str(tmp_path)
+        executor.native_session_id = native
+        return executor
+
+    def hook(native: str) -> dict[str, Any]:
+        return _hook_success("call_1", tool="bash", args={"command": "ls"}, session_id=native)
+
+    arch.write_text('{"generation": "3510"}', encoding="utf-8")
+    plugin, _ = wire_plugin(
+        runtime, node("ses_other_name"), node_start_push=True, dimension_sources=DIMENSION_SOURCES
+    )
+    await plugin.after_tool(hook("ses_other_name"))
+    assert "dimensions" not in runtime.sent("session.start")[0]["payload"]
+    await unload(plugin)
+
+    arch.write_text('{"arch": 3510}', encoding="utf-8")
+    plugin, _ = wire_plugin(
+        runtime, node("ses_second_name"), node_start_push=True, dimension_sources=DIMENSION_SOURCES
+    )
+    await plugin.after_tool(hook("ses_second_name"))
+    assert runtime.sent("session.start")[-1]["payload"]["dimensions"] == {"npu_arch": "3510"}
     await unload(plugin)
 
 

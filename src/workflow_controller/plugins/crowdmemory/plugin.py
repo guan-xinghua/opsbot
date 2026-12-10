@@ -29,6 +29,7 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Any
 
+import yaml
 from aiohttp import web
 from markupsafe import Markup
 
@@ -62,6 +63,8 @@ from .tools import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from workflow_controller.plugin.base import PluginConfig
     from workflow_controller.plugin.context import PluginContext
     from workflow_controller.session.events import Event
@@ -119,6 +122,7 @@ class BridgeSettings:
     write_notes: bool
     node_start_push: bool
     node_start_notes_file: Path | None
+    dimension_sources: str
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -131,7 +135,68 @@ class BridgeSettings:
             write_notes=_flag(extra.get("write_notes"), default=True),
             node_start_push=_flag(extra.get("node_start_push"), default=False),
             node_start_notes_file=_absolute(str(extra.get("node_start_notes_file") or "")),
+            dimension_sources=str(extra.get("dimension_sources") or ""),
         )
+
+
+# 一个维度值文件（spec、平台信息这类小文件）最多读这么多
+MAX_DIMENSION_FILE_BYTES = 1 << 20
+# 与 Runtime 对维度值的上限一致：标量 256 字符，集合 32 项
+MAX_DIMENSION_VALUE_CHARS = 256
+MAX_DIMENSION_SET = 32
+
+
+def parse_dimension_sources(text: str) -> dict[str, dict[str, str]]:
+    """The ``dimension_sources`` setting as ``{dimension: {file, path}}`` (YAML or JSON); an entry without both is left out."""
+    try:
+        value = yaml.safe_load(text) if text.strip() else {}
+    except yaml.YAMLError:
+        return {}
+    sources: dict[str, dict[str, str]] = {}
+    if isinstance(value, dict):
+        for name, source in value.items():
+            if not isinstance(source, dict):
+                continue
+            file = source.get("file")
+            path = source.get("path")
+            if isinstance(file, str) and file.strip() and isinstance(path, str) and path.strip():
+                sources[str(name)] = {"file": file.strip(), "path": path.strip()}
+    return sources
+
+
+def read_dimensions(sources: Mapping[str, Mapping[str, str]], root: Path | None) -> dict[str, Any]:
+    """The task's dimension values read from files under the session's work dir: ``{dimension: text}``, a set dimension
+    as a list. A value that cannot be read is left out: the Runtime admits a card when a side lacks the value."""
+    values: dict[str, Any] = {}
+    for name, source in sorted(sources.items()):
+        path = root / source["file"] if root is not None else None
+        try:
+            if path is None or not path.is_file() or path.stat().st_size > MAX_DIMENSION_FILE_BYTES:
+                continue
+            with path.open("r", encoding="utf-8") as handle:
+                text = handle.read(MAX_DIMENSION_FILE_BYTES)
+            document: Any = (
+                json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+            )
+        except (OSError, UnicodeError, ValueError, yaml.YAMLError):
+            continue
+        for key in source["path"].split("."):
+            document = document.get(key) if isinstance(document, dict) else None
+            if document is None:
+                break
+        if isinstance(document, str) and document.strip():
+            values[name] = document.strip()[:MAX_DIMENSION_VALUE_CHARS]
+        elif isinstance(document, (list, tuple)):
+            items = sorted(
+                {
+                    str(item).strip()[:MAX_DIMENSION_VALUE_CHARS]
+                    for item in document
+                    if str(item).strip()
+                }
+            )
+            if items:
+                values[name] = items[:MAX_DIMENSION_SET]
+    return values
 
 
 def read_fixed_note(path: Path) -> str | None:
@@ -309,6 +374,12 @@ class CrowdMemoryPlugin(Plugin):
                 "把文件里的文字固定插入一次，不经过记忆服务、不会被试验扣留、不占卡片名额。"
                 "用来放这台机器上的固定信息，例如工作流点名的技能在哪些目录。留空则不插入；inject 为 false 时也不插入。"
             ),
+            "dimension_sources": (
+                "任务维度：从会话工作目录的文件里读出这次任务的维度值（哪个算子、哪些范式、哪代 NPU），"
+                "在会话开始时报给记忆服务；写了适用范围的卡只在维度值对得上时才推。填 YAML，每项"
+                "“维度名: {file: 相对工作目录的路径, path: 文件里的字段路径}”：标量给字符串，列表给字符串数组。"
+                "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
+            ),
         }
 
     @classmethod
@@ -335,6 +406,20 @@ class CrowdMemoryPlugin(Plugin):
                     "执行节点一开始按节点名要卡；记忆服务的 session_start 策略需为 require: [code_symbol]"
                     if settings.inject
                     else "inject 为 false：节点开始时不问也不推",
+                )
+            )
+        if settings.dimension_sources.strip():
+            sources = parse_dimension_sources(settings.dimension_sources)
+            lines.append(
+                (
+                    "任务维度",
+                    bool(sources),
+                    "、".join(
+                        f"{name} ← {source['file']} 的 {source['path']}"
+                        for name, source in sorted(sources.items())
+                    )
+                    if sources
+                    else "不是“维度名: {file, path}”这种写法",
                 )
             )
         if settings.node_start_notes_file is not None:
@@ -1192,8 +1277,14 @@ class CrowdMemoryPlugin(Plugin):
             ],
             "adapter_version": f"opsbot-crowdmemory/{self.config.version}",
         }
-        if isinstance(cwd, str) and cwd.strip():
-            payload["workspace_root"] = str(Path(cwd).resolve())
+        root = Path(cwd) if isinstance(cwd, str) and cwd.strip() else None
+        if root is not None:
+            payload["workspace_root"] = str(root.resolve())
+        # the task's dimension values (which operator, which paradigms, which NPU): the Runtime keeps a card with
+        # other values out only when the task states the dimension too
+        dimensions = read_dimensions(parse_dimension_sources(self.settings.dimension_sources), root)
+        if dimensions:
+            payload["dimensions"] = dimensions
         reply = await self._post(state, "session.start", payload, "session.start")
         handle = reply.result.get("session_handle") if reply.ok else None
         if not isinstance(handle, str) or not handle:
@@ -1329,6 +1420,7 @@ class CrowdMemoryPlugin(Plugin):
                 if self.settings.node_start_notes_file is not None
                 else None
             ),
+            "dimension_sources": self.settings.dimension_sources,
             "runtime_down": self.client.is_down() if self.client is not None else None,
             "totals": dict(self.totals),
             "step_hook": self.step_hook_view(),

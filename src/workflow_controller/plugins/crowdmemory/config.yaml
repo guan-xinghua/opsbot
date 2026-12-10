@@ -15,3 +15,7 @@ node_start_push: false
 # 固定插入一次，不经过记忆服务、不会被试验扣留、不占卡片名额；用来放这台机器上的固定信息，例如工作流点名的技能在哪些目录。
 # 留空则不插入；inject 为 false 时也不插入。
 node_start_notes_file: ""
+# 任务维度：从会话工作目录的文件里读出这次任务的维度值（哪个算子、哪些范式、哪代 NPU），在会话开始时报给记忆服务；
+# 写了适用范围的卡只在维度值对得上时才推。YAML 形如“operator: {file: spec/spec.yaml, path: op.name}”。
+# 记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。
+dimension_sources: ""

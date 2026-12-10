@@ -584,6 +584,24 @@ async def test_the_check_tells_whether_the_fixed_note_will_be_inserted(
     assert _line(missing, "节点开始固定提示")["ok"] is False
 
 
+async def test_the_check_names_the_dimensions_the_sessions_will_report(
+    harness: SimpleNamespace,
+) -> None:
+    good = await CrowdMemoryPlugin.check_config(
+        _typed(harness.runtime.endpoint, dimension_sources=DIMENSION_SOURCES)
+    )
+    line = _line(good, "任务维度")
+    assert (line["ok"], line["text"]) == (
+        True,
+        "npu_arch ← npu-arch.json 的 npu_arch、operator ← spec/spec.yaml 的 op.name、"
+        "paradigm ← spec/spec.yaml 的 op.paradigms",
+    )
+    bad = await CrowdMemoryPlugin.check_config(
+        _typed(harness.runtime.endpoint, dimension_sources="operator: {file: spec.yaml}")
+    )
+    assert _line(bad, "任务维度")["ok"] is False
+
+
 async def test_the_check_says_what_is_wrong_before_anything_is_sent(
     harness: SimpleNamespace, tmp_path: Path
 ) -> None:
@@ -1128,6 +1146,67 @@ async def test_a_fixed_note_that_cannot_be_read_is_complained_about_once_and_not
     assert view is not None
     assert [error["code"] for error in view["errors"]] == ["notes_file_unreadable"]
     assert plugin.totals["fixed_note_failed"] == 1
+    await unload(plugin)
+
+
+# ---- task dimensions: values read from the session's work dir and reported when the Runtime session starts ----
+
+DIMENSION_SOURCES = """
+operator: {file: spec/spec.yaml, path: op.name}
+paradigm: {file: spec/spec.yaml, path: op.paradigms}
+npu_arch: {file: npu-arch.json, path: npu_arch}
+"""
+
+
+def _with_task_files(tmp_path: Path) -> str:
+    """A work dir holding the two files the dimension values are read from."""
+    (tmp_path / "spec").mkdir()
+    (tmp_path / "spec/spec.yaml").write_text(
+        "op:\n  name: xlogy\n  paradigms:\n  - Broadcast\n  - NumericalStable\n", encoding="utf-8"
+    )
+    (tmp_path / "npu-arch.json").write_text('{"npu_arch": "3510"}', encoding="utf-8")
+    return str(tmp_path)
+
+
+async def test_the_runtime_session_starts_with_the_dimension_values_read_from_the_work_dir(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    # which operator, which paradigms, which NPU: a card that states its scope is pushed only when they agree
+    runtime.answer("step.before", recall(OPENING_CARD))
+    executor = _node_executor("graph:kernel-impl:branch-1-kernel-bringup")
+    executor.config.cwd = _with_task_files(tmp_path)
+    plugin, _ = wire_plugin(
+        runtime, executor, node_start_push=True, dimension_sources=DIMENSION_SOURCES
+    )
+
+    await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+
+    assert runtime.sent("session.start")[0]["payload"]["dimensions"] == {
+        "operator": "xlogy",
+        "paradigm": ["Broadcast", "NumericalStable"],
+        "npu_arch": "3510",
+    }
+    await unload(plugin)
+
+
+async def test_a_dimension_value_that_cannot_be_read_is_left_out(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    # a file that is unreadable, or a value that is empty: the task simply states fewer dimensions
+    (tmp_path / "spec").mkdir()
+    (tmp_path / "spec/spec.yaml").write_text(
+        "op:\n  name: xlogy\n  paradigms: []\n", encoding="utf-8"
+    )
+    (tmp_path / "npu-arch.json").write_text("{not json", encoding="utf-8")
+    executor = _node_executor("graph:kernel-impl:branch-1-kernel-bringup")
+    executor.config.cwd = str(tmp_path)
+    plugin, _ = wire_plugin(
+        runtime, executor, node_start_push=True, dimension_sources=DIMENSION_SOURCES
+    )
+
+    await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+
+    assert runtime.sent("session.start")[0]["payload"]["dimensions"] == {"operator": "xlogy"}
     await unload(plugin)
 
 

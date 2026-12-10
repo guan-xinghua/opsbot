@@ -264,6 +264,20 @@ node_start_push: false  # graph 执行节点一开始，按节点名向 Runtime 
 
 `node_start_notes_file` 默认留空，即不插入固定提示。它不依赖 `node_start_push`，也不依赖卡库；填的是绝对路径，每次用到时现读，所以改了文件内容不用重启，改路径则保存后生效。
 
+`dimension_sources` 默认留空，即不报任务维度。填了之后，插件在每次创建 Runtime 会话时从会话的工作目录读几个文件，把读到的值放进 `session.start` 的 `dimensions`：
+
+```yaml
+operator: {file: spec/spec.yaml, path: op.name}       # 标量：正在开发的算子
+paradigm: {file: spec/spec.yaml, path: op.paradigms}  # 集合：实现遵循的范式
+npu_arch: {file: npu-arch.json, path: npu_arch}       # 标量：跑测试的 NPU 是哪一代
+```
+
+- **作用**：记忆服务那边声明为硬维度的名字，卡片和任务两边的值都有且不一致时，这张卡不进候选；任一方没有值就照常。所以不带维度值的卡（通用卡）对谁都适用，只有写了适用范围的卡才会被挡。维度只做过滤，不参与打分。
+- **读不到的值不报**：文件不存在（比如 spec 还没生成的前几个节点）、解析失败、值为空，这一项就留空，任务只报读到的那几项。
+- **前提**：记忆服务的 profile 必须声明这些维度名（我们是 `cannbot-opdev`），否则 `session.start` 会被判 `schema_invalid`，这个会话没有召回。所以顺序是先让 Runtime 换 profile，再在插件里填这一项。
+- **连带的影响**：会话里写的笔记继承会话的维度值。单一来源的卡经中心门禁后会带上“只推给这些值”的范围（`scope_limit`），所以在一个报了三个维度的会话里代写出的卡，默认只对同一个算子、同一组范式、同一代 NPU 适用。手工写的卡要给多大范围，就在写卡的那个会话里只报哪几项。
+
+
 设置页里改这几项并保存后立即生效（内核保存后会调用插件的 `apply_config()`），不需要停用再启用插件；换 `endpoint` 或 `timeout_seconds` 时插件会换一个新的连接。`inject` 从 true 改成 false 对已在跑的会话也立即生效；从 false 改成 true 只对此后新开的会话生效，因为 Runtime 会话能否接收注入是在它开始时就定下的。
 
 `endpoint.json` 每次请求重新读取，Runtime 重启（换 socket 或 token）无需重启 Workflow Controller。端点信任规则与官方客户端相同：`endpoint.json` 与 token 文件都是本用户所有的普通文件，前者不可被组或其他用户写，后者仅本用户可读，且 token 文件必须落在 `endpoint.json` 所在目录内。Runtime 与 Workflow Controller 需同 UID 运行（Runtime 校验 UDS 对端 UID）。

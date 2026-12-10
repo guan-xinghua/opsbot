@@ -983,9 +983,11 @@ def _node_executor(name: str) -> Worker:
         ("graph:blackbox-run-l2-100pct", ["blackbox-run-l2-100pct"]),
         ("graph:kernel-impl:branch-2-kernel-bringup", ["kernel-impl", "kernel-bringup"]),
         ("graph:design-branches:branch-0", ["design-branches"]),
-        ("graph:kernel-impl:branch-1-run-20pct/verify", ["kernel-impl", "run-20pct"]),
-        ("graph:blackbox-smoke/verdict", ["blackbox-smoke"]),
-        ("graph:verify:kernel-impl:branch-1-run-20pct", []),
+        # the session that verifies a node is named after it with a "verify:" prefix (graph/driver/engine.py)
+        ("graph:verify:kernel-impl:branch-1-run-20pct", ["kernel-impl", "run-20pct"]),
+        ("graph:verify:design-branches:branch-0", ["design-branches"]),
+        # the one-shot session that only reads a verdict names no node
+        ("graph:verdict-fallback", []),
         ("worker", []),
     ],
 )
@@ -996,7 +998,7 @@ def test_node_tags_name_a_node_s_work_without_its_branch_number(name: str, tags:
 def _node_verifier(node: str) -> Worker:
     """The session that checks a graph node, named the way the graph engine names it."""
     verifier = Worker("verify", role="verifier", native="ses_root")
-    verifier.config.name = f"graph:{node}/verify"
+    verifier.config.name = f"graph:verify:{node}"
     return verifier
 
 

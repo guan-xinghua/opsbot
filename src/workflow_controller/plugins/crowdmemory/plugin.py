@@ -82,8 +82,8 @@ ENDED_SESSIONS_KEPT = 300
 # 会话角色：普通会话是 worker（或空），graph 工作流的执行节点是 executor。
 # 复核节点（verifier）、reviewer、handoff 不做开发工作，它们的失败是“检查没过”，不进记忆。
 DOING_ROLES = ("worker", "", "executor")
-# 复核一个节点的会话（verifier，会话名是节点名加 /verify）只拿这个节点开始的卡：它独立重跑时和执行者
-# 用同一个环境，不先 source 就同样会测到内置算子（XLogY 运行 be13989bbe4f 实测）。
+# 复核一个节点的会话（verifier，会话名是 graph:verify: 加节点名）只拿这个节点开始的卡：它独立重跑时和
+# 执行者用同一个环境，不先 source 就同样会测到内置算子（XLogY 运行 be13989bbe4f 实测）。
 VERIFIER_ROLE = "verifier"
 # 复核会话的状态没有结局可等，只为状态页保留最近的一些
 VERIFIER_STATES_KEPT = 300
@@ -311,11 +311,12 @@ def hook_config_line(url: str) -> str:
 def node_tags(name: str) -> list[str]:
     """The tags that name a graph node's work, from a session named after the node ``graph:<node>``: the sub-graph and
     the node without its branch number (``graph:kernel-impl:branch-1-run-20pct`` → ``kernel-impl``, ``run-20pct``).
-    The sessions that judge a node are named after it too (``<node>/verify``, ``<node>/verdict``) and get the same tags.
+    The session that verifies a node is named after it too (``graph:verify:<node>``) and gets the same tags. The
+    one-shot session that only reads a verdict (``graph:verdict-fallback``) names no node.
     A card lists the tags it suits in backticks; empty for a session that is not a graph node."""
-    if not name.startswith("graph:") or name.startswith("graph:verify:"):
+    if not name.startswith("graph:") or name == "graph:verdict-fallback":
         return []
-    node = re.sub(r"/(?:verify|verdict)$", "", name[len("graph:") :])
+    node = re.sub(r"^verify:", "", name[len("graph:") :])
     if ":" not in node:
         return [node]
     graph, leaf = node.split(":", 1)

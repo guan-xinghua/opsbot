@@ -264,7 +264,7 @@ node_start_push: false  # graph 执行节点一开始，按节点名向 Runtime 
 
 `node_start_notes_file` 默认留空，即不插入固定提示。它不依赖 `node_start_push`，也不依赖卡库；填的是绝对路径，每次用到时现读，所以改了文件内容不用重启，改路径则保存后生效。
 
-`dimension_sources` 默认留空，即不报任务维度。填了之后，插件在每次创建 Runtime 会话时从会话的工作目录读几个文件，把读到的值放进 `session.start` 的 `dimensions`：
+`dimension_sources` 默认留空，即不报任务维度。填了之后，插件在每次创建 Runtime 会话时从运行目录读几个文件，把读到的值放进 `session.start` 的 `dimensions`。运行目录是 graph 运行的工作目录（从运行记录里查；节点会话自己的 cwd 是空的，工作目录是以变量交给节点的），不在 graph 运行里的会话才用它自己的 cwd：
 
 ```yaml
 operator: {file: spec/spec.yaml, path: op.name}       # 标量：正在开发的算子

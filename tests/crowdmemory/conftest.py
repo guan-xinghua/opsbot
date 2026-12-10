@@ -342,6 +342,15 @@ def run_event_log(path: Path) -> Path:
     return path
 
 
+def run_work_dir(path: Path, run_id: str, work_dir: Path) -> None:
+    """Record what the kernel keeps about a run: the row of the ``runs`` table that names its work dir."""
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, work_dir TEXT)")
+        db.execute(
+            "INSERT OR REPLACE INTO runs (run_id, work_dir) VALUES (?, ?)", (run_id, str(work_dir))
+        )
+
+
 def node_history(path: Path, worker: Worker, status: str, *, node_id: str = "build") -> None:
     """Record what the graph engine records when a node changes state: a node_history row in the run's event log."""
     with sqlite3.connect(path) as db:

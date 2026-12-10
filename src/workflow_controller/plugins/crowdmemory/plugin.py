@@ -375,9 +375,9 @@ class CrowdMemoryPlugin(Plugin):
                 "用来放这台机器上的固定信息，例如工作流点名的技能在哪些目录。留空则不插入；inject 为 false 时也不插入。"
             ),
             "dimension_sources": (
-                "任务维度：从会话工作目录的文件里读出这次任务的维度值（哪个算子、哪些范式、哪代 NPU），"
-                "在会话开始时报给记忆服务；写了适用范围的卡只在维度值对得上时才推。填 YAML，每项"
-                "“维度名: {file: 相对工作目录的路径, path: 文件里的字段路径}”：标量给字符串，列表给字符串数组。"
+                "任务维度：从运行目录（graph 运行的工作目录）的文件里读出这次任务的维度值（哪个算子、哪些范式、"
+                "哪代 NPU），在会话开始时报给记忆服务；写了适用范围的卡只在维度值对得上时才推。填 YAML，每项"
+                "“维度名: {file: 相对运行目录的路径, path: 文件里的字段路径}”：标量给字符串，列表给字符串数组。"
                 "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
             ),
         }
@@ -1277,12 +1277,13 @@ class CrowdMemoryPlugin(Plugin):
             ],
             "adapter_version": f"opsbot-crowdmemory/{self.config.version}",
         }
-        root = Path(cwd) if isinstance(cwd, str) and cwd.strip() else None
-        if root is not None:
-            payload["workspace_root"] = str(root.resolve())
+        if isinstance(cwd, str) and cwd.strip():
+            payload["workspace_root"] = str(Path(cwd).resolve())
         # the task's dimension values (which operator, which paradigms, which NPU): the Runtime keeps a card with
         # other values out only when the task states the dimension too
-        dimensions = read_dimensions(parse_dimension_sources(self.settings.dimension_sources), root)
+        dimensions = read_dimensions(
+            parse_dimension_sources(self.settings.dimension_sources), self._work_dir(session)
+        )
         if dimensions:
             payload["dimensions"] = dimensions
         reply = await self._post(state, "session.start", payload, "session.start")
@@ -1300,6 +1301,26 @@ class CrowdMemoryPlugin(Plugin):
                 "notes": state.notes_enabled,
             }
         return True
+
+    def _work_dir(self, session: Any) -> Path | None:
+        """Where the session's task runs: for a node of a graph run the run's work dir (the node session's own cwd is
+        not it — the graph engine hands the work dir to the node as a variable, not as a working directory); for any
+        other session its own directory."""
+        run_id = getattr(getattr(session, "config", None), "run_id", None)
+        resolver = self._ctx.services.events_db_resolver
+        if resolver is not None and run_id:
+            try:
+                uri = f"{Path(resolver(session.id)).as_uri()}?mode=ro"
+                with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                    row = db.execute(
+                        "SELECT work_dir FROM runs WHERE run_id = ?", (str(run_id),)
+                    ).fetchone()
+            except (OSError, SQLiteError, TypeError, ValueError):
+                row = None
+            if row and row[0]:
+                return Path(str(row[0]))
+        cwd = getattr(getattr(session, "config", None), "cwd", None)
+        return Path(cwd) if isinstance(cwd, str) and cwd.strip() else None
 
     async def _post(
         self, state: RecallSession, kind: str, payload: dict[str, Any], native_key: str

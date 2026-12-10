@@ -54,6 +54,7 @@ from tests.crowdmemory.conftest import (
     plugin_context,
     recall,
     run_event_log,
+    run_work_dir,
     start_fake_runtime,
     tool_call,
     unload,
@@ -1168,20 +1169,55 @@ def _with_task_files(tmp_path: Path) -> str:
     return str(tmp_path)
 
 
-async def test_the_runtime_session_starts_with_the_dimension_values_read_from_the_work_dir(
+async def test_a_graph_node_reports_the_dimension_values_read_from_its_run_s_work_dir(
     runtime: FakeRuntime, tmp_path: Path
 ) -> None:
-    # which operator, which paradigms, which NPU: a card that states its scope is pushed only when they agree
+    # which operator, which paradigms, which NPU: a card that states its scope is pushed only when they agree.
+    # A node session's own cwd is empty; the files live in the run's work dir.
     runtime.answer("step.before", recall(OPENING_CARD))
-    executor = _node_executor("graph:kernel-impl:branch-1-kernel-bringup")
-    executor.config.cwd = _with_task_files(tmp_path)
+    work = tmp_path / "run" / "op-develop-xlogy"
+    work.mkdir(parents=True)
+    log = run_event_log(tmp_path / "events.db")
+    run_work_dir(log, "run1", work)
+
+    def node(native: str) -> Worker:
+        executor = _node_executor("graph:kernel-impl:branch-1-kernel-bringup")
+        executor.config.run_id = "run1"
+        executor.config.cwd = ""
+        executor.native_session_id = native
+        return executor
+
+    def hook(native: str) -> dict[str, Any]:
+        # the hook names the session by its agent-runtime session id
+        return _hook_success("call_1", tool="bash", args={"command": "ls"}, session_id=native)
+
+    # before the run has produced the platform and spec files nothing is reported, and nothing fails
     plugin, _ = wire_plugin(
-        runtime, executor, node_start_push=True, dimension_sources=DIMENSION_SOURCES
+        runtime,
+        node("ses_first"),
+        events_db=log,
+        node_start_push=True,
+        dimension_sources=DIMENSION_SOURCES,
     )
+    await plugin.after_tool(hook("ses_first"))
+    assert "dimensions" not in runtime.sent("session.start")[-1]["payload"]
+    await unload(plugin)
 
-    await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    (work / "npu-arch.json").write_text('{"npu_arch": "3510"}', encoding="utf-8")
+    (work / "spec").mkdir()
+    (work / "spec/spec.yaml").write_text(
+        "op:\n  name: xlogy\n  paradigms:\n  - Broadcast\n  - NumericalStable\n", encoding="utf-8"
+    )
+    plugin, _ = wire_plugin(
+        runtime,
+        node("ses_later"),
+        events_db=log,
+        node_start_push=True,
+        dimension_sources=DIMENSION_SOURCES,
+    )
+    await plugin.after_tool(hook("ses_later"))
 
-    assert runtime.sent("session.start")[0]["payload"]["dimensions"] == {
+    assert runtime.sent("session.start")[-1]["payload"]["dimensions"] == {
         "operator": "xlogy",
         "paradigm": ["Broadcast", "NumericalStable"],
         "npu_arch": "3510",

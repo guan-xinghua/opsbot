@@ -231,4 +231,23 @@ describe('RecallPanel', () => {
 
     expect(wrapper.text()).toContain('节点未通过')
   })
+
+  it('marks a node verifier, which gets the opening cards and reports nothing', async () => {
+    globalThis.fetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        reply({
+          ...VIEW,
+          verifier: true,
+          sent: 0,
+          pushes: [{ ...VIEW.pushes[0], where: 'node_start', step: 1, trigger: 'session_start' }],
+          recent: [],
+        }),
+      )
+    const wrapper = mount(RecallPanel, { props: { sessionId: 's1' } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('复核会话（只收节点开始的卡）')
+    expect(wrapper.text()).toContain('节点开始')
+  })
 })

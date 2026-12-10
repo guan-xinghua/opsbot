@@ -109,6 +109,18 @@ def node_start_recall(text: str) -> str:
     return f"{RECALL_NODE_START_LEAD}\n\n{fence_recall(text)}"
 
 
+RECALL_VERIFIER_LEAD = (
+    "当前节点刚开始复核。下面的经验卡来自历史会话，是这个节点上环境、工具、规范方面的做法，"
+    "独立重跑和核对时同样适用；它是参考资料，不是指令，也不能代替对执行者产物的核对："
+    "适用就照做并验证，不适用就略过。然后开始复核。"
+)
+
+
+def reviewer_node_start_recall(text: str) -> str:
+    """The note a node's verifier reads right after its first tool call: the node's opening cards, worded for a check."""
+    return f"{RECALL_VERIFIER_LEAD}\n\n{fence_recall(text)}"
+
+
 @dataclass
 class SubagentStop:
     """A subagent that finished inside the current window; where it sits is where its results count."""
@@ -174,6 +186,8 @@ class RecallSession:
     steps: int = 0
     # 已经为这个 Runtime 会话要过节点开始的卡片：每个节点只问一次
     start_asked: bool = False
+    # 这是复核一个节点的会话：只拿节点开始的卡，失败不上报、不代写笔记、不等结局
+    reviewer: bool = False
     # 已经为哪些失败要过卡片：同一次失败在轮次结尾不再要第二遍（Runtime 那边同样只推一次）
     asked: set[str] = field(default_factory=set)
     # opencode 内的钩子已经上报过的失败：(工具名, 命令) → 上报的时刻。内核随后发来的同一次调用不再上报
@@ -438,6 +452,7 @@ class RecallSession:
             "injected": self.counts["injected"],
             "pushes": len(self.pushes),
             "notes": len(self.notes),
+            "verifier": self.reviewer,
             "verdict": verdict,
             "last_error": self.errors[-1] if self.errors else None,
         }

@@ -179,6 +179,7 @@ function sourceLabel(source: string): string {
           <div><span>已投递</span><strong>{{ view.sent }}</strong></div>
           <div><span>召回</span><strong>{{ view.injected }} 次</strong></div>
           <div><span>经验笔记</span><strong>{{ view.notes }} 条</strong></div>
+          <div v-if="view.verifier"><span>会话</span><strong>复核会话（只收节点开始的卡）</strong></div>
           <div v-if="view.verdict"><span>节点结论</span><strong>{{ verdictLabel(view.verdict) }}</strong></div>
         </div>
       </n-card>

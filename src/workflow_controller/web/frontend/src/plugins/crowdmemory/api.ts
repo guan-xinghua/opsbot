@@ -77,6 +77,8 @@ export type RecallSessionView = {
   notes: number
   // graph 节点的结论：passed / failed / skipped / stopped，等复核时是 pending；普通会话为 null
   verdict: string | null
+  // 复核一个节点的会话：只收这个节点开始的卡，失败不上报、不代写笔记
+  verifier?: boolean
   pushes: RecallPush[]
   // 为 worker 修好的坑代写的笔记；held 是留到会话结束才上报的失败数（只读命令、agent 自己打印的退出码）
   notes_detail?: RecallNote[]
@@ -119,6 +121,7 @@ export type RecallStatusView = {
     pushes: number
     notes: number
     verdict: string | null
+    verifier?: boolean
     last_error: RecallError | null
   }>
 }

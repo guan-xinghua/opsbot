@@ -23,6 +23,7 @@ from workflow_controller.plugins.crowdmemory.bridge import (
     RECALL_LEAD,
     node_start_recall,
     recall_feedback,
+    reviewer_node_start_recall,
     step_recall,
 )
 from workflow_controller.plugins.crowdmemory.plugin import (
@@ -939,12 +940,65 @@ def _node_executor(name: str) -> Worker:
         ("graph:blackbox-run-l2-100pct", ["blackbox-run-l2-100pct"]),
         ("graph:kernel-impl:branch-2-kernel-bringup", ["kernel-impl", "kernel-bringup"]),
         ("graph:design-branches:branch-0", ["design-branches"]),
+        ("graph:kernel-impl:branch-1-run-20pct/verify", ["kernel-impl", "run-20pct"]),
+        ("graph:blackbox-smoke/verdict", ["blackbox-smoke"]),
         ("graph:verify:kernel-impl:branch-1-run-20pct", []),
         ("worker", []),
     ],
 )
 def test_node_tags_name_a_node_s_work_without_its_branch_number(name: str, tags: list[str]) -> None:
     assert node_tags(name) == tags
+
+
+def _node_verifier(node: str) -> Worker:
+    """The session that checks a graph node, named the way the graph engine names it."""
+    verifier = Worker("verify", role="verifier", native="ses_root")
+    verifier.config.name = f"graph:{node}/verify"
+    return verifier
+
+
+async def test_a_node_s_verifier_opens_with_the_node_cards_and_reports_nothing(
+    runtime: FakeRuntime,
+) -> None:
+    # A verifier re-runs the node's commands itself: without the node's environment cards it tests the CANN
+    # built-in operator while the executor tested the generated one.
+    runtime.answer("step.before", recall(OPENING_CARD))
+    verifier = _node_verifier("kernel-impl:branch-1-run-20pct")
+    plugin, bus = wire_plugin(runtime, verifier, node_start_push=True)
+
+    first = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    failed_rerun = await plugin.after_tool(dict(HOOK_CALL))
+    await outcome(bus, verifier, "completed", "checked")
+
+    assert first == {
+        "inject": {"text": reviewer_node_start_recall(OPENING_CARD), "record_refs": [CARD_REF]}
+    }
+    # the check's own failure is "the node did not pass", not a pit: it is neither reported nor noted
+    assert failed_rerun == {}
+    assert runtime.kinds() == ["session.start", "step.before"]
+    assert runtime.sent("step.before")[0]["payload"]["query_text"] == "`kernel-impl` `run-20pct`"
+    assert "note_tool" not in runtime.sent("session.start")[0]["payload"]["capabilities"]
+    assert plugin.totals["node_start_pushed_to_verifier"] == 1
+    # a verifier has no outcome to wait for: its state is dropped when the session stops
+    assert "verify" not in plugin.sessions
+    await unload(plugin)
+
+
+async def test_a_verifier_is_left_alone_unless_the_node_push_is_on_and_its_session_names_a_node(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall(OPENING_CARD))
+    for verifier, settings in (
+        (_node_verifier("blackbox-run-l2-100pct"), {}),
+        (Worker("review", role="verifier", native="ses_root"), {"node_start_push": True}),
+    ):
+        plugin, _ = wire_plugin(runtime, verifier, **settings)
+        assert (
+            await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+            == {}
+        )
+        await unload(plugin)
+    assert runtime.requests == []
 
 
 async def test_the_first_call_of_a_graph_node_asks_for_the_opening_cards_with_the_node_tags(

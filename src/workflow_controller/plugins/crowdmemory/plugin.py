@@ -45,6 +45,7 @@ from .bridge import (
     goal_operation,
     node_start_recall,
     recall_feedback,
+    reviewer_node_start_recall,
     step_recall,
     undigested_failure,
 )
@@ -77,6 +78,11 @@ ENDED_SESSIONS_KEPT = 300
 # 会话角色：普通会话是 worker（或空），graph 工作流的执行节点是 executor。
 # 复核节点（verifier）、reviewer、handoff 不做开发工作，它们的失败是“检查没过”，不进记忆。
 DOING_ROLES = ("worker", "", "executor")
+# 复核一个节点的会话（verifier，会话名是节点名加 /verify）只拿这个节点开始的卡：它独立重跑时和执行者
+# 用同一个环境，不先 source 就同样会测到内置算子（XLogY 运行 be13989bbe4f 实测）。
+VERIFIER_ROLE = "verifier"
+# 复核会话的状态没有结局可等，只为状态页保留最近的一些
+VERIFIER_STATES_KEPT = 300
 # 步级召回：opencode 内的钩子文件（随包分发，由运行目录的 .opencode/opencode.json 加载）回调内核 hook 服务时走的路径
 HOOK_FILE = Path(__file__).with_name("opencode_recall.ts")
 HOOK_PATH = "/plugins/crowdmemory/after-tool"
@@ -209,12 +215,13 @@ def hook_config_line(url: str) -> str:
 
 
 def node_tags(name: str) -> list[str]:
-    """The tags that name a graph node's work, from its executor's session name ``graph:<node>``: the sub-graph and
+    """The tags that name a graph node's work, from a session named after the node ``graph:<node>``: the sub-graph and
     the node without its branch number (``graph:kernel-impl:branch-1-run-20pct`` → ``kernel-impl``, ``run-20pct``).
+    The sessions that judge a node are named after it too (``<node>/verify``, ``<node>/verdict``) and get the same tags.
     A card lists the tags it suits in backticks; empty for a session that is not a graph node."""
     if not name.startswith("graph:") or name.startswith("graph:verify:"):
         return []
-    node = name[len("graph:") :]
+    node = re.sub(r"/(?:verify|verdict)$", "", name[len("graph:") :])
     if ":" not in node:
         return [node]
     graph, leaf = node.split(":", 1)
@@ -273,7 +280,8 @@ class CrowdMemoryPlugin(Plugin):
             ),
             "node_start_push": (
                 "graph 工作流的执行节点一开始，就按节点名向记忆服务要适用于这个节点的经验卡（环境配方、工具约束、"
-                "规范），在第一条工具调用之后送到模型面前，每个节点只问一次。卡片要在适用范围里用反引号列出适用节点。"
+                "规范），在第一条工具调用之后送到模型面前，每个节点只问一次。复核这个节点的会话也收同一批卡"
+                "（它独立重跑时用同一个环境），其余仍不进记忆。卡片要在适用范围里用反引号列出适用节点。"
                 "记忆服务那边要把 session_start 推送策略配成“必须命中符号”（否则每个节点都会被推前三张）；"
                 "inject 为 false 时不推。"
             ),
@@ -566,6 +574,10 @@ class CrowdMemoryPlugin(Plugin):
     # ---- the outcome: flush, translate, seal ----
 
     async def _on_outcome(self, event: Event) -> None:
+        if self._verifier(event.session_id) is not None:
+            # a verifier's Runtime session carries no outcome: it is forgotten here and the Runtime seals it once idle
+            self._forget(event.session_id)
+            return
         session = self._worker(event.session_id)
         if session is None:
             return
@@ -662,7 +674,10 @@ class CrowdMemoryPlugin(Plugin):
             state.verdict_timer = None
 
     async def _on_session_delete(self, event: Event) -> None:
-        state = self.sessions.pop(event.session_id, None)
+        self._forget(event.session_id)
+
+    def _forget(self, session_id: str) -> None:
+        state = self.sessions.pop(session_id, None)
         if state is not None:
             self._cancel_verdict_timer(state)
 
@@ -692,6 +707,11 @@ class CrowdMemoryPlugin(Plugin):
         observation = from_hook_call(body, iteration=state.iteration or 1)
         if observation is None:
             return {}
+        if state.reviewer:
+            # a node's verifier re-runs the node's commands in the same environment, so it opens with the same cards;
+            # what it observes is a check that did not pass, not a pit: nothing is reported and no note is taken
+            async with state.lock:
+                return await self._push_at_node_start(state, session) or {}
         async with state.lock:
             # the node's opening cards are asked for before anything is reported: the Runtime pushes at a session's
             # start only while no failure is waiting for it
@@ -707,8 +727,8 @@ class CrowdMemoryPlugin(Plugin):
     async def _push_at_node_start(
         self, state: RecallSession, session: Any
     ) -> dict[str, Any] | None:
-        """Ask once per Runtime session for the cards that suit the node the executor has just begun; what the hook
-        should insert after the node's first tool call, or nothing."""
+        """Ask once per Runtime session for the cards that suit the node the session has just begun (its executor's
+        work, or the verifier's check of it); what the hook should insert after the node's first tool call, or nothing."""
         if state.start_asked or not (self.settings.inject and self.settings.node_start_push):
             return None
         state.start_asked = True
@@ -726,12 +746,16 @@ class CrowdMemoryPlugin(Plugin):
         refs = state.record_push(state.iteration or 1, inject, where="node_start", step=step)
         self.totals["node_start_pushed"] += 1
         state.counts["node_start_pushed"] += 1
+        lead = reviewer_node_start_recall if state.reviewer else node_start_recall
+        if state.reviewer:
+            self.totals["node_start_pushed_to_verifier"] += 1
         logger.info(
-            "crowdmemory: node-start recall for %s (%s)",
+            "crowdmemory: node-start recall for %s (%s)%s",
             session.id[:12],
             ", ".join(refs) or "no record",
+            " [verifier]" if state.reviewer else "",
         )
-        return {"inject": {"text": node_start_recall(str(inject["text"])), "record_refs": refs}}
+        return {"inject": {"text": lead(str(inject["text"])), "record_refs": refs}}
 
     async def _report_failure_at_step(
         self, state: RecallSession, session: Any, observation: ToolObservation
@@ -906,7 +930,7 @@ class CrowdMemoryPlugin(Plugin):
             return None
         for session in lister():
             if getattr(session, "native_session_id", None) == native_session_id:
-                found = self._worker(session.id)
+                found = self._worker(session.id) or self._verifier(session.id)
                 if found is not None:
                     return found
         return None
@@ -1061,7 +1085,7 @@ class CrowdMemoryPlugin(Plugin):
             return True
         cwd = getattr(session.config, "cwd", None)
         # what this Runtime session may do is fixed here: notes need their capabilities from the start
-        state.notes_enabled = self.settings.write_notes
+        state.notes_enabled = self.settings.write_notes and not state.reviewer
         state.taker = (
             NoteTaker(
                 where=self._note_where(session), root=str(cwd) if isinstance(cwd, str) else ""
@@ -1150,6 +1174,19 @@ class CrowdMemoryPlugin(Plugin):
         role = getattr(getattr(session, "config", None), "role", "worker")
         return session if role in DOING_ROLES else None
 
+    def _verifier(self, session_id: str) -> Any | None:
+        """The session an event belongs to when it is a graph node's verifier that can be pushed the node's cards to."""
+        if self.client is None or not (self.settings.inject and self.settings.node_start_push):
+            return None
+        session = self._ctx.services.find_session(session_id)
+        if (
+            session is None
+            or getattr(getattr(session, "config", None), "role", None) != VERIFIER_ROLE
+        ):
+            return None
+        name = str(getattr(getattr(session, "config", None), "name", "") or "")
+        return session if node_tags(name) else None
+
     def _tracked_state(self, session_id: str) -> RecallSession | None:
         session = self._worker(session_id)
         return self._state_for(session_id, session) if session is not None else None
@@ -1173,9 +1210,13 @@ class CrowdMemoryPlugin(Plugin):
             )
         elif state.ended:
             state.reopen()
+        state.reviewer = getattr(getattr(session, "config", None), "role", None) == VERIFIER_ROLE
         self.sessions[session_id] = state
         ended = [key for key, item in self.sessions.items() if item.ended]
         for key in ended[: max(0, len(ended) - ENDED_SESSIONS_KEPT)]:
+            del self.sessions[key]
+        verifiers = [key for key, item in self.sessions.items() if item.reviewer]
+        for key in verifiers[: max(0, len(verifiers) - VERIFIER_STATES_KEPT)]:
             del self.sessions[key]
         return state
 

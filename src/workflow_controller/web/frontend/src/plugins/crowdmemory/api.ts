@@ -28,7 +28,10 @@ export type RecallPush = {
   iteration: number
   where: 'step' | 'node_start' | 'boundary'
   step: number | null
+  // trigger：session_start = 节点开始的卡片；after_failure = 失败之后的卡片；fixed_note = 只有固定提示
   trigger: string
+  // 这次注入里带着节点开始的固定提示（机器上的固定信息，不经过记忆服务）
+  fixed_note?: boolean
   records: string[]
   cards: RecallCard[]
 }

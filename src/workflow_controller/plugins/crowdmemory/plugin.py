@@ -41,6 +41,7 @@ from .bridge import (
     METADATA_KEY,
     RecallSession,
     SubagentStop,
+    fixed_note,
     flatten,
     goal_operation,
     node_start_recall,
@@ -83,6 +84,9 @@ DOING_ROLES = ("worker", "", "executor")
 VERIFIER_ROLE = "verifier"
 # 复核会话的状态没有结局可等，只为状态页保留最近的一些
 VERIFIER_STATES_KEPT = 300
+# 节点开始的固定提示：一个节点只插一次、全文进入模型的上下文，所以限制它的大小
+MAX_FIXED_NOTE_CHARS = 12000
+MAX_FIXED_NOTE_BYTES = 65536
 # 步级召回：opencode 内的钩子文件（随包分发，由运行目录的 .opencode/opencode.json 加载）回调内核 hook 服务时走的路径
 HOOK_FILE = Path(__file__).with_name("opencode_recall.ts")
 HOOK_PATH = "/plugins/crowdmemory/after-tool"
@@ -114,6 +118,7 @@ class BridgeSettings:
     timeout: float
     write_notes: bool
     node_start_push: bool
+    node_start_notes_file: Path | None
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -125,7 +130,21 @@ class BridgeSettings:
             timeout=_positive_number(extra.get("timeout_seconds"), default=2.0),
             write_notes=_flag(extra.get("write_notes"), default=True),
             node_start_push=_flag(extra.get("node_start_push"), default=False),
+            node_start_notes_file=_absolute(str(extra.get("node_start_notes_file") or "")),
         )
+
+
+def read_fixed_note(path: Path) -> str | None:
+    """The configured fixed note: a small UTF-8 text file's content, or None when it cannot be read, is empty or too long."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            text = handle.read(MAX_FIXED_NOTE_BYTES + 1)
+    except (OSError, UnicodeError):
+        return None
+    text = text.strip()
+    if not text or len(text) > MAX_FIXED_NOTE_CHARS:
+        return None
+    return text
 
 
 def _absolute(value: str) -> Path | None:
@@ -285,6 +304,11 @@ class CrowdMemoryPlugin(Plugin):
                 "记忆服务那边要把 session_start 推送策略配成“必须命中符号”（否则每个节点都会被推前三张）；"
                 "inject 为 false 时不推。"
             ),
+            "node_start_notes_file": (
+                "节点开始的固定提示：一个文本文件的路径。graph 工作流每个节点（执行者和复核）的第一条工具调用之后，"
+                "把文件里的文字固定插入一次，不经过记忆服务、不会被试验扣留、不占卡片名额。"
+                "用来放这台机器上的固定信息，例如工作流点名的技能在哪些目录。留空则不插入；inject 为 false 时也不插入。"
+            ),
         }
 
     @classmethod
@@ -311,6 +335,19 @@ class CrowdMemoryPlugin(Plugin):
                     "执行节点一开始按节点名要卡；记忆服务的 session_start 策略需为 require: [code_symbol]"
                     if settings.inject
                     else "inject 为 false：节点开始时不问也不推",
+                )
+            )
+        if settings.node_start_notes_file is not None:
+            note = read_fixed_note(settings.node_start_notes_file)
+            lines.append(
+                (
+                    "节点开始固定提示",
+                    note is not None and settings.inject,
+                    "inject 为 false：读得到也不插入"
+                    if note is not None and not settings.inject
+                    else f"文件可读（{len(note)} 字符），每个节点的第一条工具调用之后插入一次"
+                    if note is not None
+                    else f"文件读不到、是空的或超过 {MAX_FIXED_NOTE_CHARS} 字符：{settings.node_start_notes_file}",
                 )
             )
         # the class has no hook server to read the port from: the status view's step_hook.config has the exact line
@@ -711,11 +748,11 @@ class CrowdMemoryPlugin(Plugin):
             # a node's verifier re-runs the node's commands in the same environment, so it opens with the same cards;
             # what it observes is a check that did not pass, not a pit: nothing is reported and no note is taken
             async with state.lock:
-                return await self._push_at_node_start(state, session) or {}
+                return await self._open_node(state, session) or {}
         async with state.lock:
-            # the node's opening cards are asked for before anything is reported: the Runtime pushes at a session's
-            # start only while no failure is waiting for it
-            start = await self._push_at_node_start(state, session)
+            # the node's opening (the fixed note, then the cards) comes before anything is reported: the Runtime pushes
+            # at a session's start only while no failure is waiting for it
+            start = await self._open_node(state, session)
             if not observation.ok:
                 answer = await self._report_failure_at_step(state, session, observation)
             else:
@@ -724,11 +761,56 @@ class CrowdMemoryPlugin(Plugin):
                 answer = {}
             return _with_start(start, answer)
 
+    def _fixed_note(self, state: RecallSession, session: Any) -> str | None:
+        """The configured fixed note of a graph node's session, once per Runtime session; None when the node gets none."""
+        if (
+            state.note_given
+            or not self.settings.inject
+            or self.settings.node_start_notes_file is None
+        ):
+            return None
+        state.note_given = True
+        if not node_tags(str(getattr(getattr(session, "config", None), "name", "") or "")):
+            return None
+        text = read_fixed_note(self.settings.node_start_notes_file)
+        if text is None:
+            # one complaint per session: the file is looked at again at the next node, and the settings check names it
+            state.note_error(
+                "fixed_note",
+                "notes_file_unreadable",
+                f"读不到固定提示 {self.settings.node_start_notes_file}",
+            )
+            self.totals["fixed_note_failed"] += 1
+            logger.warning(
+                "crowdmemory: fixed note for %s not inserted: %s unreadable, empty or too long",
+                session.id[:12],
+                self.settings.node_start_notes_file,
+            )
+            return None
+        self.totals["node_start_notes_injected"] += 1
+        return fixed_note(text, reviewer=state.reviewer)
+
+    async def _open_node(self, state: RecallSession, session: Any) -> dict[str, Any] | None:
+        """What the hook inserts right after a graph node's first tool call: the fixed note (when configured) and the
+        node's opening cards, as one injection whatever combination arrives."""
+        note = self._fixed_note(state, session)
+        cards = await self._push_at_node_start(state, session, note=note)
+        if cards is not None or note is None:
+            return cards
+        state.record_push(state.iteration or 1, {"trigger": "fixed_note"}, where="node_start")
+        logger.info(
+            "crowdmemory: node-start fixed note for %s%s",
+            session.id[:12],
+            " [verifier]" if state.reviewer else "",
+        )
+        return {"inject": {"text": note, "record_refs": []}}
+
     async def _push_at_node_start(
-        self, state: RecallSession, session: Any
+        self, state: RecallSession, session: Any, *, note: str | None = None
     ) -> dict[str, Any] | None:
         """Ask once per Runtime session for the cards that suit the node the session has just begun (its executor's
-        work, or the verifier's check of it); what the hook should insert after the node's first tool call, or nothing."""
+        work, or the verifier's check of it); what the hook should insert after the node's first tool call, or nothing.
+        ``note`` is the fixed note that goes in front of the cards in the same injection."""
         if state.start_asked or not (self.settings.inject and self.settings.node_start_push):
             return None
         state.start_asked = True
@@ -743,19 +825,27 @@ class CrowdMemoryPlugin(Plugin):
         )
         if inject is None:
             return None
-        refs = state.record_push(state.iteration or 1, inject, where="node_start", step=step)
+        refs = state.record_push(
+            state.iteration or 1,
+            inject,
+            where="node_start",
+            step=step,
+            with_fixed_note=note is not None,
+        )
         self.totals["node_start_pushed"] += 1
         state.counts["node_start_pushed"] += 1
         lead = reviewer_node_start_recall if state.reviewer else node_start_recall
         if state.reviewer:
             self.totals["node_start_pushed_to_verifier"] += 1
         logger.info(
-            "crowdmemory: node-start recall for %s (%s)%s",
+            "crowdmemory: node-start recall for %s (%s)%s%s",
             session.id[:12],
             ", ".join(refs) or "no record",
             " [verifier]" if state.reviewer else "",
+            " + fixed note" if note is not None else "",
         )
-        return {"inject": {"text": lead(str(inject["text"])), "record_refs": refs}}
+        text = lead(str(inject["text"]))
+        return {"inject": {"text": note + "\n\n" + text if note else text, "record_refs": refs}}
 
     async def _report_failure_at_step(
         self, state: RecallSession, session: Any, observation: ToolObservation
@@ -1175,8 +1265,11 @@ class CrowdMemoryPlugin(Plugin):
         return session if role in DOING_ROLES else None
 
     def _verifier(self, session_id: str) -> Any | None:
-        """The session an event belongs to when it is a graph node's verifier that can be pushed the node's cards to."""
-        if self.client is None or not (self.settings.inject and self.settings.node_start_push):
+        """The session an event belongs to when it is a graph node's verifier that gets the node's opening (cards or the
+        fixed note); None when the verifier gets nothing and stays out of the plugin."""
+        if self.client is None or not self.settings.inject:
+            return None
+        if not self.settings.node_start_push and self.settings.node_start_notes_file is None:
             return None
         session = self._ctx.services.find_session(session_id)
         if (
@@ -1231,6 +1324,11 @@ class CrowdMemoryPlugin(Plugin):
             "inject": self.settings.inject,
             "write_notes": self.settings.write_notes,
             "node_start_push": self.settings.node_start_push,
+            "node_start_notes_file": (
+                str(self.settings.node_start_notes_file)
+                if self.settings.node_start_notes_file is not None
+                else None
+            ),
             "runtime_down": self.client.is_down() if self.client is not None else None,
             "totals": dict(self.totals),
             "step_hook": self.step_hook_view(),

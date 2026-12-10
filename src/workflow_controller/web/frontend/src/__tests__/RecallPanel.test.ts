@@ -250,4 +250,26 @@ describe('RecallPanel', () => {
     expect(wrapper.text()).toContain('复核会话（只收节点开始的卡）')
     expect(wrapper.text()).toContain('节点开始')
   })
+
+  it('tells the fixed note of the machine from the cards, alone or in front of them', async () => {
+    const withCards = { ...VIEW.pushes[0], where: 'node_start', step: 1, trigger: 'session_start', fixed_note: true }
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({
+        ...VIEW,
+        pushes: [
+          { ...withCards, iteration: 2 },
+          { ...withCards, iteration: 1, trigger: 'fixed_note', fixed_note: true, records: [], cards: [] },
+        ],
+        recent: [],
+      }),
+    )
+    const wrapper = mount(RecallPanel, { props: { sessionId: 's1' } })
+    await flushPromises()
+
+    const heads = wrapper.findAll('.recall-push-head').map((head) => head.text())
+    expect(heads).toEqual([
+      '第 1 轮 · 节点开始 · 节点开始的固定提示',
+      '第 2 轮 · 节点开始 · 节点开始召回 + 固定提示',
+    ])
+  })
 })

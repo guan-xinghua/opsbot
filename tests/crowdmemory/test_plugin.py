@@ -21,6 +21,7 @@ from workflow_controller.event.type_registry import EventTypeRegistry
 from workflow_controller.plugin.registry import PluginRegistry
 from workflow_controller.plugins.crowdmemory.bridge import (
     RECALL_LEAD,
+    fixed_note,
     node_start_recall,
     recall_feedback,
     reviewer_node_start_recall,
@@ -560,6 +561,29 @@ async def test_the_check_reports_a_reachable_runtime_and_its_synced_library(
     assert HOOK_FILE.name in _line(result, "步级召回")["text"]
 
 
+async def test_the_check_tells_whether_the_fixed_note_will_be_inserted(
+    harness: SimpleNamespace, tmp_path: Path
+) -> None:
+    endpoint = harness.runtime.endpoint
+    good = await CrowdMemoryPlugin.check_config(
+        _typed(endpoint, node_start_notes_file=_notes_file(tmp_path))
+    )
+    line = _line(good, "节点开始固定提示")
+    assert (line["ok"], line["text"]) == (
+        True,
+        f"文件可读（{len(FIXED_TEXT)} 字符），每个节点的第一条工具调用之后插入一次",
+    )
+    muted = await CrowdMemoryPlugin.check_config(
+        _typed(endpoint, inject=False, node_start_notes_file=_notes_file(tmp_path))
+    )
+    assert _line(muted, "节点开始固定提示")["ok"] is False
+    assert _line(muted, "节点开始固定提示")["text"] == "inject 为 false：读得到也不插入"
+    missing = await CrowdMemoryPlugin.check_config(
+        _typed(endpoint, node_start_notes_file=str(tmp_path / "missing.txt"))
+    )
+    assert _line(missing, "节点开始固定提示")["ok"] is False
+
+
 async def test_the_check_says_what_is_wrong_before_anything_is_sent(
     harness: SimpleNamespace, tmp_path: Path
 ) -> None:
@@ -999,6 +1023,112 @@ async def test_a_verifier_is_left_alone_unless_the_node_push_is_on_and_its_sessi
         )
         await unload(plugin)
     assert runtime.requests == []
+
+
+# ---- node start: the fixed note, a text of the machine that every node gets without asking the Runtime ----
+
+FIXED_TEXT = "工作流点名的技能都在 /skills/ops 下：直接读 <技能名>/SKILL.md，不要全盘搜索"
+
+
+def _notes_file(tmp_path: Path) -> str:
+    """A readable fixed-note file and its path, as the setting takes it."""
+    path = tmp_path / "node-start-notes.txt"
+    path.write_text(FIXED_TEXT, encoding="utf-8")
+    return str(path)
+
+
+async def test_a_graph_node_opens_with_the_fixed_note_without_asking_the_memory_service(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    # where a workflow's skills live is a fact of the machine, not a card on trial: every node gets it
+    plugin, _ = wire_plugin(
+        runtime,
+        _node_executor("graph:blackbox-run-l2-100pct"),
+        node_start_notes_file=_notes_file(tmp_path),
+    )
+
+    first = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    second = await plugin.after_tool(
+        _hook_success("call_2", tool="bash", args={"command": "ls op"})
+    )
+
+    assert first == {"inject": {"text": fixed_note(FIXED_TEXT), "record_refs": []}}
+    assert second == {}
+    assert runtime.requests == []
+    view = plugin.session_view("exec")
+    assert view is not None
+    assert [(push["where"], push["trigger"], push["fixed_note"]) for push in view["pushes"]] == [
+        ("node_start", "fixed_note", True)
+    ]
+    assert plugin.totals["node_start_notes_injected"] == 1
+    await unload(plugin)
+
+
+async def test_the_fixed_note_goes_in_front_of_the_opening_cards_in_the_same_injection(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    runtime.answer("step.before", recall(OPENING_CARD))
+    plugin, _ = wire_plugin(
+        runtime,
+        _node_executor("graph:kernel-impl:branch-1-kernel-bringup"),
+        node_start_push=True,
+        node_start_notes_file=_notes_file(tmp_path),
+    )
+
+    answer = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+
+    assert answer == {
+        "inject": {
+            "text": fixed_note(FIXED_TEXT) + "\n\n" + node_start_recall(OPENING_CARD),
+            "record_refs": [CARD_REF],
+        }
+    }
+    view = plugin.session_view("exec")
+    assert view is not None
+    assert [push["fixed_note"] for push in view["pushes"]] == [True]
+    await unload(plugin)
+
+
+async def test_a_verifier_gets_the_fixed_note_and_a_session_outside_the_graph_gets_nothing(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    notes = _notes_file(tmp_path)
+    plugin, _ = wire_plugin(
+        runtime, _node_verifier("blackbox-run-l2-100pct"), node_start_notes_file=notes
+    )
+    answer = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    assert answer == {"inject": {"text": fixed_note(FIXED_TEXT, reviewer=True), "record_refs": []}}
+    await unload(plugin)
+
+    plugin, _ = wire_plugin(
+        runtime, Worker("plain", native="ses_root"), node_start_notes_file=notes
+    )
+    call = _hook_success("call_1", tool="bash", args={"command": "ls"})
+    assert await plugin.after_tool(call) == {}
+    await unload(plugin)
+    assert runtime.requests == []
+
+
+async def test_a_fixed_note_that_cannot_be_read_is_complained_about_once_and_nothing_is_inserted(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    plugin, _ = wire_plugin(
+        runtime,
+        _node_executor("graph:blackbox-run-l2-100pct"),
+        node_start_notes_file=str(tmp_path / "missing.txt"),
+    )
+
+    for call_id in ("call_1", "call_2"):
+        answer = await plugin.after_tool(
+            _hook_success(call_id, tool="bash", args={"command": "ls"})
+        )
+        assert answer == {}
+
+    view = plugin.session_view("exec")
+    assert view is not None
+    assert [error["code"] for error in view["errors"]] == ["notes_file_unreadable"]
+    assert plugin.totals["fixed_note_failed"] == 1
+    await unload(plugin)
 
 
 async def test_the_first_call_of_a_graph_node_asks_for_the_opening_cards_with_the_node_tags(

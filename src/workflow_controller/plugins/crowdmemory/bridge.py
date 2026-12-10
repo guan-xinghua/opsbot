@@ -121,6 +121,17 @@ def reviewer_node_start_recall(text: str) -> str:
     return f"{RECALL_VERIFIER_LEAD}\n\n{fence_recall(text)}"
 
 
+FIXED_NOTE_LEAD = "当前节点刚开始。下面是这台机器上的固定信息（不是经验卡，也不经过记忆服务）：技能和工具在哪、怎么用，照着做。"
+
+FIXED_NOTE_VERIFIER_LEAD = "当前节点刚开始复核。下面是这台机器上的固定信息（不是经验卡，也不经过记忆服务），独立重跑和核对时同样适用。"
+
+
+def fixed_note(text: str, *, reviewer: bool = False) -> str:
+    """The configured note a graph node's session reads right after its first tool call: fixed facts of the machine."""
+    lead = FIXED_NOTE_VERIFIER_LEAD if reviewer else FIXED_NOTE_LEAD
+    return f"{lead}\n\n{text.strip()}"
+
+
 @dataclass
 class SubagentStop:
     """A subagent that finished inside the current window; where it sits is where its results count."""
@@ -186,6 +197,8 @@ class RecallSession:
     steps: int = 0
     # 已经为这个 Runtime 会话要过节点开始的卡片：每个节点只问一次
     start_asked: bool = False
+    # 已经为这个 Runtime 会话插过节点开始的固定提示
+    note_given: bool = False
     # 这是复核一个节点的会话：只拿节点开始的卡，失败不上报、不代写笔记、不等结局
     reviewer: bool = False
     # 已经为哪些失败要过卡片：同一次失败在轮次结尾不再要第二遍（Runtime 那边同样只推一次）
@@ -385,6 +398,7 @@ class RecallSession:
         self.seen_failure = False
         self.steps = 0
         self.start_asked = False
+        self.note_given = False
         self.latest_real_failure = None
         self.taker = None  # a new Runtime session starts with no pits; _bind makes a new taker when notes are on
 
@@ -394,13 +408,20 @@ class RecallSession:
         del self.errors[:-MAX_ERRORS]
 
     def record_push(
-        self, iteration: int, inject: dict[str, Any], *, where: str, step: int | None = None
+        self,
+        iteration: int,
+        inject: dict[str, Any],
+        *,
+        where: str,
+        step: int | None = None,
+        with_fixed_note: bool = False,
     ) -> list[str]:
         """Remember an injection (the cards, their scores, why they matched) and return the record refs.
 
         ``where`` is ``"step"`` for a card put in front of the model right after the failed step, ``"node_start"``
         for one put there right after the node's first tool call, ``"boundary"`` for one that became the next
-        iteration's prompt; ``step`` numbers the ``step.before`` that pushed it.
+        iteration's prompt; ``step`` numbers the ``step.before`` that pushed it. ``with_fixed_note`` marks an
+        injection that also carried the configured fixed note (``trigger`` ``"fixed_note"``: the note alone).
         """
         records = [str(ref) for ref in inject.get("record_refs") or []]
         hits = inject.get("hits") if isinstance(inject.get("hits"), list) else []
@@ -410,6 +431,7 @@ class RecallSession:
                 "where": where,
                 "step": step,
                 "trigger": str(inject.get("trigger") or ""),
+                "fixed_note": with_fixed_note or str(inject.get("trigger") or "") == "fixed_note",
                 "records": records,
                 "cards": [
                     {

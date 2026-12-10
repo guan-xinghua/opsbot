@@ -203,6 +203,11 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
             "记忆服务那边要把 session_start 推送策略配成“必须命中符号”（否则每个节点都会被推前三张）；"
             "inject 为 false 时不推。"
         ),
+        "node_start_notes_file": (
+            "节点开始的固定提示：一个文本文件的路径。graph 工作流每个节点（执行者和复核）的第一条工具调用之后，"
+            "把文件里的文字固定插入一次，不经过记忆服务、不会被试验扣留、不占卡片名额。"
+            "用来放这台机器上的固定信息，例如工作流点名的技能在哪些目录。留空则不插入；inject 为 false 时也不插入。"
+        ),
     }
     # the same lookups the routes perform, on the real plugin class through real discovery
     client = _client({"crowdmemory": type(plugin)})

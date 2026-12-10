@@ -132,10 +132,14 @@ function reasonLabel(signal: string): string {
   return REASON_LABELS[signal] ?? signal
 }
 
-function triggerLabel(trigger: string): string {
-  if (trigger === 'after_failure') return '失败后召回'
-  if (trigger === 'session_start') return '节点开始召回'
-  return trigger
+function triggerLabel(push: RecallPush): string {
+  // 固定提示是机器上的固定信息，不经过记忆服务：它单独来，或者排在节点开始的卡片前面
+  if (push.trigger === 'after_failure') return '失败后召回'
+  if (push.trigger === 'fixed_note') return '节点开始的固定提示'
+  if (push.trigger === 'session_start') {
+    return push.fixed_note ? '节点开始召回 + 固定提示' : '节点开始召回'
+  }
+  return push.trigger
 }
 
 function whereLabel(push: RecallPush): string {
@@ -206,7 +210,7 @@ function sourceLabel(source: string): string {
             :key="`${push.where}:${push.step}`"
             class="recall-push"
           >
-            <n-text depth="3" class="recall-push-head">{{ whereLabel(push) }} · {{ triggerLabel(push.trigger) }}</n-text>
+            <n-text depth="3" class="recall-push-head">{{ whereLabel(push) }} · {{ triggerLabel(push) }}</n-text>
             <div v-for="card in push.cards" :key="card.record_ref" class="recall-card">
               <div class="recall-card-title">{{ card.title }}</div>
               <n-flex :size="4" :wrap="true" style="margin-top:6px">

@@ -9,6 +9,7 @@ import pytest
 from workflow_controller.plugins.crowdmemory.notes import (
     MAX_FIX_COMMANDS,
     NoteTaker,
+    error_line,
     is_only_looking,
     is_printed,
     is_probe,
@@ -16,10 +17,16 @@ from workflow_controller.plugins.crowdmemory.notes import (
     step_key,
     topic_key,
 )
-from workflow_controller.plugins.crowdmemory.tools import ToolObservation
+from workflow_controller.plugins.crowdmemory.tools import TOOL_TIMEOUT_EXIT, ToolObservation
 
 MAKE_ERROR = "make: *** [Makefile:120: all] Error 2"
 WHERE = "worker，目录 /work/op"
+# what opencode's bash tool prints when it kills a command that overran the timeout it was given
+KILLED_OUTPUT = (
+    "PID=3938189\n\n\n<shell_metadata>\nshell tool terminated command after exceeding timeout 120000 ms. "
+    "If this command is expected to take longer and is not waiting for interactive input, retry with a larger "
+    "timeout value in milliseconds.\n</shell_metadata>"
+)
 # the worker's closing sweep: printed labels, inspections, and a search at the end that finds nothing
 SWEEP = (
     'cd /work/op && echo "=== symbols ==="; nm -D lib.so | grep -cE " T foo"; '
@@ -39,7 +46,9 @@ def _bash(call_ref: str, command: str, *, ok: bool, error: str | None = None) ->
     )
 
 
-def _failed(call_ref: str, command: str, exit_code: int | None) -> ToolObservation:
+def _failed(
+    call_ref: str, command: str, exit_code: int | None, tail: str = "=== refs ==="
+) -> ToolObservation:
     return ToolObservation(
         call_ref=call_ref,
         tool="bash",
@@ -48,7 +57,7 @@ def _failed(call_ref: str, command: str, exit_code: int | None) -> ToolObservati
         iteration=1,
         command=command,
         exit_code=exit_code,
-        error_tail="=== refs ===",
+        error_tail=tail,
     )
 
 
@@ -142,6 +151,37 @@ def test_a_sweep_written_on_several_lines_is_one_check() -> None:
     assert is_probe("cd w && sed -n '95,100p' run.log; ls | grep -i cross", 1)
 
 
+def test_a_sweep_in_a_loop_or_with_awk_and_a_substitution_is_still_only_looking() -> None:
+    loop = (
+        "for lib in libops_base.so libop_common.so; do "
+        'p=$(find /opt/cann -name "$lib" 2>/dev/null | head -1); '
+        'if [ -n "$p" ]; then echo "=== $lib ($p) ==="; '
+        'nm -D --defined-only "$p" 2>/dev/null | grep -i "Broadcast"; fi; done'
+    )
+    assert is_probe(loop, 1)
+    assert is_probe(
+        'cd w && awk \'{printf "%s ", $0}\' names.txt | head -c 300; echo; grep -c "^$" names.txt',
+        1,
+    )
+    assert is_probe('echo "count: $(grep -c x f)"; grep -q y g', 1)
+    assert is_probe("cd w; { ls -la; echo ---; tr a-z A-Z < names.txt; }", 2)
+
+
+def test_a_command_the_tool_killed_for_running_too_long_is_always_a_pit() -> None:
+    # whatever it was — a lookup, a launch that ends by printing a pid — it took longer than the worker could wait
+    launch = 'cd ttk && nohup bash run_l1.sh > run.nohup 2>&1 & echo "PID=$!"'
+    for command in ("find / -name aclnn_xlogy.h", launch):
+        assert not is_probe(command, TOOL_TIMEOUT_EXIT)
+        taker = NoteTaker(where=WHERE)
+        taker.feed(_failed("killed", command, TOOL_TIMEOUT_EXIT, KILLED_OUTPUT))
+        assert list(taker.pits) == [command]
+    # the notice is the error line; the tags around it are not lines of the output
+    assert error_line(KILLED_OUTPUT).startswith(
+        "shell tool terminated command after exceeding timeout"
+    )
+    assert error_line("PID=3938189\n</shell_metadata>") == "PID=3938189"
+
+
 def test_a_newline_separates_commands_like_a_semicolon() -> None:
     # `cd dir` on a line of its own does not make the real command on the next line read-only
     assert not is_read_only("cd /work/op\npython3 gen.py")
@@ -156,16 +196,28 @@ def test_a_newline_separates_commands_like_a_semicolon() -> None:
         "cd op; python3 -c 'import x'; grep -n y CMakeLists.txt",
         "sed -i s/a/b/ f; grep -n b f",
         "cd w\npython3 - <<'PY'\nprint(1)\nPY\ngrep -c x f",
-        'echo "count: $(grep -c x f)"; grep -q y g',
+        'echo "$(bash build.sh > log 2>&1; echo done)"; grep -c x log',
         "set -o pipefail; bash build.sh | grep -c ok; diff a b",
+        """awk '{ print > "out.txt" }' f; grep -c x out.txt""",
+        """awk 'BEGIN { system("make") }'; grep -c x log""",
+        "awk -f reshape.awk f; grep -c x out.txt",
+        "while sleep 1; do ls; done",
+        "echo $((1 / count)); ls",
+        """cat list.txt | while read -r name; do echo "$name"; done""",
     ],
     ids=[
         "build-piped-to-grep",
         "script-then-grep",
         "sed-in-place",
         "heredoc",
-        "substitution",
+        "substitution-hiding-a-build",
         "pipefail",
+        "awk-writing-a-file",
+        "awk-running-a-command",
+        "awk-program-in-a-file",
+        "while-loop",
+        "arithmetic",
+        "pipe-into-a-while-loop",
     ],
 )
 def test_a_search_after_something_that_can_fail_keeps_its_failure(command: str) -> None:

@@ -36,6 +36,21 @@ WRITE_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit"})
 _PATH_KEYS = ("file_path", "filePath", "path", "file")
 _OLD_KEYS = ("old_string", "oldString", "old_str")
 _NEW_KEYS = ("new_string", "newString", "new_str")
+# shell 工具超时杀掉命令时记的退出码（timeout(1) 的约定）。opencode 的 bash 工具这时报的退出码不是整数，只在
+# 输出末尾的 metadata 块里说明；不认这段说明，这次调用就被当成成功，agent 白等的那两分钟不成坑
+TOOL_TIMEOUT_EXIT = 124
+# 这段说明写在输出的最后：命令自己打印出同样一句话（比如 cat 一份旧的输出）不算
+_TOOL_TIMEOUT = re.compile(
+    r"<shell_metadata>\s*shell tool terminated command after exceeding timeout[^\n]*\s*</shell_metadata>\s*$",
+    re.IGNORECASE,
+)
+
+
+def tool_killed(output: Any) -> bool:
+    """The shell tool killed the command for exceeding the timeout it was given: its output ends with the tool's notice."""
+    if isinstance(output, list):
+        output = "\n".join(str(part.get("text") or "") for part in output if isinstance(part, dict))
+    return isinstance(output, str) and _TOOL_TIMEOUT.search(output) is not None
 
 
 @dataclass(frozen=True)
@@ -152,8 +167,9 @@ def from_tool_call(
     if command is None and tool.lower() == "bash":
         # TOOL_USE was not seen: the driver's summary carries the command, or else a path or pattern
         command = clip(data.get("arg"), COMMAND_CHARS)
-    failed = data.get("is_error") is True
-    masked = None if failed else masked_exit(command, output)
+    killed = tool.lower() == "bash" and (tool_killed(output) or tool_killed(data.get("error")))
+    failed = data.get("is_error") is True or killed
+    masked = TOOL_TIMEOUT_EXIT if killed else None if failed else masked_exit(command, output)
     edit_old, edit_new = _edit_texts(raw_input, tool.lower())
     return ToolObservation(
         call_ref=f"m{iteration}:{data.get('tool_use_id') or fallback_ref}"[:256],
@@ -185,8 +201,13 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
         exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
     )
     output = body.get("output")
+    killed = tool.lower() == "bash" and tool_killed(output)
     masked = (
-        masked_exit(command, output) if exit_code in (None, 0) and tool.lower() == "bash" else None
+        TOOL_TIMEOUT_EXIT
+        if killed
+        else masked_exit(command, output)
+        if exit_code in (None, 0) and tool.lower() == "bash"
+        else None
     )
     failed = (
         (exit_code is not None and exit_code != 0) or masked is not None or bool(body.get("error"))
@@ -303,12 +324,15 @@ def from_normalized_messages(
             tool = clip(use.get("name"), TOOL_NAME_CHARS)
             if tool is None:
                 continue
-            failed = message.get("is_error") is True
+            killed = tool.lower() == "bash" and tool_killed(message.get("content"))
+            failed = message.get("is_error") is True or killed
             raw_input = use.get("input") or {}
             command, path = _command_and_path(raw_input, tool.lower())
             edit_old, edit_new = _edit_texts(raw_input, tool.lower())
             masked = (
-                masked_exit(command, message.get("content"))
+                TOOL_TIMEOUT_EXIT
+                if killed
+                else masked_exit(command, message.get("content"))
                 if not failed and tool.lower() == "bash"
                 else None
             )

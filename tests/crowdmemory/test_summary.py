@@ -11,6 +11,7 @@ import pytest
 from workflow_controller.plugins.crowdmemory.notes import NoteTaker, error_line, topic_key
 from workflow_controller.plugins.crowdmemory.summary import (
     MAX_INPUT_CHARS,
+    SUMMARY_ATTEMPTS,
     SYSTEM_PROMPT,
     SummaryClient,
     SummaryResult,
@@ -139,6 +140,40 @@ def test_a_pit_walked_around_without_a_rerun_becomes_a_pitfall_note() -> None:
         "python3 -m ttk info",
         MISSING_MODULE,
     )
+
+
+def test_a_failed_call_is_asked_once_more() -> None:
+    # the same request was answered in 13 s and in over 150 s: one timeout is not a verdict
+    answers = iter(["TimeoutError", _answer(PROPOSAL)])
+    calls: list[dict[str, Any]] = []
+
+    def transport(body: dict[str, Any]) -> str:
+        calls.append(body)
+        answer = next(answers)
+        if answer == "TimeoutError":
+            raise TimeoutError("The read operation timed out")
+        return answer
+
+    result = summarize(
+        SummaryClient("http://model.invalid/v1", "summary-model", transport=transport),
+        open_pits(_bypassed()),
+        where=WHERE,
+        root=ROOT,
+    )
+
+    assert result.error is None and [note.title for note in result.notes] == [PROPOSAL["title"]]
+    assert (result.offered, result.dropped) == (1, ())
+    assert len(calls) == SUMMARY_ATTEMPTS
+
+
+def test_an_answer_that_fails_a_check_is_dropped_and_its_reason_kept() -> None:
+    stray = {**PROPOSAL, "anchor": 7}
+    result = summarize(
+        _model(_answer(PROPOSAL, stray)), open_pits(_bypassed()), where=WHERE, root=ROOT
+    )
+
+    assert result.error is None and [note.title for note in result.notes] == [PROPOSAL["title"]]
+    assert (result.offered, result.dropped) == (2, ("anchor 越界或重复",))
 
 
 def test_a_pit_closed_by_a_passing_rerun_is_not_summarized_again() -> None:

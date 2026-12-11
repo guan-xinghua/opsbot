@@ -40,6 +40,8 @@ if TYPE_CHECKING:
 
 # 模型一次最多总结这么多坑
 MAX_NOTES = 3
+# 问几次：模型的延迟波动很大（同一个请求 13 秒到超过 150 秒都测到过），超时或回答不合规格就再问一次
+SUMMARY_ATTEMPTS = 2
 # 失败的命令、报错附近的输出各留这么多字符；失败之后执行的每条命令各留这么多字符
 FAILED_COMMAND_CHARS = 600
 OUTPUT_CHARS = 600
@@ -111,10 +113,12 @@ class SummaryNote:
 
 @dataclass(frozen=True)
 class SummaryResult:
-    """一次总结的结果：通过校验的建议卡，出错时是一句说明。"""
+    """一次总结的结果：通过校验的建议卡，出错时是一句说明；另有模型给了几条、哪几条没通过校验和原因。"""
 
     notes: list[SummaryNote]
     error: str | None
+    offered: int = 0
+    dropped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -221,13 +225,21 @@ def summarize(
     root: str = "",
     final_text: str | None = None,
 ) -> SummaryResult:
-    """让模型把开着的坑总结成建议卡；任何失败都只返回空的 notes 和一句 error，从不抛异常。没有坑时不调用模型。"""
+    """让模型把开着的坑总结成建议卡；失败再问一次（模型的延迟波动很大，超时重问多半就回来了），仍失败只
+    返回空的 notes 和一句 error，从不抛异常。没有坑时不调用模型。"""
     if not pits:
         return SummaryResult([], None)
-    try:
-        return _summarize(client, pits, where=where, root=root, final_text=final_text)
-    except Exception as exc:
-        return SummaryResult([], f"总结失败：{type(exc).__name__}: {exc}"[:ERROR_CHARS])
+    error = None
+    for _ in range(SUMMARY_ATTEMPTS):
+        try:
+            result = _summarize(client, pits, where=where, root=root, final_text=final_text)
+        except Exception as exc:
+            error = f"总结失败：{type(exc).__name__}: {exc}"[:ERROR_CHARS]
+            continue
+        if result.error is None:
+            return result
+        error = result.error
+    return SummaryResult([], error)
 
 
 def _summarize(
@@ -251,8 +263,8 @@ def _summarize(
             {"role": "user", "content": user},
         ]
     )
-    notes, error = _checked(answer, shown, items, where=where, root=root)
-    return SummaryResult(notes, error)
+    notes, error, offered, dropped = _checked(answer, shown, items, where=where, root=root)
+    return SummaryResult(notes, error, offered, dropped)
 
 
 def _listed(
@@ -379,28 +391,35 @@ def _checked(
     *,
     where: str,
     root: str,
-) -> tuple[list[SummaryNote], str | None]:
-    """模型的回答变成建议卡：逐条对照它引的证据校验，不过的那条丢掉，其余保留。"""
+) -> tuple[list[SummaryNote], str | None, int, tuple[str, ...]]:
+    """模型的回答变成建议卡：逐条对照它引的证据校验，不过的那条丢掉，其余保留。返回（留下的卡，出错时的
+    一句说明，模型给了几条，没留下的每条的原因）。"""
     if not isinstance(answer, str):
-        return [], "模型没有返回文本"
+        return [], "模型没有返回文本", 0, ()
     try:
         value = json.loads(answer[answer.find("{") : answer.rfind("}") + 1])
     except ValueError:
-        return [], "模型输出不是 JSON 对象"
+        return [], "模型输出不是 JSON 对象", 0, ()
     proposed = value.get("notes") if isinstance(value, dict) else None
     if not isinstance(proposed, list):
-        return [], "模型输出里没有 notes 列表"
+        return [], "模型输出里没有 notes 列表", 0, ()
+    notes: list[SummaryNote] = []
+    dropped: list[str] = []
     used: set[int] = set()
-    notes = [
-        note
-        for note in (
-            _note(entry, shown, items, used=used, where=where, root=root) for entry in proposed
-        )
-        if note is not None
-    ]
+    for entry in proposed:
+        note, reason = _note(entry, shown, items, used=used, where=where, root=root)
+        if note is None:
+            dropped.append(reason)
+        else:
+            notes.append(note)
     if proposed and not notes:
-        return [], f"模型给的 {len(proposed)} 条建议都没通过校验"
-    return notes[:MAX_NOTES], None
+        return (
+            [],
+            f"模型给的 {len(proposed)} 条建议都没通过校验：{'；'.join(dropped)}",
+            len(proposed),
+            tuple(dropped),
+        )
+    return notes[:MAX_NOTES], None, len(proposed), tuple(dropped)
 
 
 def _note(
@@ -411,10 +430,10 @@ def _note(
     used: set[int],
     where: str,
     root: str,
-) -> SummaryNote | None:
-    """一条提议变成建议卡，每个字段都合规才成；信不过的返回 None。"""
+) -> tuple[SummaryNote | None, str]:
+    """一条提议变成建议卡，每个字段都合规才成。返回（卡, 空串）；信不过的返回（None, 原因）。"""
     if not isinstance(entry, dict):
-        return None
+        return None, "不是对象"
     anchor = entry.get("anchor")
     if (
         isinstance(anchor, bool)
@@ -422,20 +441,20 @@ def _note(
         or not 0 <= anchor < len(shown)
         or anchor in used
     ):
-        return None
+        return None, "anchor 越界或重复"
     if any(not isinstance(entry.get(name), str) for name in ("title", "what", "why", "learned")):
-        return None
+        return None, "字段不是文本"
     # 进笔记的文字里不写出 worker 的目录
     text = {
         name: _unroot(entry[name].strip(), root) for name in ("title", "what", "why", "learned")
     }
     if not all(text.values()) or len(text["title"]) > TITLE_CHARS:
-        return None
+        return None, "字段为空或标题过长"
     if any(len(text[name]) > SEGMENT_CHARS for name in ("what", "why", "learned")):
-        return None
+        return None, "字段过长"
     # 做法必须抓住 worker 真做过的事：写过的文件、跑过的命令
     if not any(word in text["learned"] for word in _anchors(items[anchor])):
-        return None
+        return None, "做法里没有证据中实际执行过的命令或文件"
     used.add(anchor)
     pit = shown[anchor].pit
     actions = (
@@ -457,11 +476,14 @@ def _note(
             f"call:{ref}" for ref in (pit.failure.call_ref, *(a.call_ref for a in actions))
         ],
     }
-    return SummaryNote(
-        payload=payload,
-        title=text["title"],
-        failure_ref=pit.failure.call_ref,
-        recovery_refs=tuple(action.call_ref for action in actions),
+    return (
+        SummaryNote(
+            payload=payload,
+            title=text["title"],
+            failure_ref=pit.failure.call_ref,
+            recovery_refs=tuple(action.call_ref for action in actions),
+        ),
+        "",
     )
 
 
@@ -535,6 +557,7 @@ def _unroot(text: str, root: str) -> str:
 __all__ = [
     "MAX_INPUT_CHARS",
     "MAX_NOTES",
+    "SUMMARY_ATTEMPTS",
     "SYSTEM_PROMPT",
     "SummaryClient",
     "SummaryNote",

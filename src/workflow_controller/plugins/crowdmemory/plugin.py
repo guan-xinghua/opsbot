@@ -1217,6 +1217,7 @@ class CrowdMemoryPlugin(Plugin):
             return
         self.totals["summary_asked"] += 1
         report = str(data.get("result_digest") or "").strip()[:SUMMARY_REPORT_CHARS] or None
+        began = time.monotonic()
         result = await asyncio.to_thread(
             summarize,
             client,
@@ -1225,12 +1226,25 @@ class CrowdMemoryPlugin(Plugin):
             root=state.root,
             final_text=report,
         )
+        took = time.monotonic() - began
         if result.error is not None:
             self.totals["summary_failed"] += 1
             logger.warning(
-                "crowdmemory: node summary for %s failed: %s", session.id[:12], result.error[:200]
+                "crowdmemory: node summary for %s failed after %.0fs: %s",
+                session.id[:12],
+                took,
+                result.error[:200],
             )
             return
+        # 没写出卡时只有这一行说得出原因：几个坑交给了模型、模型给了几条、哪几条没通过校验
+        logger.info(
+            "crowdmemory: node summary for %s: %d pits, model offered %d, dropped %s, %.0fs",
+            session.id[:12],
+            len(pits),
+            result.offered,
+            list(result.dropped) or "none",
+            took,
+        )
         for note in result.notes[:MAX_SUMMARY_NOTES]:
             reply = await self._event(
                 state, session, "note", dict(note.payload), f"note:summary:{note.failure_ref}"

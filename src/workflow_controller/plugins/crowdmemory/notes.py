@@ -28,7 +28,7 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any
 
-from .tools import COMMAND_CHARS, WRITE_TOOLS, ToolObservation
+from .tools import COMMAND_CHARS, TOOL_TIMEOUT_EXIT, WRITE_TOOLS, ToolObservation
 
 TITLE_CHARS = 160
 SEGMENT_CHARS = 2000
@@ -138,8 +138,8 @@ READ_ONLY_GIT = frozenset(
     }
 )
 PRINT_PROGRAMS = frozenset({"echo", "printf"})
-# 只看、不改，但 Runtime 的只读名单里没有的程序：读目标文件里的符号、算校验和。只给 is_only_looking 用，
-# is_read_only 仍与 Runtime 的规则一致
+# 只看、不改，但 Runtime 的只读名单里没有的程序：读目标文件里的符号、算校验和、整理输出的过滤器。只给
+# is_only_looking 用，is_read_only 仍与 Runtime 的规则一致
 INSPECTOR_PROGRAMS = frozenset(
     {
         "nm",
@@ -152,12 +152,33 @@ INSPECTOR_PROGRAMS = frozenset(
         "sha384sum",
         "sha512sum",
         "cksum",
+        "tr",
+        "basename",
+        "dirname",
+        "seq",
+        "[[",
     }
 )
 # 查看不成功时的退出码：没找到、没匹配上、文件或目录不在、参数写错。127（程序没装）不算
 LOOKUP_EXIT_CODES = frozenset({1, 2})
 # sed 改文件的选项：带它的 sed 不是只看
 SED_IN_PLACE = re.compile(r"--in-place|-+[a-zA-Z]*i[a-zA-Z]*")
+# awk 的程序里有这些写法就不是只看：执行命令、从命令读、往文件写、和命令互为管道
+AWK_UNSAFE = re.compile(r"system|getline|[>|@]")
+# awk 不带值的选项；带值的 -F、-v 另算
+AWK_FLAGS = frozenset("bnscMStT")
+# shell 的控制字：then、do、else、{ 后面照常是一条命令，if、elif 后面是条件；单独成段的循环头和收尾字自己不运行任何东西
+_CLAUSE_WORDS = frozenset(
+    {"then", "do", "else", "{", "if", "elif", "done", "fi", "esac", "}", ";;"}
+)
+# 一段命令的结尾；命令替换 $(…) 先换成这个词，替换里的命令另外判
+_SEPARATORS = frozenset({";", "\n", "&&", "||", "|", "|&", "&"})
+_SUBSTITUTION_PLACEHOLDER = "__SUBSTITUTION__"
+# opencode 的 bash 工具超时杀掉命令时写在输出末尾的说明，以及包着它的两个标签行
+_TOOL_NOTICE = re.compile(
+    r"\bshell tool terminated command after exceeding timeout\b", re.IGNORECASE
+)
+_WRAPPER_TAG = re.compile(r"^</?shell_metadata>$", re.IGNORECASE)
 # 一段命令的结尾：换行和 ``;`` 一样隔开两条命令（``cd dir`` 换行再写 ``python3 x.py`` 时，只按 ``&&``、``;`` 切会把
 # 整条当成一个 ``cd``，真实命令的失败就被当成了探针）
 _SEGMENT = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
@@ -206,28 +227,134 @@ def _reads_only(words: list[str]) -> bool:
 
 
 def _only_looks(words: list[str]) -> bool:
-    """One segment that cannot change anything: read-only, a print, an inspector, or ``sed`` without its in-place option."""
+    """One segment that cannot change anything: read-only, a print, an inspector, ``sed`` without its in-place option,
+    or ``awk`` in a form that neither runs a command nor writes a file."""
     program = _program(words)
     if program == "sed":
         return not any(SED_IN_PLACE.fullmatch(word) for word in words[1:])
+    if program == "awk":
+        return _awk_only_looks(words)
     return _reads_only(words) or program in PRINT_PROGRAMS or program in INSPECTOR_PROGRAMS
 
 
-def _split(command: str) -> list[list[str]]:
-    """The command's segments outside quotes, split on ``;``, a newline, ``&&``, ``||``, ``|``, ``|&`` and ``&``;
-    each segment as words without leading assignments. Raises ``ValueError`` on an unbalanced quote."""
+def _awk_only_looks(words: list[str]) -> bool:
+    """``awk`` in its plain form — its options, the program on the command line, then files — whose program has no
+    ``system``, ``getline``, pipe or redirection in it. Any other form (the program in a file, an option not known
+    here) is not read as looking."""
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        option = words[index]
+        if option[:2] in {"-F", "-v"}:  # the value is attached or comes next
+            index += 1 if len(option) > 2 else 2
+        elif set(option[1:]) <= AWK_FLAGS:
+            index += 1
+        else:
+            return False
+    program = words[index] if index < len(words) else None
+    return program is not None and AWK_UNSAFE.search(program) is None
+
+
+def _command_words(words: list[str]) -> list[str]:
+    """A segment as the command it runs: without the assignments and the shell's clause words in front of it
+    (``then do echo`` is ``echo``). A ``for`` header and a lone closer run nothing."""
+    if words and words[0] == "for":
+        return []
+    while words and (words[0] in _CLAUSE_WORDS or _ASSIGNMENT.fullmatch(words[0])):
+        words = words[1:]
+    return words
+
+
+def _segments_of(command: str) -> list[list[str]]:
+    """The commands of ``command`` outside quotes: split on ``;``, a newline, ``&&``, ``||``, ``|``, ``|&`` and ``&``,
+    each as the words of the command it runs. Raises ``ValueError`` on an unbalanced quote."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace = " \t\r"  # a newline separates commands here, so it is not whitespace
     segments: list[list[str]] = [[]]
     for word in lexer:
-        if word in {";", "\n", "&&", "||", "|", "|&", "&"}:
+        if word in _SEPARATORS:
             segments.append([])
         else:
             segments[-1].append(word)
-    for words in segments:
-        while words and _ASSIGNMENT.fullmatch(words[0]):
-            words.pop(0)
-    return segments
+    return [words for words in map(_command_words, segments) if words]
+
+
+def _substitution_end(command: str, start: int) -> int | None:
+    """Where the ``$(...)`` opened before ``start`` closes: the index of its parenthesis, outside quotes."""
+    depth, quote, index = 1, "", start
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = ""
+        elif char == "\\" and quote != "'":
+            index += 1
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _substituted(command: str) -> tuple[str, list[str]] | None:
+    """``command`` with every ``$(...)`` replaced by a placeholder, and the commands inside those substitutions —
+    a substitution runs a command of its own, so it is judged too. None when the command has something this cannot
+    read into: a heredoc, a backtick command, an arithmetic expansion, an unbalanced quote or parenthesis."""
+    if "<<" in command or "`" in command or "$((" in command:
+        return None
+    text: list[str] = []
+    inner: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote == "'":  # nothing is special inside single quotes
+            text.append(char)
+            quote = ""
+        elif char == "\\":
+            text.append(command[index : index + 2])
+            index += 2
+            continue
+        elif command.startswith("$(", index):  # outside quotes or inside double quotes alike
+            end = _substitution_end(command, index + 2)
+            if end is None:
+                return None
+            inner.append(command[index + 2 : end])
+            text.append(_SUBSTITUTION_PLACEHOLDER)
+            index = end + 1
+            continue
+        elif quote:
+            text.append(char)
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+            text.append(char)
+        else:
+            text.append(char)
+        index += 1
+    return None if quote else ("".join(text), inner)
+
+
+def _looks_only(command: str) -> bool:
+    """Every command in ``command`` only looks, and so does every command inside its ``$(...)``."""
+    replaced = _substituted(command)
+    if replaced is None:
+        return False
+    try:
+        segments = _segments_of(replaced[0])
+    except ValueError:
+        return False
+    if not segments or not all(_only_looks(words) for words in segments if _program(words) != "cd"):
+        return False
+    return all(_looks_only(inside) for inside in replaced[1])
 
 
 def is_printed(command: str | None) -> bool:
@@ -237,31 +364,25 @@ def is_printed(command: str | None) -> bool:
 
 
 def is_only_looking(command: str | None, exit_code: int | None) -> bool:
-    """A command in which nothing could have gone wrong but a lookup: every segment (``cd`` aside) only looks.
+    """A command in which nothing could have gone wrong but a lookup: every command in it only looks.
 
     The worker's sweeps are strings of inspections with printed labels (``echo "=== symbols ==="; nm -D lib.so |
-    grep -c ' T foo'; …``), and their non-zero status only says that a search matched nothing or that a file is
-    not there yet. ``is_read_only`` does not catch them — an ``echo``, an ``nm`` or a ``sed`` is a real step by
-    the Runtime's rule — so each of them was opened as a pit and written up as advice. With a build, a test or a
-    script in the command the status may be that step's failure, and then it stays a failure; so does anything
-    the shell runs out of sight (a heredoc, a command substitution), and a program that is not installed (127).
+    grep -c ' T foo'; …``), also inside a ``for`` loop over files or libraries, and their non-zero status only says
+    that a search matched nothing or that a file is not there yet. ``is_read_only`` does not catch them — an
+    ``echo``, an ``nm`` or a ``sed`` is a real step by the Runtime's rule — so each of them was opened as a pit and
+    written up as advice. With a build, a test or a script in the command (or in a ``$(...)`` in it) the status may
+    be that step's failure, and then it stays a failure; so does anything the shell runs out of sight (a heredoc, a
+    backtick command), and a program that is not installed (127).
     """
-    if exit_code not in LOOKUP_EXIT_CODES or not command:
-        return False
-    if "<<" in command or "$(" in command or "`" in command:
-        return False
-    try:
-        segments = [words for words in _split(command) if words]
-    except ValueError:
-        return False
-    return bool(segments) and all(
-        _only_looks(words) for words in segments if _program(words) != "cd"
-    )
+    return exit_code in LOOKUP_EXIT_CODES and bool(command) and _looks_only(command)
 
 
 def is_probe(command: str | None, exit_code: int | None = None) -> bool:
     """A failure that is not a pit: by the Runtime's rule, a read-only command or a status the agent printed itself;
-    by the plugin's own rule, a sweep that only looked (``is_only_looking``)."""
+    by the plugin's own rule, a sweep that only looked (``is_only_looking``). A command the shell tool killed for
+    running too long is always a pit: whatever it was, it took longer than the worker could wait."""
+    if exit_code == TOOL_TIMEOUT_EXIT:
+        return False
     return is_printed(command) or is_read_only(command) or is_only_looking(command, exit_code)
 
 
@@ -355,11 +476,16 @@ _BUILD_SUMMARY = re.compile(r"^(?:make|gmake|ninja)(?:\[\d+\])?: |^Ran \d+ tests
 def error_line(error_tail: str | None) -> str:
     """The line of a failure's output that says what went wrong.
 
-    The last exception line if there is one, else the last diagnostic line the build tools did not merely
-    restate; a build summary is used only when it is all the output says.
+    The last exception line if there is one, else the shell tool's notice that it killed the command, else the
+    last diagnostic line the build tools did not merely restate; a build summary is used only when it is all the
+    output says. The two tags around the tool's metadata block are not lines of the output.
     """
-    lines = [line.strip() for line in (error_tail or "").splitlines() if line.strip()]
-    for pattern in (_EXCEPTION_LINE, None):
+    lines = [
+        line.strip()
+        for line in (error_tail or "").splitlines()
+        if line.strip() and not _WRAPPER_TAG.fullmatch(line.strip())
+    ]
+    for pattern in (_EXCEPTION_LINE, _TOOL_NOTICE, None):
         found = [
             line
             for line in lines

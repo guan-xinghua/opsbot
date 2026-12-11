@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from workflow_controller.plugins.crowdmemory.tools import (
+    TOOL_TIMEOUT_EXIT,
     ToolObservation,
     from_hook_call,
     from_normalized_messages,
@@ -15,6 +16,12 @@ from workflow_controller.plugins.crowdmemory.tools import (
 from tests.crowdmemory.conftest import MASKED_TTK
 
 TRACEBACK = "Traceback (most recent call last):\nModuleNotFoundError: No module named 'numpy'\n"
+# what opencode's bash tool prints when it kills a command that overran the timeout it was given
+KILLED_OUTPUT = (
+    "PID=3938189\n\n\n<shell_metadata>\nshell tool terminated command after exceeding timeout 120000 ms. "
+    "If this command is expected to take longer and is not waiting for interactive input, retry with a larger "
+    "timeout value in milliseconds.\n</shell_metadata>"
+)
 
 
 def test_tool_call_takes_its_command_from_the_earlier_tool_use() -> None:
@@ -278,6 +285,32 @@ def test_a_hook_call_is_an_observation_with_its_exit_status() -> None:
         None,
     )
     assert (masked.ok, masked.exit_code, masked.error_tail) == (False, 1, "kernel exit=1")
+
+
+def test_a_command_the_tool_killed_for_exceeding_its_timeout_is_a_failure() -> None:
+    # the tool reports no integer exit status then; only its notice at the end of the output says what happened
+    def body(exit: object, output: str) -> dict[str, object]:
+        return {
+            "call_id": "c",
+            "tool": "bash",
+            "args": {"command": "nohup bash run.sh & echo PID=$!"},
+            "exit": exit,
+            "output": output,
+        }
+
+    for exit in (None, 0):
+        killed = from_hook_call(body(exit, KILLED_OUTPUT), iteration=1)
+        assert killed is not None and (killed.ok, killed.exit_code) == (False, TOOL_TIMEOUT_EXIT)
+    # the same sentence inside the output, with more output after it, is something the command printed
+    printed = from_hook_call(body(0, "earlier:\n" + KILLED_OUTPUT + "\nthen more"), iteration=1)
+    assert printed is not None and (printed.ok, printed.exit_code) == (True, 0)
+    event = from_tool_call(
+        {"tool_use_id": "t", "name": "bash", "is_error": True, "error": KILLED_OUTPUT},
+        {"command": "find / -name x"},
+        iteration=1,
+        fallback_ref="event",
+    )
+    assert event is not None and (event.ok, event.exit_code) == (False, TOOL_TIMEOUT_EXIT)
 
 
 @pytest.mark.parametrize(

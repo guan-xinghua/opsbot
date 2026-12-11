@@ -9,7 +9,7 @@ import pytest
 from workflow_controller.plugins.crowdmemory.notes import (
     MAX_FIX_COMMANDS,
     NoteTaker,
-    is_answer,
+    is_only_looking,
     is_printed,
     is_probe,
     is_read_only,
@@ -122,11 +122,15 @@ def test_commands_that_do_something_are_real_steps(command: str) -> None:
     assert not is_probe(command)
 
 
-def test_a_check_that_only_looked_and_found_nothing_is_not_a_pit() -> None:
-    assert is_answer(SWEEP, 1)
+def test_a_sweep_that_only_looked_is_not_a_pit() -> None:
+    # the last search matched nothing (1), or a directory the sweep looked into is not there yet (2)
+    assert is_only_looking(SWEEP, 1)
     assert is_probe(SWEEP, 1)
-    # a search that itself went wrong (status 2), or a status nobody saw, is not an answer
-    assert not is_answer(SWEEP, 2)
+    assert is_probe(
+        "cd /work && echo \"--- files ---\"; sed -n '1,5p' design/INDEX.md; ls design", 2
+    )
+    # a program that is not installed, or a status nobody saw, is not read as a lookup
+    assert not is_probe(SWEEP, 127)
     assert not is_probe(SWEEP, None)
     taker = NoteTaker(where=WHERE)
     assert taker.feed(_failed("f1", SWEEP, 1)) is None
@@ -166,6 +170,7 @@ def test_a_newline_separates_commands_like_a_semicolon() -> None:
 )
 def test_a_search_after_something_that_can_fail_keeps_its_failure(command: str) -> None:
     assert not is_probe(command, 1)
+    assert not is_probe(command, 2)
 
 
 def test_the_same_command_with_another_spacing_is_the_same_step() -> None:

@@ -215,6 +215,17 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
             "文件是模型写的、字段名不固定时，path 可以列几个候选，按顺序取第一个读得到的。"
             "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
         ),
+        "write_summary": (
+            "节点收尾时让模型把“换了做法绕过去、没有原样重跑通过”的坑总结成建议卡（类型 pitfall，不带修法），"
+            "每个节点最多 3 条，写成之前就留给记忆服务的候选。只对干活的会话生效，write_notes 为 false 时不做。"
+            "模型只写叙述；类型、主题键、证据引用由插件确定，做法里没有证据中出现过的命令或文件的那条会丢掉。"
+        ),
+        "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则不做节点总结。",
+        "summary_model": "节点总结用的模型名。",
+        "summary_token_file": (
+            "节点总结用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
+            "留空则不带令牌；令牌不进设置、不进日志。"
+        ),
     }
     # the same lookups the routes perform, on the real plugin class through real discovery
     client = _client({"crowdmemory": type(plugin)})

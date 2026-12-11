@@ -343,15 +343,15 @@ class RecallSession:
         return items
 
     def record_note(self, draft: Any, result: dict[str, Any]) -> None:
-        """Remember a note the Runtime took, and the record it became."""
+        """Remember a note the Runtime took, and the record it became. A node summary's note shows as ``summary``."""
         self.notes.append(
             {
                 "iteration": self.iteration,
                 "title": draft.title,
                 "topic_key": str(draft.payload.get("topic_key") or ""),
-                "fix_kind": draft.fix_kind,
+                "fix_kind": getattr(draft, "fix_kind", "summary"),
                 "failure_ref": draft.failure_ref,
-                "rerun_ref": draft.rerun_ref,
+                "rerun_ref": getattr(draft, "rerun_ref", ""),
                 "record_ref": result.get("record_ref"),
                 "revision": result.get("revision"),
             }

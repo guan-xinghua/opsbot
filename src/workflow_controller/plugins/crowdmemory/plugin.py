@@ -54,6 +54,7 @@ from .bridge import (
 from .client import EndpointError, IngressClient, Reply, load_endpoint
 from .notes import NoteDraft, NoteTaker, is_probe
 from .router import build_router
+from .summary import SummaryClient, open_pits, summarize
 from .tools import (
     ToolObservation,
     from_hook_call,
@@ -97,6 +98,13 @@ HOOK_PATH = "/plugins/crowdmemory/after-tool"
 NOTE_CAPABILITIES = ("note_tool", "local_evidence_facts")
 # 一个 Runtime 会话最多代写这么多条笔记
 MAX_NOTES_PER_SESSION = 20
+# 节点收尾的总结：worker 换了做法绕过去的坑（没有原样重跑通过，成不了修法卡）让模型写成建议卡。一个会话最多
+# 总结这么多条；一次调用最多等这么久；worker 的收尾报告最多给模型看这么多字符
+MAX_SUMMARY_NOTES = 3
+SUMMARY_TIMEOUT_SECONDS = 120.0
+SUMMARY_REPORT_CHARS = 4000
+# 模型的令牌从文件现读（不进设置、不进日志），文件最多读这么多字节
+MAX_TOKEN_FILE_BYTES = 4096
 # graph 引擎把节点的每次状态变化记进运行的事件日志（events.db 的 run_events 表，事件类型 node_history）。
 # 这些事件不经过总线，插件只能自己只读地查日志。
 NODE_HISTORY = "node_history"
@@ -123,6 +131,10 @@ class BridgeSettings:
     node_start_push: bool
     node_start_notes_file: Path | None
     dimension_sources: str
+    write_summary: bool
+    summary_endpoint: str
+    summary_model: str
+    summary_token_file: Path | None
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -136,6 +148,10 @@ class BridgeSettings:
             node_start_push=_flag(extra.get("node_start_push"), default=False),
             node_start_notes_file=_absolute(str(extra.get("node_start_notes_file") or "")),
             dimension_sources=str(extra.get("dimension_sources") or ""),
+            write_summary=_flag(extra.get("write_summary"), default=False),
+            summary_endpoint=str(extra.get("summary_endpoint") or "").strip()[:1024],
+            summary_model=str(extra.get("summary_model") or "").strip()[:256],
+            summary_token_file=_absolute(str(extra.get("summary_token_file") or "")),
         )
 
 
@@ -220,6 +236,33 @@ def read_fixed_note(path: Path) -> str | None:
     if not text or len(text) > MAX_FIXED_NOTE_CHARS:
         return None
     return text
+
+
+def read_token(path: Path) -> str | None:
+    """The model's token as read from its file (one line); None when the file cannot be read or is empty."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            text = handle.read(MAX_TOKEN_FILE_BYTES)
+    except (OSError, UnicodeError):
+        return None
+    return text.strip() or None
+
+
+def _summary_ready(settings: BridgeSettings) -> tuple[bool, str]:
+    """Whether node summaries can run with these settings, and what the settings check should say about it."""
+    missing = [
+        name
+        for name, value in (
+            ("summary_endpoint", settings.summary_endpoint),
+            ("summary_model", settings.summary_model),
+        )
+        if not value
+    ]
+    if missing:
+        return False, "write_summary 已开，但没填 " + " 和 ".join(missing)
+    if settings.summary_token_file is not None and read_token(settings.summary_token_file) is None:
+        return False, f"令牌文件读不到或是空的：{settings.summary_token_file}"
+    return True, f"节点收尾时总结，模型 {settings.summary_model}"
 
 
 def _absolute(value: str) -> Path | None:
@@ -392,6 +435,17 @@ class CrowdMemoryPlugin(Plugin):
                 "文件是模型写的、字段名不固定时，path 可以列几个候选，按顺序取第一个读得到的。"
                 "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
             ),
+            "write_summary": (
+                "节点收尾时让模型把“换了做法绕过去、没有原样重跑通过”的坑总结成建议卡（类型 pitfall，不带修法），"
+                "每个节点最多 3 条，写成之前就留给记忆服务的候选。只对干活的会话生效，write_notes 为 false 时不做。"
+                "模型只写叙述；类型、主题键、证据引用由插件确定，做法里没有证据中出现过的命令或文件的那条会丢掉。"
+            ),
+            "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则不做节点总结。",
+            "summary_model": "节点总结用的模型名。",
+            "summary_token_file": (
+                "节点总结用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
+                "留空则不带令牌；令牌不进设置、不进日志。"
+            ),
         }
 
     @classmethod
@@ -445,6 +499,17 @@ class CrowdMemoryPlugin(Plugin):
                     else f"文件可读（{len(note)} 字符），每个节点的第一条工具调用之后插入一次"
                     if note is not None
                     else f"文件读不到、是空的或超过 {MAX_FIXED_NOTE_CHARS} 字符：{settings.node_start_notes_file}",
+                )
+            )
+        if settings.write_summary:
+            ready, text = _summary_ready(settings)
+            lines.append(
+                (
+                    "节点总结",
+                    ready and settings.write_notes,
+                    "write_notes 为 false：开着也不总结"
+                    if ready and not settings.write_notes
+                    else text,
                 )
             )
         # the class has no hook server to read the port from: the status view's step_hook.config has the exact line
@@ -725,6 +790,9 @@ class CrowdMemoryPlugin(Plugin):
                 return
             await self._settle(state, session)
             state.roll()
+            # the node's summary notes come first: the failures held back until now would otherwise hang their
+            # signatures on them
+            await self._summarize_node(state, session, event.data)
             await self._send_held(state, session)
             state.outcome = (kind, reason)
             # A graph node is judged after its executor stopped — by its verifier, or by the engine when it
@@ -1104,11 +1172,75 @@ class CrowdMemoryPlugin(Plugin):
 
     @staticmethod
     def _note_where(session: Any) -> str:
-        """The ``where`` of a note: which worker, in which directory, hit the pit."""
+        """The ``where`` of a note: which worker, in which directory, hit the pit. A graph node's tags go in backticks:
+        the memory service reads them as the card's symbols, so the card can be pushed at the start of that node."""
         config = getattr(session, "config", None)
         name = str(getattr(config, "name", "") or "worker")
         cwd = str(getattr(config, "cwd", "") or "")
-        return f"{name}，目录 {cwd}" if cwd else name
+        tags = node_tags(name)
+        place = f"{name}（节点 {' '.join(f'`{tag}`' for tag in tags)}）" if tags else name
+        return f"{place}，目录 {cwd}" if cwd else place
+
+    def _summary_client(self) -> SummaryClient | None:
+        """The model the node summaries ask; None when they are off or not configured. The token is read from its file
+        each time and never leaves this process."""
+        settings = self.settings
+        if not settings.write_summary:
+            return None
+        token = None
+        if settings.summary_token_file is not None:
+            token = read_token(settings.summary_token_file)
+            if token is None:
+                self.totals["summary_token_unreadable"] += 1
+                logger.warning(
+                    "crowdmemory: node summary off, token file unreadable: %s",
+                    settings.summary_token_file,
+                )
+                return None
+        return SummaryClient(
+            settings.summary_endpoint,
+            settings.summary_model,
+            token or "",
+            timeout=SUMMARY_TIMEOUT_SECONDS,
+        )
+
+    async def _summarize_node(
+        self, state: RecallSession, session: Any, data: Mapping[str, Any]
+    ) -> None:
+        """At the node's end: let the model turn the pits the worker got around without rerunning the failing command
+        into advice notes (type pitfall, no fix). Written before the failures held back until now are reported."""
+        client = self._summary_client()
+        if client is None or not state.notes_enabled or state.taker is None:
+            return
+        pits = open_pits(state.taker)
+        if not pits:
+            return
+        self.totals["summary_asked"] += 1
+        report = str(data.get("result_digest") or "").strip()[:SUMMARY_REPORT_CHARS] or None
+        result = await asyncio.to_thread(
+            summarize,
+            client,
+            pits,
+            where=self._note_where(session),
+            root=state.root,
+            final_text=report,
+        )
+        if result.error is not None:
+            self.totals["summary_failed"] += 1
+            logger.warning(
+                "crowdmemory: node summary for %s failed: %s", session.id[:12], result.error[:200]
+            )
+            return
+        for note in result.notes[:MAX_SUMMARY_NOTES]:
+            reply = await self._event(
+                state, session, "note", dict(note.payload), f"note:summary:{note.failure_ref}"
+            )
+            if reply is None or not reply.ok:
+                self.totals["summary_failed"] += 1
+                continue
+            state.record_note(note, reply.result)
+            self.totals["summary_notes"] += 1
+            logger.info("crowdmemory: summary note for %s: %s", session.id[:12], note.title[:100])
 
     def _session_for_native(self, native_session_id: str) -> Any | None:
         """The tracked session an agent-runtime session id belongs to (the kernel remembers the mapping)."""
@@ -1454,6 +1586,8 @@ class CrowdMemoryPlugin(Plugin):
                 else None
             ),
             "dimension_sources": self.settings.dimension_sources,
+            "write_summary": self.settings.write_summary,
+            "summary_model": self.settings.summary_model,
             "runtime_down": self.client.is_down() if self.client is not None else None,
             "totals": dict(self.totals),
             "step_hook": self.step_hook_view(),

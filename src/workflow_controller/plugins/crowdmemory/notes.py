@@ -138,7 +138,29 @@ READ_ONLY_GIT = frozenset(
     }
 )
 PRINT_PROGRAMS = frozenset({"echo", "printf"})
-_SEGMENT = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+# 只看、不改，但 Runtime 的只读名单里没有的程序：读目标文件里的符号、算校验和。只给 is_answer 用，
+# is_read_only 仍与 Runtime 的规则一致
+INSPECTOR_PROGRAMS = frozenset(
+    {
+        "nm",
+        "objdump",
+        "readelf",
+        "md5sum",
+        "sha1sum",
+        "sha224sum",
+        "sha256sum",
+        "sha384sum",
+        "sha512sum",
+        "cksum",
+    }
+)
+# 退出码 1 是它们自己的回答的程序：没找到、不相同、条件不成立（出错时是 2）
+ANSWER_PROGRAMS = frozenset({"grep", "egrep", "fgrep", "rg", "diff", "cmp", "test", "[", "[["})
+# sed 改文件的选项：带它的 sed 不是只看
+SED_IN_PLACE = re.compile(r"--in-place|-+[a-zA-Z]*i[a-zA-Z]*")
+# 一段命令的结尾：换行和 ``;`` 一样隔开两条命令（``cd dir`` 换行再写 ``python3 x.py`` 时，只按 ``&&``、``;`` 切会把
+# 整条当成一个 ``cd``，真实命令的失败就被当成了探针）
+_SEGMENT = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 
 
@@ -171,18 +193,41 @@ def is_read_only(command: str | None, tool_name: str | None = None) -> bool:
     or searching program (``git`` with a read-only subcommand counts)."""
     if not command:
         return str(tool_name or "").strip().lower() in READ_ONLY_TOOLS
-    segments = [words for words in _segments(command) if _program(words) != "cd"]
-    if not segments:
-        return True
+    return all(_reads_only(words) for words in _segments(command) if _program(words) != "cd")
+
+
+def _reads_only(words: list[str]) -> bool:
+    """One segment that only looks by the Runtime's rule: a read-only program (``git`` with a read-only subcommand too)."""
+    program = _program(words)
+    if program == "git":
+        subcommand = next((word for word in words[1:] if not word.startswith("-")), "")
+        return subcommand in READ_ONLY_GIT
+    return program in READ_ONLY_PROGRAMS
+
+
+def _only_looks(words: list[str]) -> bool:
+    """One segment that cannot change anything: read-only, a print, an inspector, or ``sed`` without its in-place option."""
+    program = _program(words)
+    if program == "sed":
+        return not any(SED_IN_PLACE.fullmatch(word) for word in words[1:])
+    return _reads_only(words) or program in PRINT_PROGRAMS or program in INSPECTOR_PROGRAMS
+
+
+def _split(command: str) -> list[list[str]]:
+    """The command's segments outside quotes, split on ``;``, a newline, ``&&``, ``||``, ``|``, ``|&`` and ``&``;
+    each segment as words without leading assignments. Raises ``ValueError`` on an unbalanced quote."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace = " \t\r"  # a newline separates commands here, so it is not whitespace
+    segments: list[list[str]] = [[]]
+    for word in lexer:
+        if word in {";", "\n", "&&", "||", "|", "|&", "&"}:
+            segments.append([])
+        else:
+            segments[-1].append(word)
     for words in segments:
-        program = _program(words)
-        if program == "git":
-            subcommand = next((word for word in words[1:] if not word.startswith("-")), "")
-            if subcommand not in READ_ONLY_GIT:
-                return False
-        elif program not in READ_ONLY_PROGRAMS:
-            return False
-    return True
+        while words and _ASSIGNMENT.fullmatch(words[0]):
+            words.pop(0)
+    return segments
 
 
 def is_printed(command: str | None) -> bool:
@@ -191,9 +236,34 @@ def is_printed(command: str | None) -> bool:
     return bool(segments) and _program(segments[-1]) in PRINT_PROGRAMS
 
 
-def is_probe(command: str | None) -> bool:
-    """A failure that is not a pit by the Runtime's rule: a read-only command, or a status the agent printed itself."""
-    return is_printed(command) or is_read_only(command)
+def is_answer(command: str | None, exit_code: int | None) -> bool:
+    """A check that only looked and found nothing: the shell's status 1 is the last program's own answer.
+
+    The worker's closing sweeps are a string of inspections with printed labels (``echo "=== symbols ===";
+    nm -D lib.so | grep -c ' T foo'; …``) that end in a search. Nothing in them can go wrong; status 1 only says
+    the search matched nothing — often exactly what the worker wanted to see. ``is_read_only`` does not catch
+    them (an ``echo`` or ``nm`` is a real step by the Runtime's rule), so without this they are opened as pits
+    and written up as advice. Every segment must only look: with a build, a test or a script in the command the
+    status may be that step's failure, and then it stays a failure. Anything the shell runs out of sight
+    (a heredoc, a command substitution, ``pipefail``) is not read as an answer either.
+    """
+    if exit_code != 1 or not command:
+        return False
+    if "<<" in command or "$(" in command or "`" in command or "pipefail" in command:
+        return False
+    try:
+        segments = [words for words in _split(command) if words]
+    except ValueError:
+        return False
+    if not segments or _program(segments[-1]) not in ANSWER_PROGRAMS:
+        return False
+    return all(_only_looks(words) for words in segments if _program(words) != "cd")
+
+
+def is_probe(command: str | None, exit_code: int | None = None) -> bool:
+    """A failure that is not a pit: by the Runtime's rule, a read-only command or a status the agent printed itself;
+    by the plugin's own rule, a check that only looked and answered "nothing" (``is_answer``)."""
+    return is_printed(command) or is_read_only(command) or is_answer(command, exit_code)
 
 
 def step_key(command: str) -> str:
@@ -252,7 +322,7 @@ class NoteTaker:
             return None
         key = step_key(observation.command)
         if not observation.ok:
-            if observation.error_tail and not is_probe(observation.command):
+            if observation.error_tail and not is_probe(observation.command, observation.exit_code):
                 if key not in self.pits and len(self.pits) >= MAX_PITS:
                     del self.pits[next(iter(self.pits))]
                 # the same step failing again: whatever was changed before it did not fix it
@@ -444,6 +514,7 @@ __all__ = [
     "NoteDraft",
     "NoteTaker",
     "Pit",
+    "is_answer",
     "is_printed",
     "is_probe",
     "is_read_only",

@@ -9,6 +9,7 @@ import pytest
 from workflow_controller.plugins.crowdmemory.notes import (
     MAX_FIX_COMMANDS,
     NoteTaker,
+    is_answer,
     is_printed,
     is_probe,
     is_read_only,
@@ -19,6 +20,11 @@ from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
 MAKE_ERROR = "make: *** [Makefile:120: all] Error 2"
 WHERE = "worker，目录 /work/op"
+# the worker's closing sweep: printed labels, inspections, and a search at the end that finds nothing
+SWEEP = (
+    'cd /work/op && echo "=== symbols ==="; nm -D lib.so | grep -cE " T foo"; '
+    'echo "=== diff ==="; diff a.h b.h && echo SAME; echo "=== refs ==="; grep -n "build/x.cpp" CMakeLists.txt'
+)
 
 
 def _bash(call_ref: str, command: str, *, ok: bool, error: str | None = None) -> ToolObservation:
@@ -30,6 +36,19 @@ def _bash(call_ref: str, command: str, *, ok: bool, error: str | None = None) ->
         iteration=1,
         command=command,
         error_tail=error if not ok else None,
+    )
+
+
+def _failed(call_ref: str, command: str, exit_code: int | None) -> ToolObservation:
+    return ToolObservation(
+        call_ref=call_ref,
+        tool="bash",
+        ok=False,
+        source="main",
+        iteration=1,
+        command=command,
+        exit_code=exit_code,
+        error_tail="=== refs ===",
     )
 
 
@@ -101,6 +120,52 @@ def test_an_environment_assignment_in_front_does_not_hide_what_runs() -> None:
 )
 def test_commands_that_do_something_are_real_steps(command: str) -> None:
     assert not is_probe(command)
+
+
+def test_a_check_that_only_looked_and_found_nothing_is_not_a_pit() -> None:
+    assert is_answer(SWEEP, 1)
+    assert is_probe(SWEEP, 1)
+    # a search that itself went wrong (status 2), or a status nobody saw, is not an answer
+    assert not is_answer(SWEEP, 2)
+    assert not is_probe(SWEEP, None)
+    taker = NoteTaker(where=WHERE)
+    assert taker.feed(_failed("f1", SWEEP, 1)) is None
+    assert not taker.pits
+
+
+def test_a_sweep_written_on_several_lines_is_one_check() -> None:
+    assert is_probe("cd /work\nsha256sum run.sh\nnm -D lib.so | grep -c ' T foo'\ndiff a b\n", 1)
+    assert is_probe("cd w && sed -n '95,100p' run.log; ls | grep -i cross", 1)
+
+
+def test_a_newline_separates_commands_like_a_semicolon() -> None:
+    # `cd dir` on a line of its own does not make the real command on the next line read-only
+    assert not is_read_only("cd /work/op\npython3 gen.py")
+    assert is_read_only("cd /work/op\nls -la")
+    assert is_printed('bash build.sh > log 2>&1\necho "exit=$?"')
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd op && bash build.sh 2>&1 | grep -i error",
+        "cd op; python3 -c 'import x'; grep -n y CMakeLists.txt",
+        "sed -i s/a/b/ f; grep -n b f",
+        "cd w\npython3 - <<'PY'\nprint(1)\nPY\ngrep -c x f",
+        'echo "count: $(grep -c x f)"; grep -q y g',
+        "set -o pipefail; bash build.sh | grep -c ok; diff a b",
+    ],
+    ids=[
+        "build-piped-to-grep",
+        "script-then-grep",
+        "sed-in-place",
+        "heredoc",
+        "substitution",
+        "pipefail",
+    ],
+)
+def test_a_search_after_something_that_can_fail_keeps_its_failure(command: str) -> None:
+    assert not is_probe(command, 1)
 
 
 def test_the_same_command_with_another_spacing_is_the_same_step() -> None:

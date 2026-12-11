@@ -1017,7 +1017,7 @@ class CrowdMemoryPlugin(Plugin):
     ) -> dict[str, Any]:
         """Report one failure the moment it happened and ask for the card; what the hook should insert, or nothing."""
         self.totals["hook_failures"] += 1
-        if is_probe(observation.command):
+        if is_probe(observation.command, observation.exit_code):
             # a read-only command, or a status the agent printed: no pit and nothing to recall. It is reported
             # when the session ends — reported now, it would hang its signature on the next note.
             self.totals["hook_probes"] += 1
@@ -1289,7 +1289,7 @@ class CrowdMemoryPlugin(Plugin):
         if not observations:
             return True
         for observation in observations:
-            if not observation.ok and is_probe(observation.command):
+            if not observation.ok and is_probe(observation.command, observation.exit_code):
                 state.hold(observation, remembered=True)
                 continue
             state.mark(observation.call_ref, "skipped")

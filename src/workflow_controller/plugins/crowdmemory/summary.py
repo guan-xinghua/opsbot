@@ -60,6 +60,9 @@ MAX_WRITE_REFS = 3
 MAX_COMMAND_REFS = 3
 # 一句 error 最多这么长
 ERROR_CHARS = 300
+# 中心的 MC1-CAUSAL-001：断定因果的词，没有重放或对照证据就整张否决（这里与它是同一份写法）。带这些词的建议卡
+# 不发：发了也是悄悄丢在门禁第一关
+CAUSAL_WORDS = re.compile(r"\b(?:caused|proved|proven|causes)\b|导致|证明|根因是", re.IGNORECASE)
 # 预算不够时逐级少给：列出的写文件数、列出的命令数、报错附近的输出字符数。
 # 最后一级也留够看得出做法的分量：再少，模型写出的每一条都没有证据可引
 _STAGES = (
@@ -94,7 +97,8 @@ SYSTEM_PROMPT = """你替一个经验卡片系统做总结。一个 agent 在工
 - what：失败的现象，引用报错里的关键词。
 - why：原因。证据看不出的原因写“不确定”，不许编造。
 - learned：下次该怎么做。只写证据里确实执行过、并且之后会话继续往前走了的动作，原样写出其中的命令或文件名（例如 scripts/build.sh、pip install）；证据里没有的做法不许写。
-全部用中文。不要写绝对路径，工作目录内的文件写相对路径。"""
+全部用中文。不要写绝对路径，工作目录内的文件写相对路径。
+不要写“导致”“证明”“根因是”这类断定因果的词（英文的 caused、proved、proven、causes 也一样）：证据只有这一次会话，撑不起因果，带这些词的卡会被整张否决。原因写得出的写成先后关系（“……时报……”“……之后出现……”），写不出的写“不确定”。"""
 
 # 命令的一段（``&&``、``||``、``;``、``|``、换行分开）与排在最前面的环境变量赋值
 _SEGMENT = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
@@ -452,6 +456,8 @@ def _note(
         return None, "字段为空或标题过长"
     if any(len(text[name]) > SEGMENT_CHARS for name in ("what", "why", "learned")):
         return None, "字段过长"
+    if CAUSAL_WORDS.search(" ".join(text.values())):
+        return None, "断定因果的词（导致/证明/根因是）：中心没有重放证据会整张否决"
     # 做法必须抓住 worker 真做过的事：写过的文件、跑过的命令
     if not any(word in text["learned"] for word in _anchors(items[anchor])):
         return None, "做法里没有证据中实际执行过的命令或文件"

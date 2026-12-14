@@ -10,6 +10,7 @@ import pytest
 
 from workflow_controller.plugins.crowdmemory.notes import NoteTaker, error_line, topic_key
 from workflow_controller.plugins.crowdmemory.summary import (
+    CAUSAL_WORDS,
     MAX_INPUT_CHARS,
     SUMMARY_ATTEMPTS,
     SYSTEM_PROMPT,
@@ -174,6 +175,48 @@ def test_an_answer_that_fails_a_check_is_dropped_and_its_reason_kept() -> None:
 
     assert result.error is None and [note.title for note in result.notes] == [PROPOSAL["title"]]
     assert (result.offered, result.dropped) == (2, ("anchor 越界或重复",))
+
+
+def test_a_proposal_that_asserts_a_cause_is_dropped_and_named() -> None:
+    """中心没有重放证据就否决带“导致/证明/根因是”的卡（MC1-CAUSAL-001）：这样的卡不发，原因留在结果里；
+    给的卡都这样时算失败，会再问模型一次。"""
+    blaming = {**PROPOSAL, "why": "环境里没有 numpy，导致 import 失败", "anchor": 0}
+    assert CAUSAL_WORDS.search(blaming["why"])
+    calls: list[dict[str, Any]] = []
+    result = summarize(
+        _model(_answer(blaming), calls), open_pits(_bypassed()), where=WHERE, root=ROOT
+    )
+    assert result.notes == [] and len(calls) == SUMMARY_ATTEMPTS
+    assert "断定因果" in result.error
+
+    # beside a sound proposal the blaming one is dropped and the other is kept
+    taker = _bypassed()
+    taker.feed(
+        _bash(
+            "f2",
+            "python3 -c 'import pandas'",
+            ok=False,
+            error="ModuleNotFoundError: No module named 'pandas'",
+        )
+    )
+    taker.feed(_bash("i2", 'pip install "pandas>=2"', ok=True))
+    second = {
+        "anchor": 1,
+        "title": "No module named 'pandas' → 先 pip install",
+        "what": "运行 import pandas 报 ModuleNotFoundError",
+        "why": "证明环境里没有 pandas",
+        "learned": f"先执行 {INSTALL}，再继续",
+    }
+    result = summarize(_model(_answer(PROPOSAL, second)), open_pits(taker), where=WHERE, root=ROOT)
+    assert result.error is None and [note.title for note in result.notes] == [PROPOSAL["title"]]
+    assert (result.offered, result.dropped) == (
+        2,
+        ("断定因果的词（导致/证明/根因是）：中心没有重放证据会整张否决",),
+    )
+    for word in ("导致", "证明", "根因是"):
+        assert word in SYSTEM_PROMPT
+    # 先后关系的写法不在这份名单里
+    assert CAUSAL_WORDS.search("环境里没有 numpy，import 时报 ModuleNotFoundError") is None
 
 
 def test_a_pit_closed_by_a_passing_rerun_is_not_summarized_again() -> None:

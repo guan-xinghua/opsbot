@@ -150,6 +150,24 @@ def test_a_sweep_that_only_looked_is_not_a_pit() -> None:
     assert not taker.pits
 
 
+def test_a_lookup_that_ends_with_a_quoted_word_or_negates_a_search_is_not_a_pit() -> None:
+    # the parser lost its place after a closing single quote: a sweep or a check chain ending in one was read as
+    # a failure (a verifier was sealed as having hit a pit over acceptance checks that all printed OK), and a search
+    # behind ``!`` was not recognised as a search
+    for command in (
+        "ls -la; echo '=== done ==='",
+        "test -f 'a b.txt' && echo yes; test -d 'c d'",
+        'echo "=== checks ==="; ! grep -qE \'#include[[:space:]]+"[^"]*(tiling_struct|tiling_arch35)[.]h"\' a.cpp && echo OK; '
+        "grep -E '^\\[ OK \\' ut.log | grep -c 'NullContext'; grep -c 'ExceptionNullContext' ut.log",
+    ):
+        assert is_only_looking(command, 1)
+        assert is_probe(command, 1)
+    # a step that does something is still a real step, negated or not, wherever the quoted word stands
+    assert not is_probe("! pytest -q", 1)
+    assert not is_probe("echo '=== x ==='; make", 2)
+    assert not is_probe("echo 'unbalanced; ls", 2)
+
+
 def test_a_sweep_written_on_several_lines_is_one_check() -> None:
     assert is_probe("cd /work\nsha256sum run.sh\nnm -D lib.so | grep -c ' T foo'\ndiff a b\n", 1)
     assert is_probe("cd w && sed -n '95,100p' run.log; ls | grep -i cross", 1)

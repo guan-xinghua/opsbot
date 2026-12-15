@@ -125,14 +125,19 @@ def read_run(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
             attempt["ended"] = (
                 to_epoch(entry.get("finished_at")) or to_epoch(created) or attempt["ended"]
             )
+    newest: dict[str, int] = {}  # the latest attempt each node reached
+    for node, number in attempts:
+        newest[node] = max(number, newest.get(node, 0))
     for attempt in attempts.values():
         attempt["minutes"] = _minutes(attempt["started"], attempt["ended"])
+        attempt["superseded"] = attempt["attempt"] < newest[attempt["node"]]
         session = sessions.get(str(attempt["session_id"]))
         if session is not None:
             session["attempt"] = attempt["attempt"]
             session["attempt_status"] = attempt["status"]
             session["attempt_minutes"] = attempt["minutes"]
             session["attempt_ended"] = attempt["ended"]
+            session["superseded"] = attempt["superseded"]
     return {
         "run_id": run_id,
         "status": row[0],
@@ -604,7 +609,13 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         if verdict is not None:
             followed[arm][1] += 1
             followed[arm][0] += verdict == "followed"
-        if not session["verifier"] and session["attempt_status"] in ("passed", "failed"):
+        if (
+            not session["verifier"]
+            and session["attempt_status"] in ("passed", "failed")
+            and not session[
+                "superseded"
+            ]  # an earlier attempt of a node that went on does not count again
+        ):
             first_try[arm][1] += 1
             first_try[arm][0] += session["attempt"] == 1 and session["attempt_status"] == "passed"
         if not hits:
@@ -865,7 +876,9 @@ def _summary(
     ended = [
         session
         for session in sessions.values()
-        if not session["verifier"] and session["attempt_status"] in ("passed", "failed")
+        if not session["verifier"]
+        and session["attempt_status"] in ("passed", "failed")
+        and not session["superseded"]
     ]
     first = sum(
         1 for session in ended if session["attempt"] == 1 and session["attempt_status"] == "passed"

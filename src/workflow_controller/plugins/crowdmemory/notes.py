@@ -175,7 +175,7 @@ AWK_UNSAFE = re.compile(r"system|getline|[>|@]")
 AWK_FLAGS = frozenset("bnscMStT")
 # shell 的控制字：then、do、else、{ 后面照常是一条命令，if、elif 后面是条件；单独成段的循环头和收尾字自己不运行任何东西
 _CLAUSE_WORDS = frozenset(
-    {"then", "do", "else", "{", "if", "elif", "done", "fi", "esac", "}", ";;"}
+    {"then", "do", "else", "{", "if", "elif", "done", "fi", "esac", "}", ";;", "!"}
 )
 # 一段命令的结尾；命令替换 $(…) 先换成这个词，替换里的命令另外判
 _SEPARATORS = frozenset({";", "\n", "&&", "||", "|", "|&", "&"})
@@ -321,9 +321,9 @@ def _substituted(command: str) -> tuple[str, list[str]] | None:
     index = 0
     while index < len(command):
         char = command[index]
-        if quote == "'":  # nothing is special inside single quotes
+        if quote == "'":  # nothing is special inside single quotes, up to the closing one
             text.append(char)
-            quote = ""
+            quote = "" if char == "'" else quote
         elif char == "\\":
             text.append(command[index : index + 2])
             index += 2

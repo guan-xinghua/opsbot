@@ -762,6 +762,22 @@ def test_cards_are_listed_with_what_helped_first_and_what_hurt_next_and_what_tel
     ]
 
 
+def test_a_node_that_needed_a_second_attempt_is_counted_once(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    console.session("e1", "kernel-bringup")
+    console.session("e2", "kernel-bringup")
+    console.attempt(
+        "kernel-bringup", 1, "failed", "e1", "2026-12-15T08:10:00Z", "2026-12-15T08:40:00Z"
+    )
+    console.attempt(
+        "kernel-bringup", 2, "passed", "e2", "2026-12-15T08:45:00Z", "2026-12-15T09:00:00Z"
+    )
+    view = disk.read(console, store)
+    assert (highlight(view, "first_try")["value"], view["counters"]["nodes_ended"]) == ("0/1", 1)
+    assert view["counters"]["failed_attempts"] == 1
+
+
 def test_verifiers_count_only_when_the_runtime_sealed_them_with_an_outcome(world) -> None:
     console, store, disk = world
     disk.activate("r1")

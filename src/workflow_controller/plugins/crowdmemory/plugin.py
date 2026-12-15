@@ -38,6 +38,7 @@ from workflow_controller.plugin.base import Plugin
 from workflow_controller.session.events import EventType
 from workflow_controller.support.tasks import spawn
 
+from .backflow import backflow, open_read_only
 from .bridge import (
     METADATA_KEY,
     RecallSession,
@@ -1668,6 +1669,24 @@ class CrowdMemoryPlugin(Plugin):
         """One session's recall view, or None when the plugin never saw the session."""
         state = self.sessions.get(session_id)
         return state.view() if state is not None else None
+
+    def backflow_view(self, run_id: str) -> dict[str, Any]:
+        """One run's backflow view: the console's event log, and the Runtime's files next to its socket."""
+        root = None  # left out when the endpoint cannot be read: the view then names it
+        if self.settings.endpoint is not None:
+            with contextlib.suppress(EndpointError):
+                root = Path(load_endpoint(self.settings.endpoint).socket_path).parent
+        resolver = self._ctx.services.events_db_resolver
+        if resolver is None:  # the kernel gave this plugin no event log to read
+            return {
+                "run_id": run_id,
+                "error": "the console's event log is not available to plugins",
+            }
+        try:
+            console_db = Path(resolver(run_id))
+        except (TypeError, ValueError):
+            console_db = None
+        return backflow(run_id, open_read_only(console_db), root)
 
     def listing(self) -> list[dict[str, Any]]:
         """Every session the plugin remembers, most recently touched last."""

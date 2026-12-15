@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The plugin's HTTP surface for the console: the recall status and one session's recall view."""
+"""The plugin's HTTP surface for the console: the recall status, one session's recall view and a run's backflow."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException
@@ -29,7 +30,7 @@ PREFIX = "/api/v1/plugins/crowdmemory"
 
 
 def build_router(resolve: Callable[[], CrowdMemoryPlugin | None]) -> APIRouter:
-    """Two read-only endpoints; ``resolve`` yields the plugin instance that is live right now."""
+    """Three read-only endpoints; ``resolve`` yields the plugin instance that is live right now."""
 
     router = APIRouter(prefix=PREFIX, tags=["crowdmemory"])
 
@@ -52,6 +53,18 @@ def build_router(resolve: Callable[[], CrowdMemoryPlugin | None]) -> APIRouter:
             raise HTTPException(
                 status_code=404, detail="crowdmemory saw no tool activity for this session"
             )
+        return view
+
+    @router.get("/runs/{run_id}/backflow")
+    async def run_backflow(run_id: str) -> dict[str, Any]:
+        """What the memory did for one run and what the run gave back: highlights, cards, notes, timeline."""
+        plugin = _loaded(resolve)
+        # it reads two SQLite files and a few hundred JSON files: off the event loop
+        view = await asyncio.to_thread(plugin.backflow_view, run_id)
+        if view.get("error") == "run not found":
+            raise HTTPException(status_code=404, detail=view["error"])
+        if "error" in view:
+            raise HTTPException(status_code=503, detail=view["error"])
         return view
 
     return router

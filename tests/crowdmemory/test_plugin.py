@@ -776,9 +776,9 @@ async def test_the_status_view_shows_the_runtime_and_the_sessions(harness: Simpl
     await _failed_build(harness)
     await boundary(harness.bus, harness.worker, 1)
 
-    status, session = (route.endpoint for route in harness.plugin.get_web_router().routes)
-    status_view = await status()
-    session_view = await session("s1")
+    routes = web_routes(harness.plugin)
+    status_view = await routes["/status"]()
+    session_view = await routes["/sessions/{session_id}"]("s1")
 
     assert (status_view["inject"], status_view["project"], status_view["runtime_down"]) == (
         True,
@@ -798,6 +798,14 @@ async def test_the_status_view_shows_the_runtime_and_the_sessions(harness: Simpl
         "CANN pkg_inc 缺少 tiling_context.h"
     ]
     assert [item["status"] for item in session_view["recent"]] == ["sent"]
+
+
+def web_routes(plugin: CrowdMemoryPlugin) -> dict[str, Any]:
+    """The plugin's HTTP handlers by their path under the plugin's prefix."""
+    prefix = "/api/v1/plugins/crowdmemory"
+    return {
+        route.path.removeprefix(prefix): route.endpoint for route in plugin.get_web_router().routes
+    }
 
 
 def test_the_views_refuse_what_they_cannot_show() -> None:
@@ -1580,7 +1588,7 @@ async def test_the_status_view_names_the_hook_file_and_the_line_that_loads_it(
     runtime: FakeRuntime,
 ) -> None:
     plugin, _ = wire_plugin(runtime, Worker("s1"), hook_server=HookServer())
-    status, _ = (route.endpoint for route in plugin.get_web_router().routes)
+    status = web_routes(plugin)["/status"]
 
     assert (await status())["step_hook"] == {
         "file": str(HOOK_FILE),

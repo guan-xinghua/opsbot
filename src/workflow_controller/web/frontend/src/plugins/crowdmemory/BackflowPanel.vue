@@ -72,6 +72,7 @@ const HINTS: Record<BackflowHighlightKind, string> = {
   notes_in_library: '运行里写的笔记，已经发布进卡库',
   harm: '推了的会话踩了它讲的坑，扣留的没有',
   not_followed: '有照做核对的会话里，没照卡上的做法做',
+  failed_attempts: '被复核否决的节点尝试，点开看复核的结论',
   verifiers_clean: '复核会话结束时，按它自己的命令有没有真实失败计',
   first_try: '执行器第一次尝试就通过复核的节点',
 }
@@ -97,6 +98,8 @@ const missing = ref(false)
 const error = ref('')
 // 选中看依据的那条读数（一次一条，依据列在整行的下面）、点开详情的那张卡
 const selected = ref<string | null>(null)
+// 运行失败时，第一次拿到数据就开在“停在这些节点尝试上”那一条上
+const openedOnFailure = ref(false)
 const openCards = ref(new Set<string>())
 // 时间线默认只列带证据的和笔记的几步；勾上才列每一次推送和扣留
 const showAll = ref(false)
@@ -158,6 +161,15 @@ async function refresh(): Promise<void> {
     view.value = next
     missing.value = false
     error.value = ''
+    if (
+      !openedOnFailure.value &&
+      next.status === 'failed' &&
+      selected.value === null &&
+      next.highlights.some((item) => item.kind === 'failed_attempts')
+    ) {
+      openedOnFailure.value = true
+      selected.value = 'failed_attempts'
+    }
     if (props.terminal) stop()
   } catch (cause) {
     if (current !== request) return
@@ -204,6 +216,7 @@ watch(
     missing.value = false
     error.value = ''
     selected.value = null
+    openedOnFailure.value = false
     openCards.value = new Set()
     showAll.value = false
     stop()
@@ -283,6 +296,13 @@ function evidenceText(kind: BackflowHighlightKind, event: BackflowHighlightEvent
       )
     case 'not_followed':
       return `${card} ${event.arm === 'pushed' ? '推了，没照做' : '扣留后，没做对'}`
+    case 'failed_attempts':
+      return joined(
+        clock(event.at),
+        event.node,
+        event.attempt ? `第 ${event.attempt} 次尝试` : null,
+        event.minutes ? `花了 ${minutesText(event.minutes)}` : null,
+      )
     default:
       return ''
   }
@@ -387,6 +407,13 @@ const errorText = computed(() =>
         <div class="bf-evidence-head">{{ selectedTile.title }} · {{ selectedTile.value }}</div>
         <div v-for="(event, index) in selectedTile.events" :key="index" class="bf-evidence">
           <div>{{ evidenceText(selectedTile.kind, event) }}</div>
+          <!-- 复核结论的摘录：说哪一项没满足、原因在哪的几句；完整的在会话页 -->
+          <ul v-if="event.verdict?.length" class="bf-verdict">
+            <li v-for="(line, lineIndex) in event.verdict" :key="lineIndex">{{ line }}</li>
+          </ul>
+          <router-link v-if="event.verifier" class="bf-link" :to="`/session/${event.verifier}`">
+            复核的完整结论
+          </router-link>
           <div v-if="event.command" class="bf-mono bf-clip" :title="event.command">{{ event.command }}</div>
         </div>
         <div v-if="selectedTile.count > selectedTile.events.length" class="bf-muted">
@@ -610,6 +637,16 @@ html[data-theme-mode='dark'] .backflow {
   margin-bottom: 8px;
   font-size: 12px;
   line-height: 1.6;
+}
+.bf-verdict {
+  margin: 2px 0;
+  padding-left: 18px;
+}
+.bf-verdict li {
+  margin-bottom: 2px;
+}
+.bf-link {
+  color: var(--workflow-controller-primary, #0969da);
 }
 
 /* 这次运行的读数 */

@@ -269,6 +269,45 @@ describe('BackflowPanel', () => {
     expect(wrapper.find('.bf-note').text()).toContain('进卡库，当次又被推送 1 次')
   })
 
+  it('names the node attempts the verifier refused with what it concluded, and opens on them when the run failed', async () => {
+    const refused = {
+      tone: 'bad',
+      kind: 'failed_attempts',
+      title: '这次运行失败，停在这些节点尝试上',
+      value: '3 次',
+      count: 3,
+      events: [
+        {
+          at: 1797233880,
+          node: 'implement-tiling',
+          attempt: 3,
+          minutes: 17,
+          verifier: '435baedb2d5e',
+          verdict: [
+            'Root cause (read-only pinned oracle vs. design): EXPECT_EQ(exp.split.ubSplitIdx, 0) fails because the test\'s own oracle computes 3',
+            '1. Green baseline fully green — NOT MET.',
+          ],
+        },
+        { at: 1797228480, node: 'write-tiling-ut', attempt: 1, minutes: 13, verifier: '17e3cadb6e25', verdict: [] },
+      ],
+      detail: '被复核否决的节点尝试，新的在前。',
+    }
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(reply({ ...VIEW, status: 'failed', highlights: [refused] }))
+    const wrapper = mountPanel({ terminal: true })
+    await flushPromises()
+
+    // a failed run opens on its reason without a click
+    const box = wrapper.find('.bf-evidence-box')
+    expect(box.text()).toContain('implement-tiling · 第 3 次尝试 · 花了 17 分钟')
+    expect(box.findAll('.bf-verdict li').map((line) => line.text())).toEqual(refused.events[0]!.verdict)
+    expect(box.text()).toContain('write-tiling-ut · 第 1 次尝试')
+    expect(wrapper.findAll('a.bf-link').map((link) => link.attributes('href'))).toEqual([
+      '/session/435baedb2d5e',
+      '/session/17e3cadb6e25',
+    ])
+    expect(wrapper.find('.bf-tile--bad .bf-tile-value').text()).toBe('3 次')
+  })
+
   it('keeps polling while the run is open and stops once it ended', async () => {
     // only the poll interval is faked: promise flushing still needs the real timers
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })

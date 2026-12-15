@@ -191,6 +191,8 @@ export type BackflowHighlightKind =
   | 'harm'
   // 卡到了，命令里没照做
   | 'not_followed'
+  // 被复核否决的节点尝试
+  | 'failed_attempts'
   // 复核会话检查时没踩坑
   | 'verifiers_clean'
   // 节点一次就过
@@ -201,7 +203,7 @@ export type BackflowHighlightEvent = {
   at?: number | null
   node?: string
   card?: string | null
-  // saved：哪次尝试、踩坑多久、那次尝试是否因此失败、踩坑的命令
+  // saved、failed_attempts：哪次尝试、花了多久；saved 还有那次尝试是否因此失败、踩坑的命令
   attempt?: number | null
   minutes?: number
   failed_attempt?: boolean
@@ -216,6 +218,9 @@ export type BackflowHighlightEvent = {
   withheld?: BackflowPair
   // not_followed：推了没照做，还是扣留后没做对
   arm?: 'pushed' | 'withheld'
+  // failed_attempts：复核会话，和它的结论里说哪一项没满足、原因在哪的几句
+  verifier?: string | null
+  verdict?: string[]
 }
 
 export type BackflowHighlight = {

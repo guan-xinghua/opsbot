@@ -101,16 +101,26 @@ class Console:
             (RUN, json.dumps(entry), end or start),
         )
 
-    def call(self, sid: str, command: str, output: str = "") -> None:
+    def say(self, sid: str, text: str, at: str) -> None:
+        """An assistant message the session said, as the console's event log keeps it."""
+        self.db.execute(
+            "INSERT INTO events (run_id, session_id, event_type, data, created_at) VALUES (?, ?, 'assistant_message', ?, ?)",
+            (RUN, sid, json.dumps({"content": [{"type": "text", "text": text}], "model": "m"}), at),
+        )
+
+    def call(
+        self, sid: str, command: str, output: str = "", at: str = "2026-12-15 08:05:00"
+    ) -> None:
+        """One shell command of a session and its output, as the console's event log keeps them."""
         use = json.dumps({"id": "c", "name": "bash", "input": {"command": command}})
         result = json.dumps({"tool_use_id": "c", "content": output, "is_error": False})
         self.db.execute(
-            "INSERT INTO events (run_id, session_id, event_type, data) VALUES (?, ?, 'tool_use', ?)",
-            (RUN, sid, use),
+            "INSERT INTO events (run_id, session_id, event_type, data, created_at) VALUES (?, ?, 'tool_use', ?, ?)",
+            (RUN, sid, use, at),
         )
         self.db.execute(
-            "INSERT INTO events (run_id, session_id, event_type, data) VALUES (?, ?, 'tool_result', ?)",
-            (RUN, sid, result),
+            "INSERT INTO events (run_id, session_id, event_type, data, created_at) VALUES (?, ?, 'tool_result', ?, ?)",
+            (RUN, sid, result, at),
         )
 
 
@@ -254,6 +264,7 @@ class Disk:
         memory = backflow.read_memory(store.db, run)
         memory["outcomes"] = backflow.read_session_outcomes(store.db, memory)
         memory["calls"] = backflow.read_calls(console.db, RUN)
+        memory["failures"] = backflow.read_failures(console.db, run)
         outbox = backflow.read_outbox(self.root, [note["record_ref"] for note in memory["notes"]])
         return build(run, memory, outbox, backflow.Release(self.root))
 
@@ -776,6 +787,102 @@ def test_a_node_that_needed_a_second_attempt_is_counted_once(world) -> None:
     view = disk.read(console, store)
     assert (highlight(view, "first_try")["value"], view["counters"]["nodes_ended"]) == ("0/1", 1)
     assert view["counters"]["failed_attempts"] == 1
+
+
+def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(world) -> None:
+    console, _, disk = world
+    disk.activate("r1")
+    console.session("e1", "implement-tiling")
+    console.session("v1", "implement-tiling", verifier=True)
+    console.session("e2", "implement-tiling")
+    console.session("v2", "implement-tiling", verifier=True)
+    console.session("e3", "geir-testcase-gen")
+    console.attempt(
+        "implement-tiling", 1, "failed", "e1", "2026-12-15T14:44:00Z", "2026-12-15T16:48:00Z"
+    )
+    console.attempt(
+        "implement-tiling", 2, "failed", "e2", "2026-12-15T16:48:05Z", "2026-12-15T17:01:00Z"
+    )
+    console.attempt(
+        "geir-testcase-gen", 1, "stopped", "e3", "2026-12-15T15:00:00Z", "2026-12-15T15:05:00Z"
+    )
+    console.call(
+        "v1", "bash run.sh", "", at="2026-12-15 16:32:10"
+    )  # the verifier begins inside attempt 1
+    console.say(
+        "v1",
+        "## Verification Report — [implement-tiling]\n\n### Facts established\n\n"
+        "```\nExpected equality of these values:\n  exp.split.ubSplitIdx\n```\n"
+        "- **Item 1 — Green baseline fully green: NOT MET.** Observed: exit 1.\n"
+        "- **Item 2 — Loaded-library evidence: MET.**\n"
+        "**Overall verdict:** the test file contradicts its own oracle; no implementation can pass.\n\nFAIL",
+        "2026-12-15 16:48:00",
+    )
+    console.say("v1", "FAIL", "2026-12-15 16:48:01")  # the closing word after the report
+    console.say(
+        "v2",
+        "Verdict report — [implement-tiling]\n\n1. Green baseline — NOT MET.\n\nFAIL",
+        "2026-12-15 17:00:55",
+    )
+    run = backflow.read_run(console.db, RUN)
+    failures = backflow.read_failures(console.db, run)
+    assert [
+        (item["node"], item["attempt"], item["stopped"], item["verifier"]) for item in failures
+    ] == [  # in the order the attempts began
+        ("implement-tiling", 1, False, "v1"),
+        ("geir-testcase-gen", 1, True, None),
+        ("implement-tiling", 2, False, "v2"),
+    ]
+    first, second = failures[0], failures[2]
+    assert first["verdict"] == [
+        "Overall verdict: the test file contradicts its own oracle; no implementation can pass.",
+        "Item 1 — Green baseline fully green: NOT MET. Observed: exit 1.",
+    ]
+    assert (first["minutes"], first["at"]) == (
+        124,
+        backflow.to_epoch("2026-12-15T16:48:00Z"),
+    )
+    assert second["verdict"] == ["1. Green baseline — NOT MET."]
+    assert failures[1]["verdict"] == []  # nothing judged the attempt that was stopped
+
+
+def test_the_refused_attempts_are_one_of_the_readings_and_name_the_stopped_run(world) -> None:
+    console, _, disk = world
+    disk.activate("r1")
+    console.session("e1", "implement-tiling")
+    console.session("v1", "implement-tiling", verifier=True)
+    console.attempt(
+        "implement-tiling", 1, "failed", "e1", "2026-12-15T16:40:00Z", "2026-12-15T16:48:00Z"
+    )
+    console.call("v1", "bash run.sh", at="2026-12-15 16:40:00")
+    console.say("v1", "## Verdict\n\n1. Green baseline — NOT MET.\n\nFAIL", "2026-12-15 16:48:00")
+    run = backflow.read_run(console.db, RUN)
+    memory = {
+        "exposures": [],
+        "pits": {},
+        "notes": {},
+        "calls": {},
+        "failures": backflow.read_failures(console.db, run),
+    }
+    reading = highlight(build(run, memory, {}, None), "failed_attempts")
+    assert (reading["tone"], reading["title"], reading["value"]) == ("bad", "节点尝试失败", "1 次")
+    assert (
+        reading["events"][0]["node"],
+        reading["events"][0]["verifier"],
+        reading["events"][0]["verdict"],
+    ) == (
+        "implement-tiling",
+        "v1",
+        ["1. Green baseline — NOT MET."],
+    )
+    run["status"] = "failed"
+    assert (
+        highlight(build(run, memory, {}, None), "failed_attempts")["title"]
+        == "这次运行失败，停在这些节点尝试上"
+    )
+    run["attempts"][0]["status"] = "stopped"  # an attempt nobody judged is no reading
+    memory["failures"] = backflow.read_failures(console.db, run)
+    assert highlight(build(run, memory, {}, None), "failed_attempts") is None
 
 
 def test_verifiers_count_only_when_the_runtime_sealed_them_with_an_outcome(world) -> None:

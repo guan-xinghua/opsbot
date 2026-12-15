@@ -96,7 +96,17 @@ def read_run(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
             "attempt_status": None,
             "attempt_minutes": 0.0,
             "attempt_ended": None,
+            "superseded": False,
+            "first_event": None,
+            "last_event": None,
         }
+    for sid, first, last in db.execute(
+        "SELECT session_id, MIN(created_at), MAX(created_at) FROM events WHERE run_id = ? GROUP BY session_id",
+        (run_id,),
+    ):
+        if sid in sessions:
+            sessions[sid]["first_event"] = to_epoch(first)
+            sessions[sid]["last_event"] = to_epoch(last)
     attempts: dict[tuple[str, int], dict[str, Any]] = {}
     for created, data in db.execute(
         "SELECT created_at, data FROM run_events WHERE run_id = ? AND event_type = 'node_history' ORDER BY id",
@@ -180,6 +190,76 @@ def read_calls(db: sqlite3.Connection, run_id: str) -> dict[str, list[tuple[str,
             )
             calls[opened[0]].append((opened[1], (text or "")[-OUTPUT_CHARS:]))
     return calls
+
+
+REPORT_CHARS = 320  # what of each line of a verifier's report the page keeps
+REPORT_MIN_CHARS = 40  # a report is longer than a closing word or a tool-call line
+UNMET = re.compile(r"NOT MET|未通过|不满足", re.IGNORECASE)
+VERDICT = re.compile(r"Root cause|Overall verdict|根因|结论", re.IGNORECASE)
+
+
+def _report_lines(text: str) -> list[str]:
+    """The lines of a verifier's report that say what was not met and why; its opening lines when it names none."""
+    body = re.sub(r"```.*?```", " ", text, flags=re.S)
+    lines = [" ".join(line.lstrip("*#-> ").replace("**", "").split()) for line in body.splitlines()]
+    lines = [line for line in lines if len(line) >= 12]
+    picked = [line for line in lines if VERDICT.search(line)][:1] + [
+        line for line in lines if UNMET.search(line)
+    ][:2]
+    return [line[:REPORT_CHARS] for line in picked or lines[:2]]
+
+
+def _last_report(db: sqlite3.Connection, run_id: str, sid: str) -> str:
+    """The last substantial thing a session said, as plain text ("" when it kept nothing)."""
+    for (data,) in db.execute(
+        "SELECT data FROM events WHERE run_id = ? AND session_id = ? AND event_type = 'assistant_message' "
+        "ORDER BY id DESC LIMIT 5",
+        (run_id, sid),
+    ):
+        content = json.loads(data).get("content")
+        text = (
+            content
+            if isinstance(content, str)
+            else " ".join(
+                str(part.get("text") or "") for part in (content or []) if isinstance(part, dict)
+            )
+        )
+        if len(text) >= REPORT_MIN_CHARS:
+            return text
+    return ""
+
+
+def read_failures(db: sqlite3.Connection, run: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The node attempts that did not pass — failed by the verifier, or stopped before it judged — each with the
+    lines of the verifier's report that say what was not met and why."""
+    sessions = run["sessions"]
+    failures = []
+    for attempt in run["attempts"]:
+        if attempt["status"] not in ("failed", "stopped"):
+            continue
+        verifier = None
+        for sid, session in sessions.items():
+            first = session["first_event"]
+            if (
+                session["verifier"]
+                and session["node"] == attempt["node"]
+                and first is not None
+                and (attempt["started"] or 0) - 60 <= first <= (attempt["ended"] or first) + 60
+            ):
+                verifier = sid  # the last of the node's verifiers that began while this attempt ran
+        report = _last_report(db, run["run_id"], verifier) if verifier else ""
+        failures.append(
+            {
+                "node": attempt["node"],
+                "attempt": attempt["attempt"],
+                "stopped": attempt["status"] == "stopped",
+                "at": attempt["ended"] or attempt["started"],
+                "minutes": attempt["minutes"],
+                "verifier": verifier,
+                "verdict": _report_lines(report) if report else [],
+            }
+        )
+    return failures
 
 
 # ---- the Runtime's store: exposures, tool results, notes ---------------------------------------------------
@@ -838,7 +918,7 @@ def _brief(events: list[Mapping[str, Any]], *keys: str) -> list[dict[str, Any]]:
 
 
 def _summary(
-    exposures, sessions, cards, notes, pits, attempts, outcomes, timeline
+    exposures, sessions, cards, notes, pits, attempts, outcomes, timeline, failures, run_failed
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The highlights — what the memory did for the run and what it cost not to have it, each on evidence — and
     the plain counters."""
@@ -867,6 +947,11 @@ def _summary(
     ]
     followed = _followed_counts(cards)
     (done, judged), (alone, unsupervised) = followed["pushed"], followed["withheld"]
+    rejected = sorted(  # the node attempts the verifier refused, newest first
+        (item for item in failures if not item["stopped"]),
+        key=lambda item: item["at"] or 0,
+        reverse=True,
+    )
     library = [note for note in notes if note["in_library"]]
     by_state = Counter(note["state"] for note in notes)
     own_recalled = sum(note["recalled"] for note in notes)
@@ -951,6 +1036,15 @@ def _summary(
             len(library),
             _brief(library[:5], "node", "title"),
             f"运行里写了 {len(notes)} 篇笔记：进卡库 {len(library)}，已上传、卡库里还没有 {by_state['uploaded'] - len(library)}（核验中，或被中心的门拦下），上传中 {by_state['uploading']}，上传失败被搁置 {by_state['quarantined']}，还没上传 {by_state['not_uploaded']}。",
+        ),
+        _highlight(
+            "bad",
+            "failed_attempts",
+            "这次运行失败，停在这些节点尝试上" if run_failed else "节点尝试失败",
+            f"{len(rejected)} 次" if rejected else None,
+            len(rejected),
+            rejected[:6],
+            "被复核否决的节点尝试，新的在前。摘录是复核结论里说哪一项没满足、原因在哪的几句，完整结论在会话页。被打断的尝试不计。",
         ),
         _highlight(
             "bad",
@@ -1197,6 +1291,8 @@ def build(
         run["attempts"],
         memory.get("outcomes") or {},
         timeline,
+        memory.get("failures") or [],
+        run["status"] == "failed",
     )
     for card in cards.values():
         card.pop("reasons")  # said already, in the timeline and the highlights
@@ -1272,6 +1368,7 @@ def backflow(
         if release.error:
             errors["release"] = release.error
     memory["calls"] = read_calls(console_db, run_id)
+    memory["failures"] = read_failures(console_db, run)
     view = build(run, memory, outbox, release)
     view["errors"] = errors
     return view

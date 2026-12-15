@@ -290,6 +290,7 @@ run 是记账/控制/观测/删除/恢复/导出的唯一公共锚；前端首�
 - **📥 下载重建日志**（仅 `isReconstructed` 的 session 显示，与「恢复」「告警」同排，带 `aria-label="下载重建日志"` 供屏幕阅读器读取）：从 `birth_traceback.fork_cwd` 取重建目标目录，浏览器原生 GET `/api/sessions/import-db/log?target_cwd=<encoded>` 下载 `reconstruction.log`。用于在会话详情页直接核对重建过程、定位失败命令（`grep status=error`）。非重建 session 不显示该按钮。
 - **🔍 Insight 导入的 runtime→source 映射**：`POST /insight/import` 与 Context Bay 上传按会话 effective runtime 定位源（per-session `runtime=None` 时继承全局默认）——`claude_sdk` / `claude_code`（旧名）/ `claude_cli` → `~/.claude/projects/<cwd编码>/<native_session_id>.jsonl`（claude-jsonl）；`opencode` → opencode.db；其余 runtime 明确报「暂不支持」（不落 opencode 分支给误导性错误）。前端读取 `native_session_id`，旧数据缺失时兜底 `sdk_session_id`。
 - **🔍 Insight**：导入后前端打开服务端返回的 `/insight/run/solo:{taskId}`，其中 `taskId` 是运行时会话 ID（`native_session_id`）。Workflow Controller 去掉 `/insight` 前缀，将请求同源转发到 context-insight 的 `/run/solo:{taskId}` 工作台。对于仍提供独立会话页的旧版 Insight，solo run 页面返回 404 时，Workflow Controller 将浏览器重定向到 `/insight/session/{taskId}`。远程 SSH 场景只需转发 Workflow Controller 的端口。
+- **🔍 cpx 自动导入**：Web 子命令启动时把 `CONTEXT_CPX_INSIGHT_BASE` 注入为 `http://127.0.0.1:<Web 端口>/insight`，并同步旧版 cpx 读取的 `CANNBOT_CPX_INSIGHT_BASE`；用户显式设置的任一变量优先。托管 cpx 的自动导入和开页因此走同源反代，不再依赖浏览器直连内部 Insight 端口。
 
   Next.js 以绝对路径请求 `/_next/*`、`/icon.svg` 及 `/api/{observe,ingest,ai,settings,breather,config}/*` 下的 Insight 资源。Workflow Controller 同源转发这些请求以及开发模式的 `/_next/webpack-hmr` WebSocket。若数据 API 与 Workflow Controller 路由重叠，由 Workflow Controller 先注册的路由处理。
 

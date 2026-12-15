@@ -5,12 +5,14 @@ from __future__ import annotations
 import pytest
 
 from workflow_controller.plugins.crowdmemory.tools import (
+    OUTPUT_FAILURE_EXIT,
     TOOL_TIMEOUT_EXIT,
     ToolObservation,
     from_hook_call,
     from_normalized_messages,
     from_tool_call,
     masked_exit,
+    output_failure,
 )
 
 from tests.crowdmemory.conftest import MASKED_TTK
@@ -311,6 +313,83 @@ def test_a_command_the_tool_killed_for_exceeding_its_timeout_is_a_failure() -> N
         fallback_ref="event",
     )
     assert event is not None and (event.ok, event.exit_code) == (False, TOOL_TIMEOUT_EXIT)
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "line"),
+    [
+        (
+            "python3 -m ttk kernel -i cases.csv",
+            "Testcase case00000 finished: precision_status=PASS\n"
+            '    self.api_call("rtSetDevice", f"on device {device_id}", …)\n'
+            "RuntimeError: Runtime API Call rtSetDevice() Failed: ACL_ERROR_RT_INVALID_DEVICEID, on device 5 costs 0.005 seconds\n",
+            "RuntimeError: Runtime API Call rtSetDevice() Failed: ACL_ERROR_RT_INVALID_DEVICEID, on device 5 costs 0.005 seconds",
+        ),
+        (
+            "python3 -m ttk aclnn -i suite.csv",
+            "2026-12-14 07:29:42,130 [INFO] [1387170 MP case00016] [instance.py:1532]: Testcase case00000 finished: precision_status=GOLDEN_FAILURE\n",
+            "TTK testcase finished: precision_status=GOLDEN_FAILURE",
+        ),
+        (
+            "python3 parse_result.py result_l1.csv --expect-total 3 | tail -5",
+            "total=1 pass=1 fail=0 skip=0\nMISMATCH: total 1 != expected 3\nGATE: FAIL\n",
+            "check failed: GATE: FAIL",
+        ),
+    ],
+    ids=["runtime_api_error", "golden_failure", "gate_failed"],
+)
+def test_a_failure_the_output_states_behind_a_zero_exit_code_is_a_failure(
+    command: str, output: str, line: str
+) -> None:
+    # TTK prints a runtime API error and still exits 0; a checker's verdict goes through a pipe: the exit code says
+    # nothing, the output does. The stated line is the error line, so that the Runtime signs the pit.
+    stated = from_hook_call(
+        {
+            "call_id": "c1",
+            "tool": "bash",
+            "args": {"command": command},
+            "exit": 0,
+            "output": output,
+        },
+        iteration=1,
+    )
+    kernel_event = from_tool_call(
+        {"tool_use_id": "t1", "name": "bash", "is_error": False},
+        {"command": command},
+        iteration=1,
+        fallback_ref="e1",
+        output=output,
+    )
+    assert (stated.ok, stated.exit_code, stated.error_tail) == (False, OUTPUT_FAILURE_EXIT, line)
+    assert (kernel_event.ok, kernel_event.exit_code, kernel_event.error_tail) == (
+        False,
+        OUTPUT_FAILURE_EXIT,
+        line,
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        (
+            "python3 -m ttk aclnn -i suite.csv",
+            "… Testcase aclnnXlogy_L2_D005 finished: precision_status=FAIL\n",
+        ),
+        (
+            "python3 -m ttk kernel -i cases.csv",
+            "… Testcase case00015 finished: precision_status=FAILURE\n",
+        ),
+        ("cat RECORD.md", "crosscheck gate rc=1\nGATE: FAIL\n"),
+        ("grep -n GATE phase1.log", "12:GATE: FAIL\n"),
+    ],
+    ids=["negative_testcase", "precision_failure", "record_read_back", "log_searched"],
+)
+def test_only_what_the_program_itself_prints_counts_and_an_expected_red_is_no_failure(
+    command: str, output: str
+) -> None:
+    # a negative testcase is meant to fail, and TTK prints the same line as for a real precision failure; a record or
+    # a log read back names a gate that failed earlier
+    assert output_failure(command, output) is None
 
 
 @pytest.mark.parametrize(

@@ -82,6 +82,8 @@ shell 的退出码是 0，运行时不会把它标成失败，而那条命令其
 
 **被 shell 工具超时杀掉的命令也算失败**（2026-12-11 加）。opencode 的 bash 工具到时间会杀掉命令，在输出末尾的 `<shell_metadata>` 块里写一句 `shell tool terminated command after exceeding timeout …`，报的退出码却不是整数——不认这句话，钩子就把这次调用当成成功。常见的是 `nohup … > log 2>&1 & echo "PID=$!"` 起后台任务（工具等着后台进程占着的管道，等满两分钟）和 `find / …` 全盘搜。三个历史存档里有 95 条这样的命令，原先全是“成功”；XLogY run 4 跑到 07:50 UTC 有 13 条。现在它记成退出码 124，报错行取那句说明；这种失败不按探针处理，哪怕命令本身只是查看（查得太久就是坑）。
 
+**退出码是 0、输出里却有失败的定论，也算失败**（2026-12-15 加，退出码记 125）。只认命令自己跑出来的，每类都要求命令里带着会打印它的程序：工作流检查器的结论行 `GATE: FAIL`（命令里有 `parse_result.py`；XLogY run 5 的 `blackbox-run-l1` 里检查器接在管道后面，退出码一直是 0）；CANN 运行时接口的报错 `Runtime API Call … Failed: ACL_ERROR_…`（命令里有 TTK 或 python；TTK 把 `rtSetDevice` 的 `ACL_ERROR_RT_INVALID_DEVICEID` 打出来之后照样退出 0）；TTK 里永远不会是预期结果的两种结局 `GOLDEN_FAILURE`、`INPUT_GEN_FAILURE`。精度不符合（`FAIL`）不在内：负向用例本来就该红，和真失败打印的是同一行。报错行取认出来的那一行，`cat` 一份旧记录、`grep` 日志翻出来的不算。按这条规则回看 run 5：6,649 条退出码为 0 的命令里有 27 条（检查器结论 18、`INPUT_GEN_FAILURE` 7、设备号报错 2），都出在当时失败的节点上。测到内置算子（`source=builtin`）不在内：TTK 把它写进日志文件，命令的输出里没有。
+
 ### 子代理的工具结果
 
 子代理（agent 用 Task 派发的下级会话）的工具调用不走 `TOOL_CALL`，只在它结束时随 `SUBAGENT_STOP` 的 `messages` 到达——那是内核归一化过的消息流。插件只认事件里的失败标志 `is_error`（以及上面那条被掩盖的规则），不读 opencode 的会话库，也不依赖任何 runtime 的内部存储。
@@ -337,7 +339,7 @@ npu_arch: {file: npu-arch.json, path: [npu_arch, arch]}  # 标量：跑测试的
 - **步级召回只对 opencode，且要每个运行目录各自装钩子**。它用的是 opencode 的插件钩子（`tool.execute.after`、`experimental.chat.messages.transform`、`experimental.session.compacting`、`event`）。本机 opencode 1.19.4 上实测通过；服务器上的工作流用的是 1.19.5，同一版本线，但还没在真实工作流里跑过。正式做法是让内核通用地加载插件自带的钩子文件（文件溯源的钩子就是内核这样加载的，只是入口目前写死给了它），那需要改 axcor。
 - **节点开始的推送晚于第一条 prompt，且靠约定匹配**。内核有同步的 `prompt_prefix(config)` 钩子，能在第一条 prompt 发出之前给 executor 加内容，但它的返回值会经循环模板被 HTML 转义（下面一条），而这条路没有 `Markup` 那样的绕法，卡片里的命令会被改写；所以节点开始的卡走钩子那条路，在节点的第一条工具调用之后才到。匹配靠的是约定（卡片用反引号列节点、插件把节点名拆成标签放进反引号）和 Runtime 的符号命中，不是结构化字段：Runtime 的 `session-default` profile 不启用阶段（`phase_source: none`），笔记的传输格式也不带节点或符号字段。拿节点原始的任务文本做查询不行——词面匹配是相对分，分不开相关与否（对着一次真实运行的 54 个节点试过：加阈值后几乎全被滤掉，不加阈值每个节点都推前三张）。节点开始的推送算一次注入（会话默认 5 次），推几张卡由 Runtime 侧 `session_start` 的 `max_items` 和 `max_chars` 决定；节点标签并列的卡之间没有优先级，同一个节点列了多于 `max_items` 张卡时多出的会被截掉，所以每张卡的适用节点要按需列。现有卡库 36 张都没有列节点，开启前要先有带节点标签的卡。
 - **代写笔记只认“同一条命令重跑通过”**。修法如果是换一条命令跑（比如前面加环境变量），Runtime 的 L2 不会通过，这样的坑成不了修法卡——它们现在由节点收尾的总结写成建议卡（第 7 节）。靠命令修好的坑（装个包、生成个文件）能成卡，但期间的命令会被全部列进修法，可能混进无关的命令，偶发的失败重跑即过也会被写成一条卡（第 7 节）。笔记是机械的，读起来是“报错行 → 已修复”加改动、期间执行的命令与重跑命令；让模型润色叙述是后续工作。
-- **按输出识别失败只认退出码标记**（另一处例外是 shell 工具超时杀掉命令时写的那句说明，见第 3 节）。agent 把输出重定向进日志、也不在最后打印状态时（`cmd > log 2>&1; echo done`），工具结果里没有任何失败迹象，插件看不到；这种情况只有节点的结论能表达出来。
+- **按输出识别失败只认退出码标记和几句写明的失败定论**（shell 工具超时杀掉命令时写的那句说明、检查器的 `GATE: FAIL`、运行时接口报错、TTK 的 `GOLDEN_FAILURE` 和 `INPUT_GEN_FAILURE`，见第 3 节）。agent 把输出重定向进日志、也不在最后打印状态时（`cmd > log 2>&1; echo done`），工具结果里没有任何失败迹象，插件看不到；这种情况只有节点的结论能表达出来。
 - **上传需要预先开好的代际分支**。Runtime 只往 raw 仓上已存在的 `refs/heads/g<N>/host/<host_id>` 追加，自己从不建分支；分支不存在时 outbox 一直 pending（同步报告里是 `generation_branch_missing`）。serve-dev 模式没有启动时的 outbox flush，上传由 L1 同步线程按 `interval_seconds` 周期执行。
 - **循环模板会转义初始 prompt**（上游问题，与本插件无关，但在真实运行里很普遍）：一次运行的 30 个会话里 25 个的首轮 prompt 含 HTML 实体——任务文本里的 `&&` 成了 `&amp;&amp;`，所有格的 `'` 成了 `&#39;`。graph 节点的模板是内核内置的默认值，项目配置改不了；根因是 axcor `core/loop.py` 里 Jinja 环境开着 autoescape，改一行即可。
 - **原生 L2 实验分组未用**。Runtime 的 `experiment`（experiment_id / stratum / arm / assignment_digest）挂在 workflow run 模型上，L0 的 session-default 用不上。

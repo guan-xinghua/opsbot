@@ -28,7 +28,13 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Any
 
-from .tools import COMMAND_CHARS, TOOL_TIMEOUT_EXIT, WRITE_TOOLS, ToolObservation
+from .tools import (
+    COMMAND_CHARS,
+    OUTPUT_FAILURE_EXIT,
+    TOOL_TIMEOUT_EXIT,
+    WRITE_TOOLS,
+    ToolObservation,
+)
 
 TITLE_CHARS = 160
 SEGMENT_CHARS = 2000
@@ -380,8 +386,9 @@ def is_only_looking(command: str | None, exit_code: int | None) -> bool:
 def is_probe(command: str | None, exit_code: int | None = None) -> bool:
     """A failure that is not a pit: by the Runtime's rule, a read-only command or a status the agent printed itself;
     by the plugin's own rule, a sweep that only looked (``is_only_looking``). A command the shell tool killed for
-    running too long is always a pit: whatever it was, it took longer than the worker could wait."""
-    if exit_code == TOOL_TIMEOUT_EXIT:
+    running too long is always a pit: whatever it was, it took longer than the worker could wait; so is a failure the
+    command's own output stated behind a zero exit code."""
+    if exit_code in (TOOL_TIMEOUT_EXIT, OUTPUT_FAILURE_EXIT):
         return False
     return is_printed(command) or is_read_only(command) or is_only_looking(command, exit_code)
 

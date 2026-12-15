@@ -53,6 +53,46 @@ def tool_killed(output: Any) -> bool:
     return isinstance(output, str) and _TOOL_TIMEOUT.search(output) is not None
 
 
+# 退出码是 0、输出里却有失败的定论时记的退出码（XLogY run 5 实测：TTK 打出运行时接口的报错之后照样退出 0）。
+# 只认命令自己跑出来的，所以每类都要求命令里带着会打印它的程序。精度不符合（FAIL）不在内：负向用例本来就该红，
+# 和真失败打印的是同一行。报错行取认出来的那一行，去掉用例名和耗时，同一个坑才是同一个签名。
+OUTPUT_FAILURE_EXIT = 125
+_GATE_LINE = "check failed: GATE: FAIL"
+_OUTPUT_FAILURES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (re.compile(r"parse_result\.py"), re.compile(r"^\s*(GATE: FAIL)\s*$")),
+    (
+        re.compile(r"-m\s+ttk\b|\bpython[0-9.]*\b"),
+        re.compile(r"^.*Runtime API Call \w+\(\) Failed: ACL_ERROR_\w+.*$"),
+    ),
+    (
+        re.compile(r"-m\s+ttk\b"),
+        re.compile(
+            r"Testcase \S+ finished: precision_status=(GOLDEN_FAILURE|INPUT_GEN_FAILURE)\s*$"
+        ),
+    ),
+)
+
+
+def output_failure(command: str | None, output: Any) -> str | None:
+    """The failure a bash command's output states although the tool call succeeded, as the line the Runtime signs;
+    None when the output states none or the command is not one that produces it."""
+    if not command or not isinstance(output, str):
+        return None
+    lines = output.splitlines()
+    for producer, stated in _OUTPUT_FAILURES:
+        if not producer.search(command):
+            continue
+        found = next((match for match in map(stated.search, lines) if match), None)
+        if found is None:
+            continue
+        if "GATE: FAIL" in found.group(0):
+            return _GATE_LINE
+        if "precision_status" in found.group(0):
+            return f"TTK testcase finished: precision_status={found.group(1)}"
+        return found.group(0).strip()
+    return None
+
+
 @dataclass(frozen=True)
 class ToolObservation:
     """A tool call and its result as ``tool.result`` will report it (before the session handle)."""
@@ -170,21 +210,29 @@ def from_tool_call(
     killed = tool.lower() == "bash" and (tool_killed(output) or tool_killed(data.get("error")))
     failed = data.get("is_error") is True or killed
     masked = TOOL_TIMEOUT_EXIT if killed else None if failed else masked_exit(command, output)
+    stated = (
+        None
+        if failed or masked is not None or tool.lower() != "bash"
+        else output_failure(command, output)
+    )
     edit_old, edit_new = _edit_texts(raw_input, tool.lower())
     return ToolObservation(
         call_ref=f"m{iteration}:{data.get('tool_use_id') or fallback_ref}"[:256],
         tool=tool.lower(),
-        ok=not failed and masked is None,
+        ok=not failed and masked is None and stated is None,
         source="main",
         iteration=iteration,
         command=command,
         path=path,
         edit_old=edit_old,
         edit_new=edit_new,
-        exit_code=masked,
-        error_tail=clip(data.get("error") or output, ERROR_TAIL_CHARS, tail=True)
-        if failed or masked is not None
-        else None,
+        exit_code=masked if masked is not None else OUTPUT_FAILURE_EXIT if stated else None,
+        error_tail=stated
+        or (
+            clip(data.get("error") or output, ERROR_TAIL_CHARS, tail=True)
+            if failed or masked is not None
+            else None
+        ),
     )
 
 
@@ -209,25 +257,35 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
         if exit_code in (None, 0) and tool.lower() == "bash"
         else None
     )
-    failed = (
-        (exit_code is not None and exit_code != 0) or masked is not None or bool(body.get("error"))
+    failed = (exit_code is not None and exit_code != 0) or bool(body.get("error"))
+    stated = (
+        None
+        if failed or masked is not None or tool.lower() != "bash"
+        else output_failure(command, output)
     )
     edit_old, edit_new = _edit_texts(args, tool.lower())
     return ToolObservation(
         call_ref=f"h{iteration}:{call_id}"[:256],
         call_id=call_id,
         tool=tool.lower(),
-        ok=not failed,
+        ok=not failed and masked is None and stated is None,
         source="subagent:opencode" if body.get("subagent") else "main",
         iteration=iteration,
         command=command,
         path=path,
         edit_old=edit_old,
         edit_new=edit_new,
-        exit_code=exit_code if masked is None else masked,
-        error_tail=clip(body.get("error") or output, ERROR_TAIL_CHARS, tail=True)
-        if failed
-        else None,
+        exit_code=exit_code
+        if masked is None and stated is None
+        else OUTPUT_FAILURE_EXIT
+        if stated
+        else masked,
+        error_tail=stated
+        or (
+            clip(body.get("error") or output, ERROR_TAIL_CHARS, tail=True)
+            if failed or masked is not None
+            else None
+        ),
     )
 
 
@@ -336,22 +394,34 @@ def from_normalized_messages(
                 if not failed and tool.lower() == "bash"
                 else None
             )
+            stated = (
+                None
+                if failed or masked is not None or tool.lower() != "bash"
+                else output_failure(command, message.get("content"))
+            )
             observations.append(
                 ToolObservation(
                     call_ref=f"s{iteration}:{agent_key}:{call_id or index}"[:256],
                     call_id=call_id or None,
                     tool=tool.lower(),
-                    ok=not failed and masked is None,
+                    ok=not failed and masked is None and stated is None,
                     source=source,
                     iteration=iteration,
                     command=command,
                     path=path,
                     edit_old=edit_old,
                     edit_new=edit_new,
-                    exit_code=masked,
-                    error_tail=clip(message.get("content"), ERROR_TAIL_CHARS, tail=True)
-                    if failed or masked is not None
+                    exit_code=masked
+                    if masked is not None
+                    else OUTPUT_FAILURE_EXIT
+                    if stated
                     else None,
+                    error_tail=stated
+                    or (
+                        clip(message.get("content"), ERROR_TAIL_CHARS, tail=True)
+                        if failed or masked is not None
+                        else None
+                    ),
                 )
             )
     return observations

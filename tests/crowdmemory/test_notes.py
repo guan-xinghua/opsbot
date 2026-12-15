@@ -17,7 +17,11 @@ from workflow_controller.plugins.crowdmemory.notes import (
     step_key,
     topic_key,
 )
-from workflow_controller.plugins.crowdmemory.tools import TOOL_TIMEOUT_EXIT, ToolObservation
+from workflow_controller.plugins.crowdmemory.tools import (
+    OUTPUT_FAILURE_EXIT,
+    TOOL_TIMEOUT_EXIT,
+    ToolObservation,
+)
 
 MAKE_ERROR = "make: *** [Makefile:120: all] Error 2"
 WHERE = "worker，目录 /work/op"
@@ -170,6 +174,7 @@ def test_a_sweep_in_a_loop_or_with_awk_and_a_substitution_is_still_only_looking(
 def test_a_command_the_tool_killed_for_running_too_long_is_always_a_pit() -> None:
     # whatever it was — a lookup, a launch that ends by printing a pid — it took longer than the worker could wait
     launch = 'cd ttk && nohup bash run_l1.sh > run.nohup 2>&1 & echo "PID=$!"'
+    assert not is_probe("python3 -m ttk kernel -i cases.csv", OUTPUT_FAILURE_EXIT)
     for command in ("find / -name aclnn_xlogy.h", launch):
         assert not is_probe(command, TOOL_TIMEOUT_EXIT)
         taker = NoteTaker(where=WHERE)

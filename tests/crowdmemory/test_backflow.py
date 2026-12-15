@@ -86,8 +86,17 @@ class Console:
         )
 
     def attempt(
-        self, node: str, number: int, status: str, sid: str, start: str, end: str | None = None
+        self,
+        node: str,
+        number: int,
+        status: str,
+        sid: str,
+        start: str,
+        end: str | None = None,
+        created: str | None = None,
     ) -> None:
+        """A node_history record as the graph engine writes it: ``created`` is when it wrote the record, ``end`` the
+        finished_at it carries (the engine keeps an earlier stop's value there while the attempt runs again)."""
         entry = {
             "node_id": node,
             "attempt": number,
@@ -98,7 +107,7 @@ class Console:
         }
         self.db.execute(
             "INSERT INTO run_events (run_id, event_type, data, created_at) VALUES (?, 'node_history', ?, ?)",
-            (RUN, json.dumps(entry), end or start),
+            (RUN, json.dumps(entry), created or end or start),
         )
 
     def say(self, sid: str, text: str, at: str) -> None:
@@ -301,15 +310,30 @@ def test_the_run_is_read_with_its_sessions_and_its_node_attempts(world) -> None:
     console, _, _ = world
     console.session("e1", "gen-golden")
     console.session("v1", "gen-golden", verifier=True)
-    console.attempt("gen-golden", 1, "failed", "e1", "2026-12-15T08:10:00Z", "2026-12-15T08:40:00Z")
+    # stopped for a redeploy, then run again under the same number and failed by the verifier: the engine keeps the
+    # earlier stop's finished_at in the later records
+    console.attempt("gen-golden", 1, "running", "e1", "2026-12-15T08:10:00Z")
     console.attempt(
-        "gen-golden", 1, "running", "e1", "2026-12-15T08:20:00Z"
-    )  # a resumed attempt: its first start counts
+        "gen-golden", 1, "stopped", "e1", "2026-12-15T08:10:00Z", "2026-12-15T08:30:00Z"
+    )
+    console.attempt(
+        "gen-golden", 1, "running", "e1", "2026-12-15T08:35:00Z", "2026-12-15T08:30:00Z"
+    )
+    console.attempt(
+        "gen-golden",
+        1,
+        "failed",
+        "e1",
+        "2026-12-15T08:35:00Z",
+        "2026-12-15T08:30:00Z",
+        "2026-12-15T09:10:00Z",
+    )
     run = backflow.read_run(console.db, RUN)
     assert run["status"] == "running" and set(run["sessions"]) == {"e1", "v1"}
     assert run["sessions"]["v1"]["verifier"] and run["sessions"]["v1"]["node"] == "gen-golden"
     session = run["sessions"]["e1"]
-    assert (session["attempt_status"], session["attempt_minutes"]) == ("failed", 30)
+    assert (session["attempt_status"], session["attempt_minutes"]) == ("failed", 60)
+    assert "resumed" not in run["attempts"][0]
     assert backflow.read_run(console.db, "no-such-run") is None
 
 
@@ -815,6 +839,8 @@ def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(wor
         "```\nExpected equality of these values:\n  exp.split.ubSplitIdx\n```\n"
         "- **Item 1 — Green baseline fully green: NOT MET.** Observed: exit 1.\n"
         "- **Item 2 — Loaded-library evidence: MET.**\n"
+        "### Root cause / what the next run needs\n\n"
+        "The executor delivered only the harness and stopped mid-file.\n"
         "**Overall verdict:** the test file contradicts its own oracle; no implementation can pass.\n\nFAIL",
         "2026-12-15 16:48:00",
     )
@@ -834,8 +860,10 @@ def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(wor
         ("implement-tiling", 2, False, "v2"),
     ]
     first, second = failures[0], failures[2]
-    assert first["verdict"] == [
-        "Overall verdict: the test file contradicts its own oracle; no implementation can pass.",
+    assert first[
+        "verdict"
+    ] == [  # the paragraph under the heading that announces the cause, then what was not met
+        "The executor delivered only the harness and stopped mid-file.",
         "Item 1 — Green baseline fully green: NOT MET. Observed: exit 1.",
     ]
     assert (first["minutes"], first["at"]) == (

@@ -120,25 +120,37 @@ def read_run(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
                 "node": key[0],
                 "attempt": key[1],
                 "started": None,
+                "resumed": None,  # when it last (re)started
                 "ended": None,
                 "status": "running",
                 "session_id": entry.get("workflow_controller_session_id"),
             },
         )
         started = to_epoch(entry.get("started_at"))
-        if started is not None and (attempt["started"] is None or started < attempt["started"]):
-            attempt["started"] = (
-                started  # a resumed attempt reports its latest start: the first one is the real begin
-            )
+        if started is not None:
+            attempt["resumed"] = started
+            if attempt["started"] is None or started < attempt["started"]:
+                attempt["started"] = (
+                    started  # a resumed attempt keeps its number: the first start is the real begin
+                )
         if entry.get("status") in TERMINAL:
             attempt["status"] = entry["status"]
-            attempt["ended"] = (
-                to_epoch(entry.get("finished_at")) or to_epoch(created) or attempt["ended"]
-            )
+            recorded = to_epoch(created)
+            finished = to_epoch(entry.get("finished_at"))
+            # the engine leaves finished_at as an earlier stop set it while the attempt runs again: an end before
+            # the attempt's last start, or after the record that reports it, is that leftover
+            if finished is None or not (attempt["resumed"] or 0) <= finished <= recorded + 60:
+                finished = recorded
+            attempt["ended"] = finished
+        elif attempt["status"] in TERMINAL:
+            # the attempt was stopped and runs again under the same number: it is open once more
+            attempt["status"] = "running"
+            attempt["ended"] = None
     newest: dict[str, int] = {}  # the latest attempt each node reached
     for node, number in attempts:
         newest[node] = max(number, newest.get(node, 0))
     for attempt in attempts.values():
+        attempt.pop("resumed")
         attempt["minutes"] = _minutes(attempt["started"], attempt["ended"])
         attempt["superseded"] = attempt["attempt"] < newest[attempt["node"]]
         session = sessions.get(str(attempt["session_id"]))
@@ -203,9 +215,14 @@ def _report_lines(text: str) -> list[str]:
     body = re.sub(r"```.*?```", " ", text, flags=re.S)
     lines = [" ".join(line.lstrip("*#-> ").replace("**", "").split()) for line in body.splitlines()]
     lines = [line for line in lines if len(line) >= 12]
-    picked = [line for line in lines if VERDICT.search(line)][:1] + [
-        line for line in lines if UNMET.search(line)
-    ][:2]
+    picked = []
+    for index, line in enumerate(lines):
+        if VERDICT.search(line):
+            # a line that only announces the cause ("Root cause / what the next run needs"): the paragraph under it says it
+            heading = not line.endswith((".", ":", "。", "?", "!")) and index + 1 < len(lines)
+            picked.append(lines[index + 1] if heading else line)
+            break
+    picked += [line for line in lines if UNMET.search(line)][:2]
     return [line[:REPORT_CHARS] for line in picked or lines[:2]]
 
 

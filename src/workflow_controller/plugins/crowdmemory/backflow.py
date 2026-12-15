@@ -123,6 +123,7 @@ def read_run(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
                 "resumed": None,  # when it last (re)started
                 "ended": None,
                 "status": "running",
+                "reason": None,  # why the graph engine gave it up, when it says
                 "session_id": entry.get("workflow_controller_session_id"),
             },
         )
@@ -135,6 +136,7 @@ def read_run(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
                 )
         if entry.get("status") in TERMINAL:
             attempt["status"] = entry["status"]
+            attempt["reason"] = str(entry.get("failure_reason") or "") or attempt["reason"]
             recorded = to_epoch(created)
             finished = to_epoch(entry.get("finished_at"))
             # the engine leaves finished_at as an earlier stop set it while the attempt runs again: an end before
@@ -248,7 +250,8 @@ def _last_report(db: sqlite3.Connection, run_id: str, sid: str) -> str:
 
 def read_failures(db: sqlite3.Connection, run: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The node attempts that did not pass — failed by the verifier, or stopped before it judged — each with the
-    lines of the verifier's report that say what was not met and why."""
+    lines of the verifier's report that say what was not met and why; when no verifier judged it (the agent session
+    never started, the run was stopped), the reason the graph engine recorded."""
     sessions = run["sessions"]
     failures = []
     for attempt in run["attempts"]:
@@ -273,7 +276,11 @@ def read_failures(db: sqlite3.Connection, run: Mapping[str, Any]) -> list[dict[s
                 "at": attempt["ended"] or attempt["started"],
                 "minutes": attempt["minutes"],
                 "verifier": verifier,
-                "verdict": _report_lines(report) if report else [],
+                "verdict": _report_lines(report)
+                if report
+                else [attempt["reason"]]
+                if attempt["reason"]
+                else [],  # no verifier: what the engine said
             }
         )
     return failures

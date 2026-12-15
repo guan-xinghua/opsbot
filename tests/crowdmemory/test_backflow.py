@@ -94,9 +94,11 @@ class Console:
         start: str,
         end: str | None = None,
         created: str | None = None,
+        reason: str | None = None,
     ) -> None:
         """A node_history record as the graph engine writes it: ``created`` is when it wrote the record, ``end`` the
-        finished_at it carries (the engine keeps an earlier stop's value there while the attempt runs again)."""
+        finished_at it carries (the engine keeps an earlier stop's value there while the attempt runs again),
+        ``reason`` the failure_reason it notes when it gives an attempt up itself."""
         entry = {
             "node_id": node,
             "attempt": number,
@@ -104,6 +106,7 @@ class Console:
             "started_at": start,
             "finished_at": end,
             "workflow_controller_session_id": sid,
+            "failure_reason": reason,
         }
         self.db.execute(
             "INSERT INTO run_events (run_id, event_type, data, created_at) VALUES (?, 'node_history', ?, ?)",
@@ -850,6 +853,14 @@ def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(wor
         "Verdict report — [implement-tiling]\n\n1. Green baseline — NOT MET.\n\nFAIL",
         "2026-12-15 17:00:55",
     )
+    console.attempt(  # the agent session never started: no verifier, the engine's reason is all there is
+        "kernel-bringup",
+        1,
+        "failed",
+        None,
+        "2026-12-15T17:20:00Z",
+        reason="agent session 出生失败: provider 1 worker validation failed",
+    )
     run = backflow.read_run(console.db, RUN)
     failures = backflow.read_failures(console.db, run)
     assert [
@@ -858,6 +869,7 @@ def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(wor
         ("implement-tiling", 1, False, "v1"),
         ("geir-testcase-gen", 1, True, None),
         ("implement-tiling", 2, False, "v2"),
+        ("kernel-bringup", 1, False, None),
     ]
     first, second = failures[0], failures[2]
     assert first[
@@ -872,6 +884,9 @@ def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(wor
     )
     assert second["verdict"] == ["1. Green baseline — NOT MET."]
     assert failures[1]["verdict"] == []  # nothing judged the attempt that was stopped
+    assert failures[3]["verdict"] == [  # no verifier: the engine's own reason stands in
+        "agent session 出生失败: provider 1 worker validation failed"
+    ]
 
 
 def test_the_refused_attempts_are_one_of_the_readings_and_name_the_stopped_run(world) -> None:

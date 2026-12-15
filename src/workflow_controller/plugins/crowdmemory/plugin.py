@@ -86,7 +86,7 @@ DOING_ROLES = ("worker", "", "executor")
 # 复核一个节点的会话（verifier，会话名是 graph:verify: 加节点名）只拿这个节点开始的卡：它独立重跑时和
 # 执行者用同一个环境，不先 source 就同样会测到内置算子（XLogY 运行 be13989bbe4f 实测）。
 VERIFIER_ROLE = "verifier"
-# 复核会话的状态没有结局可等，只为状态页保留最近的一些
+# 复核会话的状态随会话的结局封存；没等到结局的，只为状态页保留最近的一些
 VERIFIER_STATES_KEPT = 300
 # 节点开始的固定提示：一个节点只插一次、全文进入模型的上下文，所以限制它的大小
 MAX_FIXED_NOTE_CHARS = 12000
@@ -773,9 +773,9 @@ class CrowdMemoryPlugin(Plugin):
     # ---- the outcome: flush, translate, seal ----
 
     async def _on_outcome(self, event: Event) -> None:
-        if self._verifier(event.session_id) is not None:
-            # a verifier's Runtime session carries no outcome: it is forgotten here and the Runtime seals it once idle
-            self._forget(event.session_id)
+        reviewer = self.sessions.get(event.session_id)
+        if reviewer is not None and reviewer.reviewer:
+            await self._seal_reviewer(event, reviewer)
             return
         session = self._worker(event.session_id)
         if session is None:
@@ -808,12 +808,45 @@ class CrowdMemoryPlugin(Plugin):
             state.verdict = node
             await self._finish(state, session, *self._sealing(state))
 
+    async def _seal_reviewer(self, event: Event, state: RecallSession) -> None:
+        """Seal a node verifier's Runtime session with its own outcome: a check that ran into no pit met its goal,
+        one that ran into any was blocked. Left to the Runtime alone, such a session is sealed as interrupted hours
+        later, and the center's online ledger then counts every card it was shown as a failure."""
+        kind = str(event.data.get("kind") or "")
+        if kind == "paused":
+            return
+        session = self._ctx.services.find_session(event.session_id)
+        if session is None:
+            self._forget(event.session_id)
+            return
+        async with state.lock:
+            if state.ended:
+                return
+            pits = state.counts["reviewer_pits"]
+            if kind == "completed":
+                self.totals["verifier_with_pits" if pits else "verifier_without_pits"] += 1
+                await self._finish(
+                    state, session, "block" if pits else "complete", f"verifier:pits={pits}"
+                )
+            else:
+                # stopped or failed for a reason of its own: it says about the goal what a worker's own exit would
+                await self._finish(
+                    state,
+                    session,
+                    *self._exit_sealing(kind, str(event.data.get("stop_reason") or "")),
+                )
+        self._forget(event.session_id)
+
     def _sealing(self, state: RecallSession) -> tuple[str | None, str]:
         """The goal signal and the reason to seal a session with: the node's verdict when it has one."""
         if state.verdict is not None:
             self.totals[f"verdict_{state.verdict}"] += 1
             return NODE_OPERATIONS.get(state.verdict), f"node:{state.verdict}"[:64]
-        kind, reason = state.outcome or ("", "")
+        return self._exit_sealing(*state.outcome or ("", ""))
+
+    @staticmethod
+    def _exit_sealing(kind: str, reason: str) -> tuple[str | None, str]:
+        """The goal signal of a session that stopped on its own, and the reason to seal it with."""
         return goal_operation(kind, reason), f"{kind}:{reason}"[:64]
 
     def _await_verdict(self, state: RecallSession, session: Any) -> None:
@@ -910,10 +943,24 @@ class CrowdMemoryPlugin(Plugin):
         if observation is None:
             return {}
         if state.reviewer:
-            # a node's verifier re-runs the node's commands in the same environment, so it opens with the same cards;
-            # what it observes is a check that did not pass, not a pit: nothing is reported and no note is taken
+            # A node's verifier re-runs the node's commands in the same environment, so it opens with the same cards;
+            # what it observes is a check that did not pass, not a pit to recall a card for or to take a note of.
+            # Its real failures are still kept: they decide the session's own outcome (see _seal_reviewer), and once
+            # its Runtime session exists they are reported without asking for a card, so that the Runtime keeps their
+            # signatures — the center reads from them whether the pit a card it was shown is about occurred all the same.
             async with state.lock:
-                return await self._open_node(state, session) or {}
+                start = await self._open_node(state, session)
+                if not observation.ok and not is_probe(observation.command, observation.exit_code):
+                    state.note_pit(observation)
+                    if state.handle is not None:
+                        await self._event(
+                            state,
+                            session,
+                            "tool.result",
+                            observation.payload(state.root),
+                            f"tool:{observation.call_ref}",
+                        )
+                return start or {}
         async with state.lock:
             # the node's opening (the fixed note, then the cards) comes before anything is reported: the Runtime pushes
             # at a session's start only while no failure is waiting for it

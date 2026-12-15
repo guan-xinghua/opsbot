@@ -44,6 +44,8 @@ HOOKED_KEPT = 64
 HOOKED_CALLS_KEPT = 1000
 # 留到会话结束才上报的失败（只读命令、agent 自己打印的退出码）最多留这么多条
 HELD_KEPT = 200
+# 复核会话踩过的坑最多留这么多条：结局只看条数，留着的给状态页看
+REVIEWER_FAILURES_KEPT = 200
 MAX_NOTES = 50
 
 RECALL_SOURCE = "crowdmemory"
@@ -199,8 +201,10 @@ class RecallSession:
     start_asked: bool = False
     # 已经为这个 Runtime 会话插过节点开始的固定提示
     note_given: bool = False
-    # 这是复核一个节点的会话：只拿节点开始的卡，失败不上报、不代写笔记、不等结局
+    # 这是复核一个节点的会话：只拿节点开始的卡，失败不上报、不代写笔记、不等节点的结局；它自己的结局按踩没踩坑算
     reviewer: bool = False
+    # 复核会话里踩过的坑（真实失败的命令）：一次都没有，这个会话自己的目标才算达成
+    reviewer_failures: list[ToolObservation] = field(default_factory=list)
     # 已经为哪些失败要过卡片：同一次失败在轮次结尾不再要第二遍（Runtime 那边同样只推一次）
     asked: set[str] = field(default_factory=set)
     # opencode 内的钩子已经上报过的失败：(工具名, 命令) → 上报的时刻。内核随后发来的同一次调用不再上报
@@ -232,6 +236,12 @@ class RecallSession:
         """Add a tool result to the window and to the recent list."""
         self.window.append(observation)
         self._remember(observation)
+
+    def note_pit(self, observation: ToolObservation) -> None:
+        """Remember a real failure a reviewer session ran into; the list stays bounded, the count of pits is what counts."""
+        if len(self.reviewer_failures) < REVIEWER_FAILURES_KEPT:
+            self.reviewer_failures.append(observation)
+        self.counts["reviewer_pits"] += 1
 
     def _remember(self, observation: ToolObservation) -> None:
         """Count a tool result and list it among the recent ones."""

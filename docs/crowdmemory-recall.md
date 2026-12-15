@@ -61,7 +61,7 @@ crowdmemory 插件 ──note（worker 修好的坑）──▶ Runtime（本机
 
 几个容易踩的形状：`iteration_boundary` 事件的 `Event.iteration` 恒为 0，真实轮次在 `data["iteration"]`；`SUBAGENT_*` 事件的 `iteration` 也恒为 0，归属按最近的 `TOOL_CALL` 所在轮次算；内核主会话的 `tool_use` / `tool_result` / `tool_call` 用的是 opencode 的 part id，而钩子和子代理消息流里的 `tool_use_id` 用的是 call id——后者两边一致，前者对不上。
 
-跟踪“做开发工作”的会话：普通会话（`session.config.role` 为 `worker` 或空）和 graph 工作流的执行节点（`executor`）。graph 的复核节点（`verifier`）、reviewer、handoff 等辅助会话不进记忆——复核里的失败是“检查没过”，不是要记住的坑，召回也不该影响它的判定。唯一的例外是复核会话也收节点开始的卡（下一节）。Runtime 会话在第一次需要投递时才创建（`session.start`），全程没有失败的干净会话在 Runtime 侧不留痕迹。
+跟踪“做开发工作”的会话：普通会话（`session.config.role` 为 `worker` 或空）和 graph 工作流的执行节点（`executor`）。graph 的复核节点（`verifier`）、reviewer、handoff 等辅助会话不进记忆——复核里的失败是“检查没过”，不是要记住的坑，召回也不该影响它的判定。唯一的例外是复核会话：它收节点开始的卡，结局按自己踩没踩坑报（下一节）。Runtime 会话在第一次需要投递时才创建（`session.start`），全程没有失败的干净会话在 Runtime 侧不留痕迹。
 
 `session.start` 声明 `session_binding, tool_capture, subagent_capture, goal_events`；`step_injection` 只在 `inject: true` 时声明——对照组因此不消耗推送预算，这一语义由协议自身保证（FR-31）。
 
@@ -111,7 +111,7 @@ shell 的退出码是 0，运行时不会把它标成失败，而那条命令其
 
 这一路推的是“动手之前就该知道”的卡：环境配方、工具约束、规范。它们没有报错签名可挂，失败之后再推已经晚了。Runtime 侧要把 `session_start` 推送策略配成“必须命中符号”（`require: [code_symbol]`），否则它会把得分最高的前三张推给每一个节点——那是 profile 的默认值。
 
-**复核会话也收节点开始的卡，只收这一路。** 复核一个节点的会话，名字是 `graph:verify:` 加节点名（子图里是 `graph:verify:kernel-impl:branch-1-run-20pct`；`node=<节点>/verify` 是它事件的上下文，不是会话名），拆出的标签和执行者的一样；只读一遍结论的兜底会话 `graph:verdict-fallback` 不算节点，也不接。打开 `node_start_push` 后，它的第一次钩子回调同样要一次卡，开头一句换成给复核的说法：这些是这个节点上环境、工具、规范方面的做法，独立重跑时同样适用，但不能代替对执行者产物的核对。其余照旧：它看到的失败不上报、不代写笔记、不等节点结论、不报结局，会话结束时插件丢掉它的状态（Runtime 那边由空闲清扫封存）。原因：复核会独立重跑节点的命令，不先做环境那一步就会测错对象——XLogY 运行 `be13989bbe4f` 里有两个复核的重跑落在了 CANN 内置算子上，而执行者自己的运行是对的。推给复核的次数记在 `node_start_pushed_to_verifier`。
+**复核会话也收节点开始的卡，只收这一路。** 复核一个节点的会话，名字是 `graph:verify:` 加节点名（子图里是 `graph:verify:kernel-impl:branch-1-run-20pct`；`node=<节点>/verify` 是它事件的上下文，不是会话名），拆出的标签和执行者的一样；只读一遍结论的兜底会话 `graph:verdict-fallback` 不算节点，也不接。打开 `node_start_push` 后，它的第一次钩子回调同样要一次卡，开头一句换成给复核的说法：这些是这个节点上环境、工具、规范方面的做法，独立重跑时同样适用，但不能代替对执行者产物的核对。其余照旧：它看到的失败不代写笔记、不等节点的结论，也不为它要卡片；真实失败会报给 Runtime（`tool.result`，在节点开过、Runtime 会话已建立之后才报），Runtime 留下签名，中心据此判断这张卡的坑在复核会话里有没有照样出现。**它自己的结局按它踩没踩坑算**：会话正常结束时，一次真实失败都没有就报 `goal.changed {operation: "complete"}`，出现过就报 `block`，然后 `session.end`（原因写成 `verifier:pits=<次数>`）；判定用和执行者一样的规则，只读命令、agent 自己打印的状态、巡检式的查找不算，被超时杀掉的算。因为别的原因停下（被停、出错）时，按它自己的停法封存，和执行者的兜底一样。在这之前复核会话不报结局，Runtime 等它空闲 6 小时后按“被打断”清扫，中心的线上账就把推给复核的每一张卡都记成一次失败（XLogY 运行 `106788a39f42` 里 45% 的曝光来自复核会话）。计数 `verifier_without_pits`、`verifier_with_pits`。原因：复核会独立重跑节点的命令，不先做环境那一步就会测错对象——XLogY 运行 `be13989bbe4f` 里有两个复核的重跑落在了 CANN 内置算子上，而执行者自己的运行是对的。推给复核的次数记在 `node_start_pushed_to_verifier`。
 
 **固定提示（`node_start_notes_file`）：机器上的固定信息，不经过记忆服务。** 填一个文本文件的路径，graph 工作流每个节点（执行者和复核）的第一次钩子回调就把它固定插入一次，排在节点开始的卡片前面、和卡片合成一条注入；没有卡片时单独成一条。它不向记忆服务要、不会被试验扣留、不占卡片的数量和字数名额，所以适合放“每次都必须在”的事实，例如工作流点名的技能在哪些目录。经验仍然走卡片：卡片能被度量、被升档或停用，固定提示不能。起因：工作流点名 16 个技能却不给路径，XLogY 运行 `be13989bbe4f` 里 agent 全盘找了 1,491 次，还读到了别人目录下的副本。文件读不到、是空的或超过 12,000 字符时，这个节点的会话不插入，会话视图里记一条 `notes_file_unreadable`，设置页的“测试连接”也会报出来；`inject: false` 时不插入。计数 `node_start_notes_injected`、`fixed_note_failed`。
 

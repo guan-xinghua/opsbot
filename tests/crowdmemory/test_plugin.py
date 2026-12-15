@@ -1005,31 +1005,92 @@ def _node_verifier(node: str) -> Worker:
     return verifier
 
 
-async def test_a_node_s_verifier_opens_with_the_node_cards_and_reports_nothing(
+async def test_a_node_s_verifier_opens_with_the_node_cards_and_asks_for_no_more(
     runtime: FakeRuntime,
 ) -> None:
     # A verifier re-runs the node's commands itself: without the node's environment cards it tests the CANN
     # built-in operator while the executor tested the generated one.
     runtime.answer("step.before", recall(OPENING_CARD))
     verifier = _node_verifier("kernel-impl:branch-1-run-20pct")
-    plugin, bus = wire_plugin(runtime, verifier, node_start_push=True)
+    plugin, _ = wire_plugin(runtime, verifier, node_start_push=True)
 
     first = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
-    failed_rerun = await plugin.after_tool(dict(HOOK_CALL))
-    await outcome(bus, verifier, "completed", "checked")
+    failed_rerun = await plugin.after_tool(dict(HOOK_CALL, call_id="call_2"))
+    await unload(plugin)
 
     assert first == {
         "inject": {"text": reviewer_node_start_recall(OPENING_CARD), "record_refs": [CARD_REF]}
     }
-    # the check's own failure is "the node did not pass", not a pit: it is neither reported nor noted
+    # the check's own failure is "the node did not pass": it is reported for its signature and recalls nothing
     assert failed_rerun == {}
-    assert runtime.kinds() == ["session.start", "step.before"]
+    assert runtime.kinds() == ["session.start", "step.before", "tool.result"]
     assert runtime.sent("step.before")[0]["payload"]["query_text"] == "`kernel-impl` `run-20pct`"
     assert "note_tool" not in runtime.sent("session.start")[0]["payload"]["capabilities"]
     assert plugin.totals["node_start_pushed_to_verifier"] == 1
-    # a verifier has no outcome to wait for: its state is dropped when the session stops
-    assert "verify" not in plugin.sessions
+
+
+@pytest.mark.parametrize(
+    ("command", "error", "operation"),
+    [
+        ("make", FAILED_BUILD, "block"),
+        ("ls build/test_tiling_gtest", MISSING_TEST, "complete"),
+    ],
+    ids=["a_command_that_failed", "a_command_that_only_looks"],
+)
+async def test_a_node_s_verifier_is_sealed_by_its_own_pits(
+    runtime: FakeRuntime, command: str, error: str, operation: str
+) -> None:
+    # A verifier is a session of its own in the online ledger. Left to the Runtime, it is sealed as interrupted
+    # hours after it stopped and every card it was shown reads as a failure; sealed by whether its own commands
+    # ran into a pit, it says whether the cards kept it out of trouble.
+    runtime.answer("step.before", recall(OPENING_CARD))
+    verifier = _node_verifier("kernel-impl:branch-1-run-20pct")
+    plugin, bus = wire_plugin(runtime, verifier, node_start_push=True)
+
+    await plugin.after_tool(_hook_success("call_0", tool="bash", args={"command": "ls"}))
+    failed = dict(HOOK_CALL, call_id="call_f", args={"command": command}, output=error + "\n")
+    assert await plugin.after_tool(failed) == {}
+    await outcome(bus, verifier, "completed", "evaluator_complete")
     await unload(plugin)
+
+    pits = int(operation == "block")
+    assert runtime.kinds() == [
+        "session.start",
+        "step.before",
+        *(["tool.result"] if pits else []),
+        "goal.changed",
+        "session.end",
+    ]
+    assert runtime.sent("goal.changed")[0]["payload"] == {
+        "session_handle": "ash_1",
+        "operation": operation,
+    }
+    assert runtime.sent("session.end")[0]["payload"] == {
+        "session_handle": "ash_1",
+        "reason": f"verifier:pits={pits}",
+    }
+    assert plugin.totals["verifier_with_pits" if pits else "verifier_without_pits"] == 1
+    assert "verify" not in plugin.sessions
+
+
+async def test_a_node_s_verifier_stopped_for_another_reason_is_sealed_as_it_stopped(
+    runtime: FakeRuntime,
+) -> None:
+    runtime.answer("step.before", recall(OPENING_CARD))
+    verifier = _node_verifier("kernel-impl:branch-1-run-20pct")
+    plugin, bus = wire_plugin(runtime, verifier, node_start_push=True)
+
+    await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    await plugin.after_tool(dict(HOOK_CALL))
+    await outcome(bus, verifier, "stopped", "user_pause")
+    await unload(plugin)
+
+    assert runtime.kinds() == ["session.start", "step.before", "tool.result", "session.end"]
+    assert runtime.sent("session.end")[0]["payload"] == {
+        "session_handle": "ash_1",
+        "reason": "stopped:user_pause",
+    }
+    assert "verify" not in plugin.sessions
 
 
 async def test_a_verifier_is_left_alone_unless_the_node_push_is_on_and_its_session_names_a_node(

@@ -32,7 +32,7 @@ const PLACING_TRIES = 5
 // 工具输入里每个文本字段最多带这么多字符：够看出改了什么，不至于把整份文件塞进请求
 const ARG_CHARS = 8000
 const OUTPUT_CHARS = 8000
-const TRACKED_TOOLS = new Set(["bash", "edit", "write", "multiedit", "applypatch", "apply_patch", "notebookedit"])
+const TRACKED_TOOLS = new Set(["bash", "shell", "edit", "write", "multiedit", "applypatch", "apply_patch", "notebookedit"])
 
 type Message = { info?: { id?: string; sessionID?: string; role?: string }; parts?: any[] }
 

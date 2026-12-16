@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from workflow_controller.plugins.crowdmemory.tools import (
+    DOER_TOOLS,
     OUTPUT_FAILURE_EXIT,
     TOOL_TIMEOUT_EXIT,
     ToolObservation,
@@ -100,6 +101,83 @@ def test_normalized_stream_pairs_calls_with_results_and_trusts_is_error() -> Non
     ]
     assert (observations[0].command, observations[1].path) == ("make", "a.cpp")
     assert observations[1].error_tail == "Could not find oldString"
+
+
+def test_opencode_2_names_the_shell_tool_shell() -> None:
+    failed = from_hook_call(
+        {
+            "call_id": "c1",
+            "tool": "shell",
+            "args": {"command": "python3 gen.py"},
+            "exit": 1,
+            "output": "ValueError: unsupported format character '/' (0x2f) at index 10",
+        },
+        iteration=1,
+    )
+    (seen,) = from_normalized_messages(
+        [
+            {
+                "type": "tool_use",
+                "name": "shell",
+                "id": "c2",
+                "input": {"command": "python3 gen.py"},
+            },
+            {"type": "tool_result", "tool_use_id": "c2", "content": "written", "is_error": False},
+        ],
+        source="subagent:developer",
+        iteration=2,
+        agent_key="ses_12345678",
+    )
+    assert (failed.tool, failed.ok, failed.command) == ("shell", False, "python3 gen.py")
+    assert "unsupported format character" in failed.error_tail
+    assert (seen.tool, seen.ok, seen.command) == ("shell", True, "python3 gen.py")
+    assert "shell" in DOER_TOOLS
+
+
+def test_a_python_traceback_is_a_failure_even_without_an_exit_status() -> None:
+    """没装钩子的 opencode 2.0 不带退出码：python 命令输出里的 Traceback 就是失败的定论。"""
+    traceback = (
+        "Traceback (most recent call last):\n"
+        '  File "gen.py", line 5, in <module>\n'
+        "ValueError: unsupported format character '/' (0x2f) at index 10\n"
+    )
+    (failed, fixed, noisy) = from_normalized_messages(
+        [
+            {
+                "type": "tool_use",
+                "name": "shell",
+                "id": "c1",
+                "input": {"command": "python3 gen.py"},
+            },
+            {"type": "tool_result", "tool_use_id": "c1", "content": traceback, "is_error": False},
+            {
+                "type": "tool_use",
+                "name": "shell",
+                "id": "c2",
+                "input": {"command": "python3 gen.py"},
+            },
+            {"type": "tool_result", "tool_use_id": "c2", "content": "ok", "is_error": False},
+            {
+                "type": "tool_use",
+                "name": "shell",
+                "id": "c3",
+                "input": {"command": "grep -c Error log"},
+            },
+            {"type": "tool_result", "tool_use_id": "c3", "content": "Error: x", "is_error": False},
+        ],
+        source="subagent:developer",
+        iteration=1,
+        agent_key="ses_12345678",
+    )
+    assert [(item.ok, item.exit_code, item.error_tail) for item in (failed, fixed)] == [
+        (
+            False,
+            OUTPUT_FAILURE_EXIT,
+            "ValueError: unsupported format character '/' (0x2f) at index 10",
+        ),
+        (True, None, None),
+    ]
+    assert noisy.ok  # 不是 python 命令：输出里带 Error 字样不算
 
 
 def test_only_failures_and_successes_that_name_what_they_did_are_forwarded() -> None:

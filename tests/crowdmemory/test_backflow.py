@@ -154,6 +154,7 @@ class Store:
                 record_ref TEXT, title TEXT, summary TEXT, type TEXT, origin_session_ref TEXT, created_at TEXT, topic_key TEXT,
                 content_json TEXT
             );
+            CREATE TABLE memory_signature (signature TEXT, record_ref TEXT);
             """
         )
         self.handles: dict[str, str] = {}
@@ -195,6 +196,12 @@ class Store:
         self.db.execute(
             "INSERT INTO evidence_events (session_handle, kind, event_json, created_at) VALUES (?, 'result', ?, ?)",
             (self.handles[sid], json.dumps(event), at),
+        )
+
+    def owns(self, record: str, *signatures: str) -> None:
+        """The failures a record the Runtime keeps here answers."""
+        self.db.executemany(
+            "INSERT INTO memory_signature VALUES (?, ?)", [(item, record) for item in signatures]
         )
 
     def note(self, sid: str, record: str, title: str, at: str) -> None:
@@ -552,6 +559,27 @@ def test_the_pit_that_brought_a_card_in_counts_for_it(world) -> None:
         ("pit_without", "positive"),
         ("recall", "positive"),
     ]
+
+
+def test_a_note_the_runtime_showed_in_place_of_a_card_is_judged_like_one(world) -> None:
+    """本机笔记不在卡库里：运行时把它当卡下发时，标题和它对应的故障取自运行时本机库。"""
+    console, store, disk = world
+    console.session("e1", "gen-post")
+    store.session("e1")
+    store.note(
+        "e0", "lr_note", "ValueError: unsupported format character → 已修复", "2026-12-15T07:00:00Z"
+    )
+    store.owns("lr_note", SIG)
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.expose("e1", "lr_note", "pushed", "2026-12-15T08:10:01Z", trigger="after_failure")
+    store.result("e1", "2026-12-15T08:10:04Z", ok=True)
+    view = disk.read(console, store)
+    (card,) = view["cards"]
+    assert card["record_ref"] == "lr_note" and card["memory_id"] is None
+    assert card["title"] == "ValueError: unsupported format character → 已修复"
+    assert card["benefit"] == "positive"
+    # the pit came before the note did, as with any after-failure recall: it is what the session met without it
+    assert card["pits"] == {"pushed": [0, 0], "withheld": [1, 1]}
 
 
 def test_a_recall_after_which_the_same_error_comes_straight_back_did_not_help(world) -> None:

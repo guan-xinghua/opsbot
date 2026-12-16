@@ -31,6 +31,7 @@ from typing import Any
 from .tools import (
     COMMAND_CHARS,
     OUTPUT_FAILURE_EXIT,
+    SHELL_TOOLS,
     TOOL_TIMEOUT_EXIT,
     WRITE_TOOLS,
     ToolObservation,
@@ -445,7 +446,7 @@ class NoteTaker:
                     pit.writes.append(observation)
                     del pit.writes[:-MAX_EDITS]
             return None
-        if observation.tool != "bash" or not observation.command:
+        if observation.tool not in SHELL_TOOLS or not observation.command:
             return None
         key = step_key(observation.command)
         if not observation.ok:

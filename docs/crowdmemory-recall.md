@@ -83,6 +83,7 @@ shell 的退出码是 0，运行时不会把它标成失败，而那条命令其
 **被 shell 工具超时杀掉的命令也算失败**（2026-12-11 加）。opencode 的 bash 工具到时间会杀掉命令，在输出末尾的 `<shell_metadata>` 块里写一句 `shell tool terminated command after exceeding timeout …`，报的退出码却不是整数——不认这句话，钩子就把这次调用当成成功。常见的是 `nohup … > log 2>&1 & echo "PID=$!"` 起后台任务（工具等着后台进程占着的管道，等满两分钟）和 `find / …` 全盘搜。三个历史存档里有 95 条这样的命令，原先全是“成功”；XLogY run 4 跑到 07:50 UTC 有 13 条。现在它记成退出码 124，报错行取那句说明；这种失败不按探针处理，哪怕命令本身只是查看（查得太久就是坑）。
 
 **退出码是 0、输出里却有失败的定论，也算失败**（2026-12-15 加，退出码记 125）。只认命令自己跑出来的，每类都要求命令里带着会打印它的程序：工作流检查器的结论行 `GATE: FAIL`（命令里有 `parse_result.py`；XLogY run 5 的 `blackbox-run-l1` 里检查器接在管道后面，退出码一直是 0）；CANN 运行时接口的报错 `Runtime API Call … Failed: ACL_ERROR_…`（命令里有 TTK 或 python；TTK 把 `rtSetDevice` 的 `ACL_ERROR_RT_INVALID_DEVICEID` 打出来之后照样退出 0）；TTK 里永远不会是预期结果的两种结局 `GOLDEN_FAILURE`、`INPUT_GEN_FAILURE`。精度不符合（`FAIL`）不在内：负向用例本来就该红，和真失败打印的是同一行。报错行取认出来的那一行，`cat` 一份旧记录、`grep` 日志翻出来的不算。按这条规则回看 run 5：6,649 条退出码为 0 的命令里有 27 条（检查器结论 18、`INPUT_GEN_FAILURE` 7、设备号报错 2），都出在当时失败的节点上。测到内置算子（`source=builtin`）不在内：TTK 把它写进日志文件，命令的输出里没有。
+**python 命令输出里的 Traceback 也算失败**（2026-12-16 加，退出码记 125）。命令里带 `python`、输出里有 `Traceback (most recent call last):` 且最后一行是异常名（`ValueError: …`、`KeyError: …`）时，记为失败，签名取这一行。退出码拿不到时（没装钩子的 opencode 2.0，见第 11 节）靠它认出 python 脚本的失败；不是 python 命令时，输出里带 `Error` 字样不算。
 
 ### 子代理的工具结果
 
@@ -341,6 +342,7 @@ npu_arch: {file: npu-arch.json, path: [npu_arch, arch]}  # 标量：跑测试的
 
 - **卡片有一半的概率不推送，这是 Runtime 的设计**。`trust == "trial"` 的记录处于在线试验中：每个（卡片、任务、触发点）以中心声明的比率（默认 0.5）被扣留，“never shown, logged with the same trigger and score”，Runtime 记一张 `withheld` 回执，中心据此比较推送组与扣留组的成功率（FR-42 ①）。当前卡库 36 张全是 trial，所以同一个失败在一个会话里命中、在另一个会话里被扣留是正常现象；卡级对照由 Runtime 自己完成，`inject: false` 是会话级的另一层对照。想让卡片必推，要中心在记录的 gate 里声明 `withhold_rate: 0` 或把信任档升出 trial，Runtime 侧没有开关。
 - **轮次结尾的召回需要还有下一轮**。graph 工作流的 agent 节点默认只跑一轮（`max_iterations=1`、评估器 always_complete），循环引擎会拒绝最后一轮上的 block，召回文本到不了 worker；插件在这种会话里不去向 Runtime 要卡片（否则 Runtime 会记下一次并没有发生的推送），只在“召回”tab 留一条 `no_next_iteration`。步级召回不受这个限制——它不占轮次。
+- **opencode 2.0 上装不了钩子，退出码也读不到**（2026-12-16 在本机 opencode 2.0.24 上实测）。2.0 要求插件路径是一个目录，随包的 `opencode_recall.ts` 是单个文件，日志报 `configured plugin path must be a directory`，插件接口也换成了导出带 `id` 和 `effect` 的定义；内核的 opencode 驱动在 2.0 上也没把退出码带进事件（`metadata` 多套了一层），`TOOL_CALL.is_error` 恒为 false。所以在 2.0 上没有步级召回，执行节点一轮就结束时也没有失败后的召回；能用的只有两轮之间的召回（会话要多于一轮，比如运行配置 `evaluator: feedback`）和 python Traceback 这条识别规则。把钩子移植到 2.0 的插件接口、让内核驱动读 2.0 的退出码，是另外两件事。2.0 里执行命令的工具叫 `shell` 而不是 `bash`，插件、钩子和回流读数两种名字都认。
 - **步级召回只对 opencode，且要每个运行目录各自装钩子**。它用的是 opencode 的插件钩子（`tool.execute.after`、`experimental.chat.messages.transform`、`experimental.session.compacting`、`event`）。本机 opencode 1.19.4 上实测通过；服务器上的工作流用的是 1.19.5，同一版本线，但还没在真实工作流里跑过。正式做法是让内核通用地加载插件自带的钩子文件（文件溯源的钩子就是内核这样加载的，只是入口目前写死给了它），那需要改 axcor。
 - **节点开始的推送晚于第一条 prompt，且靠约定匹配**。内核有同步的 `prompt_prefix(config)` 钩子，能在第一条 prompt 发出之前给 executor 加内容，但它的返回值会经循环模板被 HTML 转义（下面一条），而这条路没有 `Markup` 那样的绕法，卡片里的命令会被改写；所以节点开始的卡走钩子那条路，在节点的第一条工具调用之后才到。匹配靠的是约定（卡片用反引号列节点、插件把节点名拆成标签放进反引号）和 Runtime 的符号命中，不是结构化字段：Runtime 的 `session-default` profile 不启用阶段（`phase_source: none`），笔记的传输格式也不带节点或符号字段。拿节点原始的任务文本做查询不行——词面匹配是相对分，分不开相关与否（对着一次真实运行的 54 个节点试过：加阈值后几乎全被滤掉，不加阈值每个节点都推前三张）。节点开始的推送算一次注入（会话默认 5 次），推几张卡由 Runtime 侧 `session_start` 的 `max_items` 和 `max_chars` 决定；节点标签并列的卡之间没有优先级，同一个节点列了多于 `max_items` 张卡时多出的会被截掉，所以每张卡的适用节点要按需列。现有卡库 36 张都没有列节点，开启前要先有带节点标签的卡。
 - **代写笔记只认“同一条命令重跑通过”**。修法如果是换一条命令跑（比如前面加环境变量），Runtime 的 L2 不会通过，这样的坑成不了修法卡——它们现在由节点收尾的总结写成建议卡（第 7 节）。靠命令修好的坑（装个包、生成个文件）能成卡，但期间的命令会被全部列进修法，可能混进无关的命令，偶发的失败重跑即过也会被写成一条卡（第 7 节）。笔记是机械的，读起来是“报错行 → 已修复”加改动、期间执行的命令与重跑命令；让模型润色叙述是后续工作。
@@ -372,6 +374,7 @@ npu_arch: {file: npu-arch.json, path: [npu_arch, arch]}  # 标量：跑测试的
 - 卡片到达会话的时刻分两段：之前遇到的坑记为“未下发时出现对应故障”，对卡片有利——命令失败后靠召回才送进去的卡片，招来它的那个坑就是这样；之后（下发 5 秒以外）才开始的坑才算在卡片头上。命中靠的是通用签名时，这次召回不算对题。
 - 一次节点失败只算卡片自己的坑，同时被扣留的其它卡不牵连；坑如果已解决、节点是因别的原因失败，代价只算坑本身的时间。
 - 只读命令（`ls`、`grep` 这类）失败不开坑、成功也不关坑；被工具超时终止的命令算坑。
+- 被下发或扣留的记录不一定在卡库里：运行时也会下发本机笔记（记录号 `lr_…`，还没进入 Release）。这样的记录按运行时本机库里的标题和签名（`records`、`memory_signature`）判，规则与卡片相同。
 
 **“本次运行中的效果”里还能看到两样**（都没有时才写“暂无法判定效果”）：
 

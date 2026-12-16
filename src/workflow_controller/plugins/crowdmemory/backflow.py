@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .notes import is_probe
+from .tools import SHELL_TOOLS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -175,7 +176,7 @@ def read_calls(db: sqlite3.Connection, run_id: str) -> dict[str, list[tuple[str,
     ):
         entry = json.loads(data)
         if kind == "tool_use":
-            if entry.get("name") == "bash":
+            if entry.get("name") in SHELL_TOOLS:
                 command = " ".join(str((entry.get("input") or {}).get("command") or "").split())[
                     :COMMAND_CHARS
                 ]
@@ -379,6 +380,27 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
                 "trigger": trigger,
             }
         )
+    # a record the Runtime keeps only here (a note some session took, not yet a card of the Release) that it
+    # showed or held: its title and the failures it answers, as the Release would give them for a card
+    local_cards: dict[str, dict[str, Any]] = {}
+    for record in sorted({item["record_ref"] for item in exposures}):
+        if record.startswith("rr_"):
+            continue
+        row = db.execute(
+            "SELECT title, summary FROM records WHERE record_ref = ?", (record,)
+        ).fetchone()
+        if row is not None:
+            local_cards[record] = {
+                "title": row[0] or record,
+                "summary": row[1] or "",
+                "signatures": [
+                    hit[0]
+                    for hit in db.execute(
+                        "SELECT signature FROM memory_signature WHERE record_ref = ?",
+                        (record,),
+                    )
+                ],
+            }
     results: dict[str, list[tuple[float | None, Mapping[str, Any]]]] = defaultdict(list)
     for handle, payload, created in db.execute(
         "SELECT session_handle, event_json, created_at FROM evidence_events WHERE kind = 'result' "
@@ -415,6 +437,7 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
     notes_of_run.sort(key=lambda item: item["at"] or 0)
     return {
         "exposures": sorted(exposures, key=lambda item: item["at"] or 0),
+        "local_cards": local_cards,
         "pits": pits,
         "notes": notes_of_run,
         "handles": handles,
@@ -1101,6 +1124,7 @@ def build(
     calls = {sid: items for sid, items in memory.get("calls", {}).items() if sid in sessions}
     library = release.cards if release else {}
     shared = release.shared if release else set()
+    local_cards = memory.get("local_cards") or {}  # what the Runtime showed from its own records
 
     # the notes the run's sessions took, and where each stands on its way into the library
     notes = []
@@ -1178,12 +1202,13 @@ def build(
     for record_ref, card in cards.items():
         memory_id = record_ref[len("rr_") :] if record_ref.startswith("rr_") else None
         released = library.get(memory_id) if memory_id else None
+        known = released or local_cards.get(record_ref) or {}
         card["memory_id"] = memory_id
-        card["title"] = (released or {}).get("title") or record_ref
-        card["summary"] = (released or {}).get("summary") or ""
+        card["title"] = known.get("title") or record_ref
+        card["summary"] = known.get("summary") or ""
         card["body"] = (released or {}).get("body") or {}
         card["ledger"] = ((released or {}).get("trial") or {}).get("outcome")
-        card["signatures"] = (released or {}).get("signatures") or []
+        card["signatures"] = known.get("signatures") or []
         origin = written.get(record_ref)
         card["origin"] = (
             {"kind": "this_run", "node": origin["node"], "at": origin["at"]} if origin else None

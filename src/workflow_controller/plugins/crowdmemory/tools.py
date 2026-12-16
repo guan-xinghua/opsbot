@@ -28,8 +28,17 @@ TOOL_NAME_CHARS = 128
 # 一处编辑的新旧文本各留这么多字符：够看出改了什么，不至于把整份文件塞进笔记
 EDIT_CHARS = 4000
 
+# 执行命令的工具：opencode 1.19 里叫 bash，2.0 里叫 shell；命令的失败、被掩盖的退出码都只对它们判
+SHELL_TOOLS = frozenset({"bash", "shell"})
 # 动手类工具：它们的一次成功说明一次失败已经被消化
-DOER_TOOLS = frozenset({"bash", "edit", "write"})
+DOER_TOOLS = SHELL_TOOLS | frozenset({"edit", "write"})
+
+
+def is_shell(tool: str) -> bool:
+    """Whether a tool call runs a shell command."""
+    return tool.lower() in SHELL_TOOLS
+
+
 # 写文件的工具：只有它们的结果才带 path——Runtime 把“成功且带 path”记作一次文件写入
 WRITE_TOOLS = frozenset({"edit", "write", "multiedit", "notebookedit"})
 
@@ -58,6 +67,10 @@ def tool_killed(output: Any) -> bool:
 # 和真失败打印的是同一行。报错行取认出来的那一行，去掉用例名和耗时，同一个坑才是同一个签名。
 OUTPUT_FAILURE_EXIT = 125
 _GATE_LINE = "check failed: GATE: FAIL"
+# python 的异常：输出以 Traceback 起头，最后一行是异常名（ValueError: …、KeyError: …）。退出码拿不到时（没装钩子的 opencode 2.0）靠它认
+PYTHON = re.compile(r"\bpython[0-9.]*\b")
+PYTHON_TRACEBACK = re.compile(r"^Traceback \(most recent call last\):")
+PYTHON_EXCEPTION = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception|Interrupt|Exit)\b.*$")
 _OUTPUT_FAILURES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (re.compile(r"parse_result\.py"), re.compile(r"^\s*(GATE: FAIL)\s*$")),
     (
@@ -79,6 +92,10 @@ def output_failure(command: str | None, output: Any) -> str | None:
     if not command or not isinstance(output, str):
         return None
     lines = output.splitlines()
+    if PYTHON.search(command) and any(map(PYTHON_TRACEBACK.match, lines)):
+        last = next((line for line in reversed(lines) if line.strip()), "")
+        if PYTHON_EXCEPTION.match(last):
+            return last.strip()
     for producer, stated in _OUTPUT_FAILURES:
         if not producer.search(command):
             continue
@@ -204,15 +221,15 @@ def from_tool_call(
         return None
     raw_input = tool_input if isinstance(tool_input, dict) else {}
     command, path = _command_and_path(raw_input, tool.lower())
-    if command is None and tool.lower() == "bash":
+    if command is None and is_shell(tool):
         # TOOL_USE was not seen: the driver's summary carries the command, or else a path or pattern
         command = clip(data.get("arg"), COMMAND_CHARS)
-    killed = tool.lower() == "bash" and (tool_killed(output) or tool_killed(data.get("error")))
+    killed = is_shell(tool) and (tool_killed(output) or tool_killed(data.get("error")))
     failed = data.get("is_error") is True or killed
     masked = TOOL_TIMEOUT_EXIT if killed else None if failed else masked_exit(command, output)
     stated = (
         None
-        if failed or masked is not None or tool.lower() != "bash"
+        if failed or masked is not None or not is_shell(tool)
         else output_failure(command, output)
     )
     edit_old, edit_new = _edit_texts(raw_input, tool.lower())
@@ -249,18 +266,18 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
         exit_code if isinstance(exit_code, int) and not isinstance(exit_code, bool) else None
     )
     output = body.get("output")
-    killed = tool.lower() == "bash" and tool_killed(output)
+    killed = is_shell(tool) and tool_killed(output)
     masked = (
         TOOL_TIMEOUT_EXIT
         if killed
         else masked_exit(command, output)
-        if exit_code in (None, 0) and tool.lower() == "bash"
+        if exit_code in (None, 0) and is_shell(tool)
         else None
     )
     failed = (exit_code is not None and exit_code != 0) or bool(body.get("error"))
     stated = (
         None
-        if failed or masked is not None or tool.lower() != "bash"
+        if failed or masked is not None or not is_shell(tool)
         else output_failure(command, output)
     )
     edit_old, edit_new = _edit_texts(args, tool.lower())
@@ -382,7 +399,7 @@ def from_normalized_messages(
             tool = clip(use.get("name"), TOOL_NAME_CHARS)
             if tool is None:
                 continue
-            killed = tool.lower() == "bash" and tool_killed(message.get("content"))
+            killed = is_shell(tool) and tool_killed(message.get("content"))
             failed = message.get("is_error") is True or killed
             raw_input = use.get("input") or {}
             command, path = _command_and_path(raw_input, tool.lower())
@@ -391,12 +408,12 @@ def from_normalized_messages(
                 TOOL_TIMEOUT_EXIT
                 if killed
                 else masked_exit(command, message.get("content"))
-                if not failed and tool.lower() == "bash"
+                if not failed and is_shell(tool)
                 else None
             )
             stated = (
                 None
-                if failed or masked is not None or tool.lower() != "bash"
+                if failed or masked is not None or not is_shell(tool)
                 else output_failure(command, message.get("content"))
             )
             observations.append(

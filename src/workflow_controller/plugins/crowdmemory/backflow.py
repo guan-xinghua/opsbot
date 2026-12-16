@@ -94,9 +94,7 @@ def read_run(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
             "verifier": node.endswith("/verify"),
             "attempt": None,
             "attempt_status": None,
-            "attempt_minutes": 0.0,
             "attempt_ended": None,
-            "superseded": False,
             "first_event": None,
             "last_event": None,
         }
@@ -148,20 +146,14 @@ def read_run(db: sqlite3.Connection, run_id: str) -> dict[str, Any] | None:
             # the attempt was stopped and runs again under the same number: it is open once more
             attempt["status"] = "running"
             attempt["ended"] = None
-    newest: dict[str, int] = {}  # the latest attempt each node reached
-    for node, number in attempts:
-        newest[node] = max(number, newest.get(node, 0))
     for attempt in attempts.values():
         attempt.pop("resumed")
         attempt["minutes"] = _minutes(attempt["started"], attempt["ended"])
-        attempt["superseded"] = attempt["attempt"] < newest[attempt["node"]]
         session = sessions.get(str(attempt["session_id"]))
         if session is not None:
             session["attempt"] = attempt["attempt"]
             session["attempt_status"] = attempt["status"]
-            session["attempt_minutes"] = attempt["minutes"]
             session["attempt_ended"] = attempt["ended"]
-            session["superseded"] = attempt["superseded"]
     return {
         "run_id": run_id,
         "status": row[0],
@@ -391,18 +383,24 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
             pit["signatures"] = sorted(pit["signatures"])
         pits[sid] = session_pits
     notes_of_run = []
-    for record_ref, title, summary, kind, origin_ref, created, topic in db.execute(
-        "SELECT record_ref, title, summary, type, origin_session_ref, created_at, topic_key FROM records"
+    for record_ref, title, kind, origin_ref, created, text in db.execute(
+        "SELECT record_ref, title, type, origin_session_ref, created_at, content_json FROM records"
     ):
         sid = str(origin_ref or "").split("#")[0]
         if sid in known:
+            try:
+                content = json.loads(text or "{}")
+            except ValueError:
+                content = {}
             notes_of_run.append(
                 {
                     "record_ref": record_ref,
                     "title": title or "",
-                    "summary": summary or "",
                     "kind": kind,
-                    "topic_key": topic,
+                    "content": {
+                        key: str(content.get(key) or "")
+                        for key in ("what", "why", "where", "learned")
+                    },
                     "session_id": sid,
                     "node": known[sid]["node"],
                     "at": to_epoch(created),
@@ -415,23 +413,6 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
         "notes": notes_of_run,
         "handles": handles,
     }
-
-
-def read_session_outcomes(db: sqlite3.Connection, memory: Mapping[str, Any]) -> dict[str, str]:
-    """How the Runtime sealed each of the run's sessions: complete, block, stale_recovered, …"""
-    if not memory["handles"]:
-        return {}
-    marks = ",".join("?" * len(memory["handles"]))
-    statuses = {}
-    for handle, status in db.execute(
-        f"SELECT session_handle, domain_status FROM sessions WHERE session_handle IN ({marks})",
-        tuple(memory["handles"]),
-    ):
-        statuses[memory["handles"][handle]] = str(status or "")
-    return statuses
-
-
-# ---- the Runtime's outbox and the Release ---------------------------------------------------------------
 
 
 def read_outbox(runtime_root: Path, note_refs: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -527,6 +508,20 @@ class Release:
                 ],
                 "evidence_refs": [str(ref) for ref in applicability.get("evidence_refs") or []],
                 "trial": gate.get(memory_id),
+                "body": {  # what the card says: the symptom, the cause, what to do
+                    "symptoms": [
+                        str(item.get("text") or "") for item in content.get("symptoms") or []
+                    ],
+                    "causes": [
+                        str(claim.get("text") or "")
+                        for claim in (content.get("diagnosis") or {}).get("claims") or []
+                    ],
+                    "steps": [
+                        str(claim.get("text") or "")
+                        for item in content.get("resolutions") or []
+                        for claim in item.get("claims") or []
+                    ],
+                },
             }
         owners = Counter(sig for card in self.cards.values() for sig in card["signatures"])
         self.shared = {sig for sig, count in owners.items() if count > 1}
@@ -574,8 +569,6 @@ RECUR_WINDOW = 600
 HARM_MIN = 2
 # sessions a card must have been pushed to before "they did as it says" reads as the card's doing
 CARD_FOLLOW_MIN = 2
-# the same over all such cards of a run, on both sides, before the comparison is shown as a benefit
-RUN_FOLLOW_MIN = {"pushed": 5, "withheld": 3}
 TTK_RUN = re.compile(r"-m\s+ttk\s+(?:kernel|aclnn|geir|e2e|torch)\b")
 TTK_INPUT = re.compile(r"(?:^|\s)(?:-i|--input)\s")
 TTK_KERNEL = re.compile(r"-m\s+ttk\s+kernel\b")
@@ -670,10 +663,6 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         "pushed": [0, 0],
         "withheld": [0, 0],
     }  # [sessions that did as the card says, sessions with a command to judge by]
-    first_try = {
-        "pushed": [0, 0],
-        "withheld": [0, 0],
-    }  # [executor sessions whose node passed at the first attempt, ended ones]
     cost = {"pushed": 0.0, "withheld": 0.0}  # minutes lost to the card's own pit, by arm
     reasons: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
@@ -713,15 +702,6 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         if verdict is not None:
             followed[arm][1] += 1
             followed[arm][0] += verdict == "followed"
-        if (
-            not session["verifier"]
-            and session["attempt_status"] in ("passed", "failed")
-            and not session[
-                "superseded"
-            ]  # an earlier attempt of a node that went on does not count again
-        ):
-            first_try[arm][1] += 1
-            first_try[arm][0] += session["attempt"] == 1 and session["attempt_status"] == "passed"
         if not hits:
             continue
         if arm == "pushed":
@@ -752,7 +732,6 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         )
     card["pits"] = own
     card["cost"] = {arm: round(minutes) for arm, minutes in cost.items()}
-    card["first_try"] = first_try
     card["followed"] = followed
     card["reasons"] = sorted(reasons, key=lambda reason: -(reason.get("minutes") or 0))
     card["history"] = history
@@ -791,24 +770,25 @@ def _benefit(card: Mapping[str, Any]) -> str:
 
 
 def _evidence(card: Mapping[str, Any]) -> list[str]:
-    """What there is to say about one card in this run, most telling first."""
+    """What there is to say about one card in this run, most telling first, in the words a reader of the page
+    knows (a card is delivered to the agent, or held back as the control)."""
     own, followed, cost = card["pits"], card["followed"], card["cost"]
     lines = []
-    for arm, name in (("withheld", "卡被扣留的"), ("pushed", "推了的")):
+    for arm, name in (("withheld", "未下发的"), ("pushed", "已下发的")):
         if own[arm][0]:
-            lost = f"，这些坑花了 {_duration(cost[arm])}" if cost[arm] else ""
+            lost = f"，耗时 {_duration(cost[arm])}" if cost[arm] else ""
             lines.append(
-                f"{name} {own[arm][1]} 个会话里 {own[arm][0]} 个踩了它讲的坑{lost}"
+                f"{name} {own[arm][1]} 个会话中 {own[arm][0]} 个出现对应故障{lost}"
                 + ("（上限）" if arm == "withheld" and lost else "")
             )
-    for arm, name in (("withheld", "卡被扣留的"), ("pushed", "推了的")):
+    for arm, name in (("withheld", "未下发的"), ("pushed", "已下发的")):
         missed = followed[arm][1] - followed[arm][0]
         if missed > 0:
-            lines.append(f"{name} {followed[arm][1]} 个会话里 {missed} 个没照卡上的做法做")
+            lines.append(f"{name} {followed[arm][1]} 个会话中 {missed} 个未按卡片执行")
         elif followed[arm][1]:
-            lines.append(f"{name} {followed[arm][1]} 个会话都照做了")
+            lines.append(f"{name} {followed[arm][1]} 个会话均按卡片执行")
     if card["origin"]:
-        lines.append(f"这次运行在节点 {card['origin']['node']} 写的")
+        lines.append(f"本次运行产出（节点 {card['origin']['node']}）")
     return lines
 
 
@@ -885,7 +865,6 @@ def _timeline(exposures, sessions, cards, notes, pits, shared: set[str]) -> list
                     "at": note["published_at"],
                     "kind": "published",
                     "benefit": "positive",
-                    "release": note["release"],
                     **common,
                 }
             )
@@ -898,7 +877,6 @@ def _timeline(exposures, sessions, cards, notes, pits, shared: set[str]) -> list
                         "kind": "pit_without",
                         "node": reason["node"],
                         "verifier": reason["verifier"],
-                        "attempt": reason.get("attempt"),
                         "card": card["title"] or card["record_ref"],
                         "record_ref": card["record_ref"],
                         "minutes": reason.get("minutes", 0),
@@ -909,256 +887,6 @@ def _timeline(exposures, sessions, cards, notes, pits, shared: set[str]) -> list
                 )
     events.sort(key=lambda item: (item["at"] is None, item["at"] or 0))
     return events
-
-
-def _highlight(
-    tone: str,
-    kind: str,
-    title: str,
-    value: str | None,
-    count: int,
-    events: list[dict[str, Any]],
-    detail: str,
-    **extra: Any,
-) -> dict[str, Any] | None:
-    """One item of the benefits row; None when this run has nothing to show for it."""
-    if value is None:
-        return None
-    return {
-        "tone": tone,
-        "kind": kind,
-        "title": title,
-        "value": value,
-        "count": count,
-        **extra,
-        "events": events,
-        "detail": detail,
-    }
-
-
-def _brief(events: list[Mapping[str, Any]], *keys: str) -> list[dict[str, Any]]:
-    """The few fields of each event the benefits row lists."""
-    return [{key: event.get(key) for key in keys} for event in events]
-
-
-def _summary(
-    exposures, sessions, cards, notes, pits, attempts, outcomes, timeline, failures, run_failed
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """The highlights — what the memory did for the run and what it cost not to have it, each on evidence — and
-    the plain counters."""
-    without = sorted(
-        (
-            {**reason, "card": card["title"]}
-            for card in cards.values()
-            for reason in card["reasons"]
-            if reason["kind"] == "pit_without"
-        ),
-        key=lambda reason: -(reason["minutes"] or 0),
-    )
-    recalls = [event for event in timeline if event["kind"] == "recall"]
-    helped = [event for event in recalls if event["benefit"] == "positive"]
-    withheld_recalls = [
-        item
-        for item in exposures
-        if item["trigger"] == "after_failure" and item["kind"] == "withheld"
-    ]
-    harmful = [card for card in cards.values() if card["benefit"] in ("negative", "mixed")]
-    not_followed = [
-        (card, arm)
-        for card in cards.values()
-        for arm in ("withheld", "pushed")
-        if card["followed"][arm][1] > card["followed"][arm][0]
-    ]
-    followed = _followed_counts(cards)
-    (done, judged), (alone, unsupervised) = followed["pushed"], followed["withheld"]
-    rejected = sorted(  # the node attempts the verifier refused, newest first
-        (item for item in failures if not item["stopped"]),
-        key=lambda item: item["at"] or 0,
-        reverse=True,
-    )
-    library = [note for note in notes if note["in_library"]]
-    by_state = Counter(note["state"] for note in notes)
-    own_recalled = sum(note["recalled"] for note in notes)
-    verifiers = [sid for sid, session in sessions.items() if session["verifier"]]
-    sealed = [sid for sid in verifiers if outcomes.get(sid) in ("complete", "block")]
-    clean = sum(1 for sid in sealed if outcomes[sid] == "complete")
-    ended = [
-        session
-        for session in sessions.values()
-        if not session["verifier"]
-        and session["attempt_status"] in ("passed", "failed")
-        and not session["superseded"]
-    ]
-    first = sum(
-        1 for session in ended if session["attempt"] == 1 and session["attempt_status"] == "passed"
-    )
-    asked = [
-        _highlight(
-            "good",
-            "saved",
-            "没推卡时踩坑的代价",
-            _cost(without) if without else None,
-            len(without),
-            without[:5],
-            "卡被扣留的会话里踩了这张卡讲的坑（报错签名对得上）。代价是那些坑花的时间；那次节点尝试到结束都没从这个坑里出来时，是从踩坑到尝试结束的时间。这是上限：它假设推了就不会踩。",
-        ),
-        _highlight(
-            # a benefit only when the sessions it was withheld from did as it says less often, and there are
-            # enough of both to compare
-            "good"
-            if done
-            and judged >= RUN_FOLLOW_MIN["pushed"]
-            and unsupervised >= RUN_FOLLOW_MIN["withheld"]
-            and done * unsupervised > alone * judged
-            else "info",
-            "followed",
-            "推了卡，命令里照做的会话",
-            f"{done}/{judged}" if done else None,
-            done,
-            [
-                {
-                    "card": card["title"],
-                    "pushed": card["followed"]["pushed"],
-                    "withheld": card["followed"]["withheld"],
-                }
-                for card in cards.values()
-                if card["followed"]["pushed"][1] or card["followed"]["withheld"][1]
-            ],
-            f"做法能从命令里认出来的卡：推了的会话里照做的占比；扣留的会话没人提醒，自己照做的有 {alone}/{unsupervised}。"
-            if unsupervised
-            else "做法能从命令里认出来的卡：推了的会话里照做的占比；没有卡被扣留、又有命令可判的会话。",
-            **({"withheld": f"{alone}/{unsupervised}"} if unsupervised else {}),
-        ),
-        _highlight(
-            "good",
-            "own_card_recalled",
-            "这次运行写出的卡，当次又被推送",
-            f"{own_recalled} 次" if own_recalled else None,
-            own_recalled,
-            _brief(
-                [note for note in notes if note["recalled"]][:5],
-                "node",
-                "title",
-                "recalled",
-            ),
-            "运行里写出的笔记进了卡库，又在同一次运行后面的节点被推送。",
-        ),
-        _highlight(
-            "good",
-            "recall_after_failure",
-            "失败后命中卡，推了之后坑过去了",
-            f"{len(helped)} 次" if helped else None,
-            len(helped),
-            _brief(helped[:5], "at", "node", "card", "command", "recovered_in"),
-            f"命令失败后按报错签名匹配到卡并推送，之后命令恢复、{_duration(RECUR_WINDOW // 60)}内没有再踩同一个坑。推了没过去的 {len(recalls) - len(helped)} 次，命中被试验扣留的 {len(withheld_recalls)} 次。",
-        ),
-        _highlight(
-            "good",
-            "notes_in_library",
-            "这次运行写回卡库的卡",
-            f"{len(library)} 张" if library else None,
-            len(library),
-            _brief(library[:5], "node", "title"),
-            f"运行里写了 {len(notes)} 篇笔记：进卡库 {len(library)}，已上传、卡库里还没有 {by_state['uploaded'] - len(library)}（核验中，或被中心的门拦下），上传中 {by_state['uploading']}，上传失败被搁置 {by_state['quarantined']}，还没上传 {by_state['not_uploaded']}。",
-        ),
-        _highlight(
-            "bad",
-            "failed_attempts",
-            "这次运行失败，停在这些节点尝试上" if run_failed else "节点尝试失败",
-            f"{len(rejected)} 次" if rejected else None,
-            len(rejected),
-            rejected[:6],
-            "被复核否决的节点尝试，新的在前。摘录是复核结论里说哪一项没满足、原因在哪的几句，完整结论在会话页。被打断的尝试不计。",
-        ),
-        _highlight(
-            "bad",
-            "harm",
-            "推了之后反而踩坑的卡",
-            f"{len(harmful)} 张" if harmful else None,
-            len(harmful),
-            [
-                {
-                    "card": card["title"],
-                    "pushed": card["pits"]["pushed"],
-                    "withheld": card["pits"]["withheld"],
-                }
-                for card in harmful[:5]
-            ],
-            f"推了的会话里踩了这张卡讲的坑，而卡被扣留的会话里没有：至少 {HARM_MIN} 个推了的会话踩了才算，1 个不算。",
-        ),
-        _highlight(
-            "bad",
-            "not_followed",
-            "卡到了，命令里没照做",
-            f"{len(not_followed)} 次" if not_followed else None,
-            len(not_followed),
-            [{"card": card["title"], "arm": arm} for card, arm in not_followed[:5]],
-            "有照做核对、而那个会话没照卡上的做法做的次数（推了没照做和扣留后没做对都在内）。",
-        ),
-        _highlight(
-            "info",
-            "verifiers_clean",
-            "复核会话检查时没踩坑",
-            f"{clean}/{len(sealed)}" if sealed else None,
-            clean,
-            [],
-            "复核会话结束时按它自己的命令有没有真实失败计；只算报了结局的。",
-            total=len(sealed),
-        ),
-        _highlight(
-            "info",
-            "first_try",
-            "节点一次就过",
-            f"{first}/{len(ended)}" if ended else None,
-            first,
-            [],
-            "执行器第一次尝试就通过复核的节点，占已结束节点。",
-            total=len(ended),
-        ),
-    ]
-    pushed: Counter = Counter()
-    withheld: Counter = Counter()
-    for item in exposures:
-        if item["trigger"] != "after_failure":
-            target = pushed if item["kind"] == "pushed" else withheld
-            target["verifier" if sessions[item["session_id"]]["verifier"] else "executor"] += 1
-    counters = {
-        "pushed": dict(pushed),
-        "withheld": dict(withheld),
-        "cards_shown": len(cards),
-        "after_failure_pushed": len(recalls),
-        "after_failure_withheld": len(withheld_recalls),
-        "notes": len(notes),
-        "notes_in_library": len(library),
-        "pits": sum(len(items) for items in pits.values()),
-        "pit_minutes": round(sum(pit["minutes"] for items in pits.values() for pit in items)),
-        "verifiers": len(sealed),
-        "verifiers_clean": clean,
-        "nodes_ended": len(ended),
-        "nodes_first_try": first,
-        "failed_attempts": sum(1 for item in attempts if item["status"] == "failed"),
-        "benefit": dict(Counter(card["benefit"] for card in cards.values())),
-    }
-    return [item for item in asked if item is not None], counters
-
-
-def _cost(without: list[Mapping[str, Any]]) -> str:
-    """What the pits the memory was withheld from cost: the time when there is any, otherwise how many times."""
-    minutes = round(sum(reason["minutes"] for reason in without))
-    if minutes >= 1:
-        return _duration(minutes)
-    return f"{len(without)} 次，都在 1 分钟内"
-
-
-def _followed_counts(cards: Mapping[str, Any]) -> dict[str, list[int]]:
-    """Of the sessions that got a card with a follow check, or it was withheld from: how many did as the card says
-    and how many had a command to judge by, per arm."""
-    counts = {"pushed": [0, 0], "withheld": [0, 0]}
-    for card in cards.values():
-        for arm in counts:
-            counts[arm][0] += card["followed"][arm][0]
-            counts[arm][1] += card["followed"][arm][1]
-    return counts
 
 
 def _duration(minutes: float) -> str:
@@ -1178,6 +906,7 @@ NOTE_KEYS = (
     "title",
     "kind",
     "node",
+    "content",
     "at",
     "state",
     "uploaded_at",
@@ -1186,7 +915,6 @@ NOTE_KEYS = (
     "recalled",
     "release",
     "published_at",
-    "version",
 )
 
 
@@ -1202,6 +930,7 @@ def build(
     pits = {sid: items for sid, items in memory["pits"].items() if sid in sessions}
     calls = {sid: items for sid, items in memory.get("calls", {}).items() if sid in sessions}
     library = release.cards if release else {}
+    shared = release.shared if release else set()
 
     # the notes the run's sessions took, and where each stands on its way into the library
     notes = []
@@ -1233,48 +962,53 @@ def build(
         )
         note["release"] = first[0] if first else None
         note["published_at"] = first[1] if first else None
-        note["version"] = (library.get(note["memory_id"]) or {}).get("version")
         if note["in_library"]:
             written["rr_" + note["memory_id"]] = note
 
-    def new_card(record_ref: str, node: str | None = None) -> dict[str, Any]:
+    def new_card(record_ref: str) -> dict[str, Any]:
         """A card as first met in the run's exposures."""
         return {
             "record_ref": record_ref,
             "sessions": defaultdict(set),
             "shown_at": {},
             "pushed_at": {},
-            "nodes": {node} - {None},
+            "sent_nodes": set(),
             "pushed": Counter(),
             "withheld": Counter(),
             "after_failure": Counter(),
         }
 
     cards: dict[str, dict[str, Any]] = {}
+    pushed: Counter = Counter()
+    withheld: Counter = Counter()
+    after_failure: Counter = Counter()
     for item in exposures:
         session = sessions[item["session_id"]]
         card = cards.setdefault(item["record_ref"], new_card(item["record_ref"]))
         sid = item["session_id"]
         at = item["at"] or 0
+        who = "verifier" if session["verifier"] else "executor"
         card["sessions"][sid].add(item["kind"])
-        card["nodes"].add(session["node"])
         card["shown_at"][sid] = min(at, card["shown_at"].get(sid, at))
+        (pushed if item["kind"] == "pushed" else withheld)[who] += 1
         if item["kind"] == "pushed":  # whenever and however it reached the session
             card["pushed_at"][sid] = min(at, card["pushed_at"].get(sid, at))
+            card["sent_nodes"].add(session["node"])
         if item["trigger"] == "after_failure":
             card["after_failure"][item["kind"]] += 1
+            after_failure[item["kind"]] += 1
         else:
-            card[item["kind"]]["verifier" if session["verifier"] else "executor"] += 1
+            card[item["kind"]][who] += 1
     # a card written here counts even when the run did not show it again
-    for ref, note in written.items():
-        cards.setdefault(ref, new_card(ref, note["node"]))
+    for ref in written:
+        cards.setdefault(ref, new_card(ref))
     for record_ref, card in cards.items():
         memory_id = record_ref[len("rr_") :] if record_ref.startswith("rr_") else None
         released = library.get(memory_id) if memory_id else None
         card["memory_id"] = memory_id
         card["title"] = (released or {}).get("title") or record_ref
         card["summary"] = (released or {}).get("summary") or ""
-        card["kind"] = (released or {}).get("kind") or ""
+        card["body"] = (released or {}).get("body") or {}
         card["ledger"] = ((released or {}).get("trial") or {}).get("outcome")
         card["signatures"] = (released or {}).get("signatures") or []
         origin = written.get(record_ref)
@@ -1282,11 +1016,11 @@ def build(
             {"kind": "this_run", "node": origin["node"], "at": origin["at"]} if origin else None
         )
         card["sessions"] = {sid: set(arms) for sid, arms in card["sessions"].items()}
-        _judge_card(card, sessions, pits, calls, release.shared if release else set())
+        _judge_card(card, sessions, pits, calls, shared)
         card["evidence"] = _evidence(card)
         for key in ("pushed", "withheld", "after_failure"):
             card[key] = dict(card[key])
-        card["nodes"] = sorted(card["nodes"])
+        card["sent_nodes"] = sorted(card["sent_nodes"])
         for key in ("sessions", "shown_at", "pushed_at"):
             card.pop(key, None)
     for note in notes:  # the card this note became, shown again later in the run
@@ -1302,42 +1036,41 @@ def build(
             if ref
             else 0
         )
-    view_notes = [{key: note[key] for key in NOTE_KEYS} for note in notes]
-    timeline = _timeline(
-        exposures, sessions, cards, view_notes, pits, release.shared if release else set()
-    )
-    highlights, counters = _summary(
-        exposures,
-        sessions,
-        cards,
-        view_notes,
-        pits,
-        run["attempts"],
-        memory.get("outcomes") or {},
-        timeline,
-        memory.get("failures") or [],
-        run["status"] == "failed",
-    )
+    timeline = _timeline(exposures, sessions, cards, notes, pits, shared)
     for card in cards.values():
-        card.pop("reasons")  # said already, in the timeline and the highlights
         card.pop("signatures")
-    ordered = sorted(
-        cards.values(),
-        key=lambda item: (
-            BENEFIT_ORDER.get(item["benefit"], 9),
-            -len(item["history"]),
-            item["title"],
+        card.pop("reasons")
+    # the node attempts the verifier refused, newest first; the ones stopped before it judged are not refused
+    refused = sorted(
+        (
+            {key: value for key, value in item.items() if key != "stopped"}
+            for item in memory.get("failures") or []
+            if not item["stopped"]
         ),
+        key=lambda item: item["at"] or 0,
+        reverse=True,
     )
     return {
         "run_id": run["run_id"],
         "status": run["status"],
         "started": run["started"],
         "ended": run["ended"],
-        "highlights": highlights,
-        "counters": counters,
-        "cards": ordered,
-        "notes": view_notes,
+        "refused_attempts": refused,
+        "counters": {
+            "pushed": dict(pushed),
+            "withheld": dict(withheld),
+            "after_failure_pushed": after_failure["pushed"],
+            "after_failure_withheld": after_failure["withheld"],
+        },
+        "cards": sorted(
+            cards.values(),
+            key=lambda item: (
+                BENEFIT_ORDER.get(item["benefit"], 9),
+                -len(item["history"]),
+                item["title"],
+            ),
+        ),
+        "notes": [{key: note[key] for key in NOTE_KEYS} for note in notes],
         "timeline": timeline,
         "sources": {
             "release": release.id if release else None,
@@ -1358,13 +1091,7 @@ def backflow(
     if run is None:
         return {"run_id": run_id, "error": "run not found"}
     errors: dict[str, str] = {}
-    memory: dict[str, Any] = {
-        "exposures": [],
-        "pits": {},
-        "notes": [],
-        "handles": {},
-        "outcomes": {},
-    }
+    memory: dict[str, Any] = {"exposures": [], "pits": {}, "notes": [], "handles": {}}
     outbox: dict[str, dict[str, Any]] = {}
     release = None
     if runtime_root is None:
@@ -1378,12 +1105,10 @@ def backflow(
         else:
             try:
                 memory = read_memory(store, run)
-                memory["outcomes"] = read_session_outcomes(store, memory)
             except sqlite3.Error as exc:
                 errors["store"] = f"Runtime store unreadable: {type(exc).__name__}"
             finally:
                 store.close()
-            memory.setdefault("outcomes", {})
         try:
             outbox = read_outbox(runtime_root, [note["record_ref"] for note in memory["notes"]])
         except OSError as exc:

@@ -151,7 +151,8 @@ class Store:
                 seq INTEGER PRIMARY KEY, session_handle TEXT, kind TEXT, event_json TEXT, created_at TEXT
             );
             CREATE TABLE records (
-                record_ref TEXT, title TEXT, summary TEXT, type TEXT, origin_session_ref TEXT, created_at TEXT, topic_key TEXT
+                record_ref TEXT, title TEXT, summary TEXT, type TEXT, origin_session_ref TEXT, created_at TEXT, topic_key TEXT,
+                content_json TEXT
             );
             """
         )
@@ -197,9 +198,16 @@ class Store:
         )
 
     def note(self, sid: str, record: str, title: str, at: str) -> None:
+        """A note a session of the run wrote, with the text the Runtime keeps of it."""
+        content = {
+            "what": f"{title} 的现象",
+            "why": "为什么会这样",
+            "where": "节点 X",
+            "learned": "做法一",
+        }
         self.db.execute(
-            "INSERT INTO records VALUES (?, ?, '', 'bugfix', ?, ?, 'bash/topic')",
-            (record, title, f"{sid}#1", at),
+            "INSERT INTO records VALUES (?, ?, '', 'bugfix', ?, ?, 'bash/topic', ?)",
+            (record, title, f"{sid}#1", at, json.dumps(content, ensure_ascii=False)),
         )
 
 
@@ -256,7 +264,12 @@ class Disk:
                         "applicability": {
                             "observed": {"signatures": signatures or []},
                             "evidence_refs": refs or [],
-                        }
+                        },
+                        "symptoms": [{"text": f"{title} 时的现象"}],
+                        "diagnosis": {"claims": [{"text": "原因是这样"}]},
+                        "resolutions": [
+                            {"claims": [{"text": "第一步这样做"}, {"text": "第二步那样做"}]}
+                        ],
                     }
                 }
             ),
@@ -274,7 +287,6 @@ class Disk:
         """The view built from whatever was put into the console, the store and the files."""
         run = backflow.read_run(console.db, RUN)
         memory = backflow.read_memory(store.db, run)
-        memory["outcomes"] = backflow.read_session_outcomes(store.db, memory)
         memory["calls"] = backflow.read_calls(console.db, RUN)
         memory["failures"] = backflow.read_failures(console.db, run)
         outbox = backflow.read_outbox(self.root, [note["record_ref"] for note in memory["notes"]])
@@ -292,8 +304,9 @@ def card_of(view: dict, memory_id: str) -> dict:
     return next(card for card in view["cards"] if card["memory_id"] == memory_id)
 
 
-def highlight(view: dict, kind: str) -> dict | None:
-    return next((item for item in view["highlights"] if item["kind"] == kind), None)
+def refused(view: dict) -> list[dict]:
+    """The node attempts the verifier refused, as the view lists them (newest first)."""
+    return view["refused_attempts"]
 
 
 def events_of(view: dict, kind: str) -> list[dict]:
@@ -335,7 +348,7 @@ def test_the_run_is_read_with_its_sessions_and_its_node_attempts(world) -> None:
     assert run["status"] == "running" and set(run["sessions"]) == {"e1", "v1"}
     assert run["sessions"]["v1"]["verifier"] and run["sessions"]["v1"]["node"] == "gen-golden"
     session = run["sessions"]["e1"]
-    assert (session["attempt_status"], session["attempt_minutes"]) == ("failed", 60)
+    assert session["attempt_status"] == "failed" and run["attempts"][0]["minutes"] == 60
     assert "resumed" not in run["attempts"][0]
     assert backflow.read_run(console.db, "no-such-run") is None
 
@@ -413,11 +426,7 @@ def test_a_card_whose_own_pit_was_hit_while_it_was_withheld_helped(world) -> Non
         "withheld": [1, 1],
     }  # nothing failed in p1: nothing to judge
     assert card["cost"] == {"pushed": 0, "withheld": 28}
-    assert card["evidence"] == [
-        "卡被扣留的 1 个会话里 1 个踩了它讲的坑，这些坑花了 28 分钟（上限）"
-    ]
-    saved = highlight(view, "saved")
-    assert (saved["value"], saved["tone"], saved["count"]) == ("28 分钟", "good", 1)
+    assert card["evidence"] == ["未下发的 1 个会话中 1 个出现对应故障，耗时 28 分钟（上限）"]
     event = events_of(view, "pit_without")[0]
     assert (event["minutes"], event["failed_attempt"], event["node"]) == (
         28,
@@ -493,7 +502,12 @@ def test_a_pit_that_brought_a_card_in_is_not_held_against_it(world) -> None:
     assert card["after_failure"] == {"pushed": 1} and card["pushed"] == {}
     recall = events_of(view, "recall")[0]
     assert (recall["benefit"], recall["recovered_in"], recall["command"]) == ("positive", 4, "make")
-    assert highlight(view, "recall_after_failure")["value"] == "1 次"
+    assert view["counters"] == {
+        "pushed": {"executor": 1},
+        "withheld": {},
+        "after_failure_pushed": 1,
+        "after_failure_withheld": 0,
+    }
 
 
 def test_a_recall_after_which_the_same_error_comes_straight_back_did_not_help(world) -> None:
@@ -510,7 +524,6 @@ def test_a_recall_after_which_the_same_error_comes_straight_back_did_not_help(wo
     store.result("e1", "2026-12-15T08:11:00Z", ok=False, signature=SIG)  # the card did not take
     view = disk.read(console, store)
     assert events_of(view, "recall")[0]["benefit"] == "neutral"
-    assert highlight(view, "recall_after_failure") is None
     assert card_of(view, CARD_TTK_DEVICE)["pits"] == {"pushed": [1, 1], "withheld": [0, 0]}
 
 
@@ -547,7 +560,6 @@ def test_a_node_failure_is_not_blamed_on_every_card_withheld_from_it(world) -> N
     shown = (CARD_TTK_DEVICE, CARD_TTK_SOURCE, CARD_PACKAGE_BUILD)
     verdicts = {memory_id: card_of(view, memory_id)["benefit"] for memory_id in shown}
     assert verdicts == dict.fromkeys(shown, "neutral")
-    assert highlight(view, "saved") is None and highlight(view, "harm") is None
 
 
 def test_whether_the_agent_did_as_the_card_says_is_read_off_its_commands(world) -> None:
@@ -575,8 +587,8 @@ def test_whether_the_agent_did_as_the_card_says_is_read_off_its_commands(world) 
     assert card["followed"] == {"pushed": [5, 5], "withheld": [2, 3]}
     assert card["benefit"] == "positive"
     assert card["evidence"] == [
-        "卡被扣留的 3 个会话里 1 个没照卡上的做法做",
-        "推了的 5 个会话都照做了",
+        "未下发的 3 个会话中 1 个未按卡片执行",
+        "已下发的 5 个会话均按卡片执行",
     ]
     assert [(row["session_id"], row["followed"], row["own_pit"]) for row in card["history"]][
         :2
@@ -584,8 +596,6 @@ def test_whether_the_agent_did_as_the_card_says_is_read_off_its_commands(world) 
         ("p1", True, None),
         ("p2", True, None),
     ]
-    followed = highlight(view, "followed")
-    assert (followed["tone"], followed["value"], followed["withheld"]) == ("good", "5/5", "2/3")
 
 
 def test_one_session_on_a_side_is_too_little_to_call_following_the_cards_doing(world) -> None:
@@ -603,8 +613,7 @@ def test_one_session_on_a_side_is_too_little_to_call_following_the_cards_doing(w
         store.expose(sid, "rr_" + CARD_TTK_DEVICE, kind, "2026-12-15T08:05:00Z")
     view = disk.read(console, store)
     assert card_of(view, CARD_TTK_DEVICE)["benefit"] == "neutral"
-    followed = highlight(view, "followed")
-    assert (followed["tone"], followed["value"], followed["withheld"]) == ("info", "1/1", "0/1")
+    assert card_of(view, CARD_TTK_DEVICE)["followed"] == {"pushed": [1, 1], "withheld": [0, 1]}
 
 
 @pytest.mark.parametrize(
@@ -669,24 +678,6 @@ def test_a_verifier_running_a_bare_build_is_not_counted_against_the_build_card(w
     assert card["followed"] == {"pushed": [0, 0], "withheld": [0, 0]} and card["history"] == []
 
 
-def test_following_a_card_is_a_benefit_only_when_more_do_so_than_without_it(world) -> None:
-    console, store, disk = world
-    disk.activate("r1")
-    disk.card("r1", CARD_PACKAGE_BUILD, "soc force")
-    for sid, node, command, kind in (
-        ("p1", "setup-op-package", "bash build.sh", "pushed"),
-        ("w1", "setup-op-package", "bash build.sh --soc=a", "withheld"),
-    ):
-        console.session(sid, node)
-        store.session(sid)
-        console.call(sid, command)
-        store.expose(sid, "rr_" + CARD_PACKAGE_BUILD, kind, "2026-12-15T08:05:00Z")
-    assert (
-        highlight(disk.read(console, store), "followed") is None
-    )  # nobody followed: nothing to boast of
-    assert highlight(disk.read(console, store), "not_followed")["value"] == "1 次"
-
-
 def test_one_session_that_did_not_follow_a_card_is_not_harm(world) -> None:
     console, store, disk = world
     disk.activate("r1")
@@ -704,8 +695,10 @@ def test_one_session_that_did_not_follow_a_card_is_not_harm(world) -> None:
     store.expose("w1", "rr_" + CARD_PACKAGE_BUILD, "withheld", "2026-12-15T08:25:00Z")
     view = disk.read(console, store)
     assert card_of(view, CARD_PACKAGE_BUILD)["benefit"] == "neutral"
-    assert highlight(view, "harm") is None
-    assert highlight(view, "not_followed")["value"] == "1 次"
+    assert card_of(view, CARD_PACKAGE_BUILD)["evidence"] == [
+        "未下发的 1 个会话均按卡片执行",  # the control did as the card says anyway: no credit for it
+        "已下发的 2 个会话中 1 个未按卡片执行",
+    ]
 
 
 def test_a_note_is_followed_from_the_session_to_the_library_and_back(world) -> None:
@@ -732,13 +725,21 @@ def test_a_note_is_followed_from_the_session_to_the_library_and_back(world) -> N
     )
     card = card_of(view, "problem-new")
     assert card["origin"] == {"kind": "this_run", "node": "gen-golden", "at": note["at"]}
+    assert note["content"]["what"] == "written here 的现象"  # the note can be read in full
+    assert card["body"] == {  # and so can the card it became
+        "symptoms": ["written here 时的现象"],
+        "causes": ["原因是这样"],
+        "steps": ["第一步这样做", "第二步那样做"],
+    }
+    assert card["sent_nodes"] == [  # the nodes of the sessions it was sent to in this run
+        "blackbox-smoke",
+        "gen-golden",
+    ]
     assert (
         card["benefit"] == "neutral"
     )  # written here and shown again is the loop, not proof that it helps
-    assert card["evidence"] == ["这次运行在节点 gen-golden 写的"]
+    assert card["evidence"] == ["本次运行产出（节点 gen-golden）"]
     assert [event["kind"] for event in events_of(view, "published")] == ["published"]
-    assert highlight(view, "own_card_recalled")["value"] == "1 次"
-    assert highlight(view, "notes_in_library")["value"] == "1 张"
 
 
 def test_a_note_still_on_its_way_is_told_from_one_that_arrived(world) -> None:
@@ -760,8 +761,8 @@ def test_a_note_still_on_its_way_is_told_from_one_that_arrived(world) -> None:
         "quarantined",
         "not_uploaded",
     ]
-    assert view["counters"]["notes_in_library"] == 0 and view["sources"]["release"] == "r1"
-    assert highlight(view, "notes_in_library") is None
+    assert not any(note["in_library"] for note in view["notes"])
+    assert view["sources"]["release"] == "r1"
 
 
 def test_cards_are_listed_with_what_helped_first_and_what_hurt_next_and_what_tells_nothing_last(
@@ -793,27 +794,6 @@ def test_cards_are_listed_with_what_helped_first_and_what_hurt_next_and_what_tel
     store.result("w1", "2026-12-15T08:50:00Z", ok=False, signature=SIG)
     view = disk.read(console, store)
     assert [card["benefit"] for card in view["cards"]] == ["positive", "negative", "neutral"]
-    assert view["counters"]["benefit"] == {"positive": 1, "negative": 1, "neutral": 1}
-    assert [(item["tone"], item["kind"]) for item in view["highlights"]] == [
-        ("good", "saved"),
-        ("bad", "harm"),
-    ]
-
-
-def test_a_node_that_needed_a_second_attempt_is_counted_once(world) -> None:
-    console, store, disk = world
-    disk.activate("r1")
-    console.session("e1", "kernel-bringup")
-    console.session("e2", "kernel-bringup")
-    console.attempt(
-        "kernel-bringup", 1, "failed", "e1", "2026-12-15T08:10:00Z", "2026-12-15T08:40:00Z"
-    )
-    console.attempt(
-        "kernel-bringup", 2, "passed", "e2", "2026-12-15T08:45:00Z", "2026-12-15T09:00:00Z"
-    )
-    view = disk.read(console, store)
-    assert (highlight(view, "first_try")["value"], view["counters"]["nodes_ended"]) == ("0/1", 1)
-    assert view["counters"]["failed_attempts"] == 1
 
 
 def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(world) -> None:
@@ -889,8 +869,8 @@ def test_the_attempts_the_verifier_refused_are_listed_with_what_it_concluded(wor
     ]
 
 
-def test_the_refused_attempts_are_one_of_the_readings_and_name_the_stopped_run(world) -> None:
-    console, _, disk = world
+def test_the_view_lists_the_attempts_the_verifier_refused(world) -> None:
+    console, store, disk = world
     disk.activate("r1")
     console.session("e1", "implement-tiling")
     console.session("v1", "implement-tiling", verifier=True)
@@ -899,49 +879,28 @@ def test_the_refused_attempts_are_one_of_the_readings_and_name_the_stopped_run(w
     )
     console.call("v1", "bash run.sh", at="2026-12-15 16:40:00")
     console.say("v1", "## Verdict\n\n1. Green baseline — NOT MET.\n\nFAIL", "2026-12-15 16:48:00")
-    run = backflow.read_run(console.db, RUN)
-    memory = {
-        "exposures": [],
-        "pits": {},
-        "notes": {},
-        "calls": {},
-        "failures": backflow.read_failures(console.db, run),
+    view = disk.read(console, store)
+    assert [(item["node"], item["verifier"], item["verdict"]) for item in refused(view)] == [
+        ("implement-tiling", "v1", ["1. Green baseline — NOT MET."])
+    ]
+    assert set(refused(view)[0]) == {  # what the run page's header shows: no internal flags
+        "node",
+        "attempt",
+        "at",
+        "minutes",
+        "verifier",
+        "verdict",
     }
-    reading = highlight(build(run, memory, {}, None), "failed_attempts")
-    assert (reading["tone"], reading["title"], reading["value"]) == ("bad", "节点尝试失败", "1 次")
-    assert (
-        reading["events"][0]["node"],
-        reading["events"][0]["verifier"],
-        reading["events"][0]["verdict"],
-    ) == (
-        "implement-tiling",
-        "v1",
-        ["1. Green baseline — NOT MET."],
-    )
-    run["status"] = "failed"
-    assert (
-        highlight(build(run, memory, {}, None), "failed_attempts")["title"]
-        == "这次运行失败，停在这些节点尝试上"
-    )
-    run["attempts"][0]["status"] = "stopped"  # an attempt nobody judged is no reading
-    memory["failures"] = backflow.read_failures(console.db, run)
-    assert highlight(build(run, memory, {}, None), "failed_attempts") is None
 
 
-def test_verifiers_count_only_when_the_runtime_sealed_them_with_an_outcome(world) -> None:
+def test_an_attempt_nobody_judged_is_not_a_refused_one(world) -> None:
     console, store, disk = world
     disk.activate("r1")
-    console.session("v1", "gen-golden", verifier=True)
-    console.session(
-        "v2", "gen-golden", verifier=True
-    )  # sealed as interrupted, before verifier outcomes existed
-    store.session("v1", status="complete")
-    store.session("v2", status="stale_recovered")
-    store.expose("v1", "rr_x", "withheld", "2026-12-15T08:05:00Z")
-    view = disk.read(console, store)
-    clean = highlight(view, "verifiers_clean")
-    assert (clean["value"], clean["tone"], clean["total"]) == ("1/1", "info", 1)
-    assert view["counters"]["verifiers"] == 1 and view["counters"]["pushed"] == {}
+    console.session("e1", "implement-tiling")
+    console.attempt(
+        "implement-tiling", 1, "stopped", "e1", "2026-12-15T16:40:00Z", "2026-12-15T16:48:00Z"
+    )
+    assert refused(disk.read(console, store)) == []
 
 
 def test_the_release_is_read_again_when_the_runtime_activates_another_one(
@@ -970,7 +929,7 @@ def test_sources_that_cannot_be_read_are_named_not_fatal(world, tmp_path: Path) 
     assert (
         set(view["errors"]) == {"store", "release"}
         and view["cards"] == []
-        and view["highlights"] == []
+        and view["refused_attempts"] == []
     )
     view = backflow.backflow(RUN, console.db, None)  # the plugin has no endpoint
     assert set(view["errors"]) == {"runtime"} and view["timeline"] == []

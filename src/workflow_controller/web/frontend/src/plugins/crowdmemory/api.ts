@@ -170,73 +170,24 @@ export async function getRecallStatus(): Promise<RecallStatusView> {
 
 // ---- 一次运行的知识回流：记忆为这次运行做了什么，这次运行又给了记忆什么 ----
 
-// positive = 有证据说这张卡有用；negative = 有证据说它有害；mixed = 两样都有；neutral = 看不出差别
+// 卡片在这次运行里的效果：positive = 有证据说明它起了作用；negative = 有证据说明它添了乱；mixed = 两样都有；
+// neutral = 无明显效果（包括样本不足以判定的）
 export type BackflowBenefit = 'positive' | 'negative' | 'mixed' | 'neutral'
+
+// 复核未通过的一次节点尝试：哪一个节点、第几次、花了多久，和复核结论的摘要
+export type BackflowRefusedAttempt = {
+  node: string
+  attempt: number | null
+  at: number | null
+  minutes: number
+  // 复核会话；agent 会话没起来时没有
+  verifier: string | null
+  // 复核结论里说哪一项没满足、原因在哪的几句；没有复核会话时是图引擎记下的原因
+  verdict: string[]
+}
 
 // [有这事的会话数, 能判定的会话数]
 export type BackflowPair = [number, number]
-
-export type BackflowHighlightKind =
-  // 没推卡时踩坑的代价
-  | 'saved'
-  // 推了卡，命令里照做了
-  | 'followed'
-  // 这次运行写出的卡，当次又被推送
-  | 'own_card_recalled'
-  // 失败后命中卡并推送，之后坑过去了
-  | 'recall_after_failure'
-  // 这次运行写回卡库的卡
-  | 'notes_in_library'
-  // 推了之后反而踩坑的卡
-  | 'harm'
-  // 卡到了，命令里没照做
-  | 'not_followed'
-  // 被复核否决的节点尝试
-  | 'failed_attempts'
-  // 复核会话检查时没踩坑
-  | 'verifiers_clean'
-  // 节点一次就过
-  | 'first_try'
-
-// 一条好处（或坏处）的依据：字段随好处的种类而定
-export type BackflowHighlightEvent = {
-  at?: number | null
-  node?: string
-  card?: string | null
-  // saved、failed_attempts：哪次尝试、花了多久；saved 还有那次尝试是否因此失败、踩坑的命令
-  attempt?: number | null
-  minutes?: number
-  failed_attempt?: boolean
-  command?: string | null
-  // own_card_recalled、notes_in_library：哪篇笔记
-  title?: string
-  recalled?: number
-  // recall_after_failure：推了之后多少秒命令恢复
-  recovered_in?: number | null
-  // followed、harm：[照做的会话, 可判定的会话]、[踩了它讲的坑的会话, 可判定的会话]
-  pushed?: BackflowPair
-  withheld?: BackflowPair
-  // not_followed：推了没照做，还是扣留后没做对
-  arm?: 'pushed' | 'withheld'
-  // failed_attempts：复核会话，和它的结论里说哪一项没满足、原因在哪的几句
-  verifier?: string | null
-  verdict?: string[]
-}
-
-export type BackflowHighlight = {
-  // good = 好处；bad = 坏处；info = 这次运行的读数，不归功于卡片
-  tone: 'good' | 'bad' | 'info'
-  kind: BackflowHighlightKind
-  title: string
-  value: string
-  count: number
-  total?: number
-  events: BackflowHighlightEvent[]
-  // followed：卡被扣留的会话里，没人提醒也照卡上的做法做的占比
-  withheld?: string
-  // 这条读数是怎么算的
-  detail: string
-}
 
 export type BackflowHistoryRow = {
   session_id: string
@@ -253,12 +204,19 @@ export type BackflowHistoryRow = {
   followed: boolean | null
 }
 
+// 一张卡上写的三段话：现象、原因、做法
+export type BackflowCardBody = {
+  symptoms: string[]
+  causes: string[]
+  steps: string[]
+}
+
 export type BackflowCard = {
   memory_id: string | null
   record_ref: string
   title: string
   summary: string
-  kind: string
+  body: BackflowCardBody
   // 中心线上账上的状态：trial、verified、suspended
   ledger: string | null
   benefit: BackflowBenefit
@@ -273,13 +231,12 @@ export type BackflowCard = {
   cost: { pushed: number; withheld: number }
   // 做法能从命令里认出来的卡：照做的会话数 [有, 可判定]
   followed: { pushed: BackflowPair; withheld: BackflowPair }
-  // 卡到了的节点里，第一次尝试就通过的会话数 [有, 已结束]
-  first_try: { pushed: BackflowPair; withheld: BackflowPair }
   // 这次运行里关于这张卡能说的话，最能说明问题的在前
   evidence: string[]
   // 这次运行自己写的卡：写在哪个节点
   origin: { kind: 'this_run'; node: string; at: number } | null
-  nodes: string[]
+  // 这次运行里它被下发到的节点
+  sent_nodes: string[]
   // 能判定的会话，一个一行
   history: BackflowHistoryRow[]
 }
@@ -290,6 +247,8 @@ export type BackflowNote = {
   record_ref: string
   title: string
   kind: string | null
+  // 笔记的正文：现象、原因、适用范围、做法
+  content: { what: string; why: string; where: string; learned: string }
   node: string
   at: number | null
   state: BackflowNoteState
@@ -332,8 +291,6 @@ export type BackflowEvent = {
   // pit_without
   minutes?: number
   failed_attempt?: boolean
-  attempt?: number | null
-  release?: string | null
 }
 
 export type BackflowView = {
@@ -341,24 +298,15 @@ export type BackflowView = {
   status: string
   started: number | null
   ended: number | null
-  // 能说的话：好处在前，坏处其次，再是这次运行的读数
-  highlights: BackflowHighlight[]
+  // 复核未通过的节点尝试，新的在前
+  refused_attempts: BackflowRefusedAttempt[]
   counters: {
+    // 下发、未下发的次数，执行器和复核会话分开
     pushed: Partial<Record<'executor' | 'verifier', number>>
     withheld: Partial<Record<'executor' | 'verifier', number>>
-    cards_shown: number
+    // 其中命令失败后按报错签名命中的
     after_failure_pushed: number
     after_failure_withheld: number
-    notes: number
-    notes_in_library: number
-    pits: number
-    pit_minutes: number
-    verifiers: number
-    verifiers_clean: number
-    nodes_ended: number
-    nodes_first_try: number
-    failed_attempts: number
-    benefit: Partial<Record<BackflowBenefit, number>>
   }
   // 有效果的在前，有坏处的其次，看不出差别的最后
   cards: BackflowCard[]

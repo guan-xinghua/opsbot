@@ -1,0 +1,304 @@
+// Copyright (c) 2026 Workflow Controller Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import ExperiencePanel from '../plugins/crowdmemory/ExperiencePanel.vue'
+import type { BackflowCard, BackflowNote, BackflowView } from '../plugins/crowdmemory/api'
+
+// crowdmemory 经验回流面板：给用 opsbot 的人看两件事——召回了哪些经验卡、每张的效果（正向 / 负面 / 无明显
+// 效果），这次运行写了哪些笔记。开头一句汇总，卡和笔记点开读全文；被否决的节点尝试不在这一页。
+
+enableAutoUnmount(afterEach)
+
+const NO_BODY = { symptoms: [], causes: [], steps: [] }
+const ZERO = [0, 0] as [number, number]
+
+function card(over: Partial<BackflowCard>): BackflowCard {
+  return {
+    memory_id: over.record_ref?.slice(3) ?? null,
+    record_ref: '',
+    title: '',
+    summary: '',
+    body: NO_BODY,
+    ledger: 'trial',
+    benefit: 'neutral',
+    pushed: { executor: 1 },
+    withheld: {},
+    after_failure: {},
+    pits: { pushed: ZERO, withheld: ZERO },
+    cost: { pushed: 0, withheld: 0 },
+    followed: { pushed: ZERO, withheld: ZERO },
+    evidence: [],
+    origin: null,
+    sent_nodes: [],
+    history: [],
+    ...over,
+  }
+}
+
+function note(over: Partial<BackflowNote>): BackflowNote {
+  return {
+    record_ref: 'lr_1',
+    title: '矩阵只有 13 行',
+    kind: 'pitfall',
+    content: { what: '现象是这样', why: '原因是那样', where: '节点 X', learned: '补全 31 行' },
+    node: 'write-tiling-ut',
+    at: 1797376560,
+    state: 'uploaded',
+    uploaded_at: 1797376600,
+    memory_id: null,
+    in_library: false,
+    recalled: 0,
+    release: null,
+    published_at: null,
+    ...over,
+  }
+}
+
+const GOOD = card({
+  record_ref: 'rr_problem-good',
+  title: '算子包：build.sh 必须带 --soc',
+  benefit: 'positive',
+  pushed: { executor: 2 },
+  sent_nodes: ['setup-op-package', 'aclnn-impl-smoke'],
+  evidence: ['已下发的 2 个会话均按卡片执行'],
+  body: {
+    symptoms: ['bash build.sh 不带 --soc 时只打印用法并以 1 退出'],
+    causes: ['模板里的 build.sh 要求显式指定 SoC 版本'],
+    steps: ['构建用 bash build.sh --soc=ascend950。'],
+  },
+  followed: { pushed: [2, 2], withheld: ZERO },
+  history: [
+    {
+      session_id: 'c7e8615498f8',
+      node: 'setup-op-package',
+      verifier: false,
+      attempt: 1,
+      status: 'passed',
+      arm: 'pushed',
+      at: 1797370000,
+      own_pit: null,
+      followed: true,
+    },
+  ],
+})
+const BAD = card({
+  record_ref: 'rr_problem-bad',
+  title: '一张添了乱的卡',
+  benefit: 'mixed',
+  pushed: { executor: 3 },
+  sent_nodes: ['gen-golden', 'gen-golden', 'blackbox-gen'],
+  evidence: ['送到的 3 个会话里 2 个踩了它讲的坑'],
+  pits: { pushed: [2, 3], withheld: ZERO },
+})
+const QUIET = [
+  card({ record_ref: 'rr_problem-quiet-a', title: '看不出效果的一张', pushed: { executor: 2 }, sent_nodes: ['gen-golden'] }),
+  card({ record_ref: 'rr_problem-quiet-b', title: '看不出效果的另一张', pushed: { executor: 1 }, sent_nodes: ['gen-golden'] }),
+]
+const CONTROL = card({
+  record_ref: 'rr_problem-control',
+  title: '后台启动 xpu-server 时 shell 工具超时',
+  pushed: {},
+  withheld: { executor: 1 },
+  pits: { pushed: ZERO, withheld: [1, 1] },
+  evidence: ['未下发的 1 个会话中 1 个出现对应故障，耗时 1 分钟（上限）'],
+})
+const NOTES = [
+  note({ record_ref: 'lr_1', in_library: true, memory_id: 'problem-1', recalled: 1 }),
+  note({ record_ref: 'lr_2', title: 'ps/ss 后接复合命令报 syntax error', node: 'setup-xpu-server', state: 'uploading', uploaded_at: null }),
+]
+
+const VIEW: BackflowView = {
+  run_id: 'run1',
+  status: 'running',
+  started: 1797369600,
+  ended: null,
+  refused_attempts: [
+    { at: 1797369900, node: 'knowledge-preflight', attempt: 1, minutes: 0, verifier: null, verdict: [] },
+  ],
+  counters: {
+    pushed: { executor: 8, verifier: 2 },
+    withheld: { executor: 1 },
+    after_failure_pushed: 0,
+    after_failure_withheld: 0,
+  },
+  cards: [QUIET[1]!, QUIET[0]!, CONTROL, BAD, GOOD],
+  notes: NOTES,
+  timeline: [
+    {
+      at: 1797370010,
+      kind: 'pushed',
+      benefit: 'neutral',
+      trigger: 'session_start',
+      node: 'setup-op-package',
+      record_ref: 'rr_problem-good',
+      card: GOOD.title!,
+    },
+    {
+      at: 1797370100,
+      kind: 'recall',
+      benefit: 'positive',
+      trigger: 'after_failure',
+      node: 'gen-golden',
+      record_ref: 'rr_problem-x',
+      card: '另一张卡',
+      command: 'python3 -c "import csv"',
+      recovered_in: 3,
+    },
+    { at: 1797376560, kind: 'note', benefit: 'neutral', node: 'write-tiling-ut', record_ref: 'lr_1', note: NOTES[0]!.title },
+    { at: 1797376660, kind: 'published', benefit: 'positive', node: 'write-tiling-ut', record_ref: 'lr_1', note: NOTES[0]!.title },
+  ],
+  sources: { release: 'release-1', release_at: 1797376000 },
+  built_at: 1797377000,
+  errors: {},
+}
+
+function reply(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function mountPanel(props: Record<string, unknown> = {}) {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }] })
+  return mount(ExperiencePanel, { props: { runId: 'run1', terminal: true, ...props }, global: { plugins: [router] } })
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  globalThis.fetch = vi.fn<typeof fetch>()
+})
+
+describe('ExperiencePanel', () => {
+  it('says in one sentence what was recalled and how it went, then lists the cards with their effect', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(reply(VIEW))
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/v1/plugins/crowdmemory/runs/run1/backflow',
+      expect.anything(),
+    )
+    const summary = wrapper.find('.ex-summary').text()
+    // a card with evidence both ways counts under 负面, and the sentence says so
+    expect(summary).toContain('召回经验卡 4 张：正向 1、负面 1、无明显效果 2')
+    expect(summary).toContain('负面中 1 张正负兼有')
+    expect(summary).toContain('对照组 1 张')
+    expect(summary).toContain('1 张出现对应故障')
+    expect(summary).toContain('产出笔记 2 条：已入库 1、后续节点召回 1 条')
+    // positive first, negative next, the ones with nothing to show after them, in the reader's words
+    expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-effect').map((item) => item.text())).toEqual([
+      '正向',
+      '正负都有',
+      '无明显效果',
+      '无明显效果',
+    ])
+    expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-title').map((item) => item.text())).toEqual([
+      GOOD.title,
+      BAD.title,
+      QUIET[0]!.title,
+      QUIET[1]!.title,
+    ])
+    // the reading tiles, the failure count and the internal words are gone from the page
+    expect(wrapper.find('.bf-tile').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('未通过的节点尝试')
+    expect(wrapper.text()).not.toContain('扣留')
+    // the timeline is there, folded away at the bottom
+    expect(wrapper.findAll('.ex-fold')[1]!.text()).toContain('时间线')
+  })
+
+  it('shows what a card says and what it did in this run when its effect is opened', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(reply(VIEW))
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('.ex-detail').exists()).toBe(false)
+
+    const row = wrapper.findAll('.ex-card:not(.ex-card--note)')[0]!
+    expect(row.find('.ex-line').text()).toBe('下发至 2 个节点；已下发的 2 个会话均按卡片执行')
+    await row.trigger('click')
+    const detail = row.find('.ex-detail').text()
+    expect(detail).toContain('现象')
+    expect(detail).toContain('bash build.sh 不带 --soc 时只打印用法并以 1 退出')
+    expect(detail).toContain('原因')
+    expect(detail).toContain('模板里的 build.sh 要求显式指定 SoC 版本')
+    expect(detail).toContain('做法')
+    expect(detail).toContain('构建用 bash build.sh --soc=ascend950。')
+    expect(detail).toContain('setup-op-package 第 1 次')
+    expect(detail).toContain('setup-op-package 第 1 次是')  // delivered, judged, passed
+    expect(detail).toContain('试用中')
+    expect(row.find('a.ex-link').attributes('href')).toBe('/session/c7e8615498f8')
+    // a card with nothing to judge by says so instead of showing an empty box
+    await row.trigger('click')
+    const quiet = wrapper.findAll('.ex-card:not(.ex-card--note)')[2]!
+    expect(quiet.find('.ex-line').text()).toBe('下发至 1 个节点')
+    await quiet.trigger('click')
+    expect(quiet.find('.ex-detail').text()).toContain('该卡片暂无正文')
+    expect(quiet.find('.ex-detail').text()).toContain('该卡片的执行方式无法从命令中识别')
+  })
+
+  it('keeps the cards that were held back as the control in a fold, and filters the list by effect', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(reply(VIEW))
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('.ex-fold').text()).toContain('未下发的 1 张（对照组）')
+
+    const chip = (label: string) => wrapper.findAll('button').find((button) => button.text().includes(label))!
+    await chip('正向').trigger('click')
+    expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-title').map((item) => item.text())).toEqual([GOOD.title])
+    // a card with evidence both ways counts under 负面
+    await chip('负面').trigger('click')
+    expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-title').map((item) => item.text())).toEqual([BAD.title])
+    await chip('全部').trigger('click')
+    expect(wrapper.findAll('.ex-card:not(.ex-card--note)')).toHaveLength(4)
+  })
+
+  it('lists the notes this run wrote and lets each be read in full', async () => {
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(reply(VIEW))
+    const wrapper = mountPanel()
+    await flushPromises()
+    const rows = wrapper.findAll('.ex-card--note')
+    expect(rows.map((row) => row.find('.ex-title').text())).toEqual(['矩阵只有 13 行', 'ps/ss 后接复合命令报 syntax error'])
+    expect(rows[0]!.text()).toContain('已入库')
+    expect(rows[0]!.find('.ex-line').text()).toContain('write-tiling-ut')
+    expect(rows[0]!.find('.ex-line').text()).toContain('后续节点召回 1 次')
+    expect(rows[1]!.text()).toContain('上传中')
+    expect(wrapper.find('.ex-card--note .ex-body').exists()).toBe(false)
+
+    await rows[0]!.trigger('click')
+    const body = rows[0]!.find('.ex-body').text()
+    for (const expected of ['现象现象是这样', '原因原因是那样', '适用范围节点 X', '解决方法补全 31 行']) {
+      expect(body).toContain(expected)
+    }
+  })
+
+  it('hands the view to the run page and reads it once even when its tab is not the one shown', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(reply(VIEW))
+    const wrapper = mountPanel({ terminal: false, active: false })
+    await flushPromises()
+    // the run page shows refused attempts in its header, so the first read does not wait for the tab
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('loaded')?.[0]?.[0]).toMatchObject({ run_id: 'run1' })
+
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ active: true })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3)
+  })
+})

@@ -197,6 +197,8 @@ export type BackflowHistoryRow = {
   status: string | null
   // 推给了这个会话，还是对它扣留
   arm: 'pushed' | 'withheld'
+  // 卡是这个会话里命令失败之后才召回下发的，会话开始时并没有
+  after_recall: boolean
   at: number | null
   // 这个会话有没有踩这张卡讲的坑；null = 无从判定
   own_pit: boolean | null
@@ -231,6 +233,9 @@ export type BackflowCard = {
   cost: { pushed: number; withheld: number }
   // 做法能从命令里认出来的卡：照做的会话数 [有, 可判定]
   followed: { pushed: BackflowPair; withheld: BackflowPair }
+  // 此前运行里，同一节点、同一种会话中，这张卡讲的故障出现了几次：有卡的会话 [出现, 全部]、没卡的会话 [出现, 全部]；
+  // 卡没有自己独有的报错签名，或此前没有这样的会话时为 null
+  earlier: { runs: number; with: BackflowPair; without: BackflowPair } | null
   // 这次运行里关于这张卡能说的话，最能说明问题的在前
   evidence: string[]
   // 这次运行自己写的卡：写在哪个节点

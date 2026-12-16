@@ -16,8 +16,8 @@
 
 Nothing here reads the plugin's own memory: that forgets ended sessions. A run's backflow is read from the console's
 event log (sessions, nodes, attempts), the Runtime's local store (exposures, tool results, the notes it took), the
-Runtime's outbox (the notes that were uploaded) and the Release the Runtime has activated (the cards, their
-signatures, their trial state). Read-only throughout; a source that cannot be read is reported, not fatal.
+Runtime's outbox (the notes that were uploaded), the Release the Runtime has activated (the cards, their
+signatures, their trial state) and, for comparison, the earlier runs' sessions of the same nodes. Read-only throughout; a source that cannot be read is reported, not fatal.
 """
 
 from __future__ import annotations
@@ -281,6 +281,55 @@ def read_failures(db: sqlite3.Connection, run: Mapping[str, Any]) -> list[dict[s
 # ---- the Runtime's store: exposures, tool results, notes ---------------------------------------------------
 
 
+def _find_pits(
+    results: list[tuple[float | None, Mapping[str, Any]]], sid: str, ended: float | None
+) -> list[dict[str, Any]]:
+    """A session's pits from its tool results: one opens at a failed command that is not a look, and closes at the
+    next command that does something and succeeds."""
+    events = sorted(
+        results, key=lambda item: item[0] or 0
+    )  # the parts of one session, in time order
+    open_pit: dict[str, Any] | None = None
+    session_pits: list[dict[str, Any]] = []
+    last_result = None
+    for at, event in events:
+        if event.get("ok") is False:
+            if (
+                is_probe(event.get("command"), event.get("exit_code"))
+                and event.get("exit_code") != 124
+            ):
+                continue  # a look, not a pit
+            if open_pit is None:
+                open_pit = {
+                    "session_id": sid,
+                    "at": at,
+                    "failed": 0,
+                    "signatures": set(),
+                    "commands": [],
+                }
+                session_pits.append(open_pit)
+            open_pit["failed"] += 1
+            if event.get("error_signature"):
+                open_pit["signatures"].add(str(event["error_signature"]))
+            if len(open_pit["commands"]) < 3:
+                open_pit["commands"].append(" ".join(str(event.get("command") or "").split())[:160])
+        elif (
+            event.get("ok") is True
+            and open_pit is not None
+            and event.get("command")
+            and not is_probe(event.get("command"))
+        ):
+            open_pit["recovered"] = at
+            open_pit = None
+        if at is not None:
+            last_result = at
+    for pit in session_pits:
+        end = pit.get("recovered") or ended or last_result
+        pit["minutes"] = _minutes(pit["at"], end)
+        pit["signatures"] = sorted(pit["signatures"])
+    return session_pits
+
+
 def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any]:
     """What the Runtime keeps about the run's sessions: which memory session is which, what was shown, what failed,
     which pits followed and how long each lasted, and the notes the run's sessions took."""
@@ -338,50 +387,7 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
     ):
         if handle in handles:
             results[handles[handle]].append((to_epoch(created), json.loads(payload or "{}")))
-    pits: dict[str, list[dict[str, Any]]] = {}
-    for sid, events in results.items():
-        events.sort(key=lambda item: item[0] or 0)  # the parts of one session, in time order
-        open_pit = None
-        session_pits = []
-        last_result = None
-        for at, event in events:
-            if event.get("ok") is False:
-                if (
-                    is_probe(event.get("command"), event.get("exit_code"))
-                    and event.get("exit_code") != 124
-                ):
-                    continue  # a look, not a pit
-                if open_pit is None:
-                    open_pit = {
-                        "session_id": sid,
-                        "at": at,
-                        "failed": 0,
-                        "signatures": set(),
-                        "commands": [],
-                    }
-                    session_pits.append(open_pit)
-                open_pit["failed"] += 1
-                if event.get("error_signature"):
-                    open_pit["signatures"].add(str(event["error_signature"]))
-                if len(open_pit["commands"]) < 3:
-                    open_pit["commands"].append(
-                        " ".join(str(event.get("command") or "").split())[:160]
-                    )
-            elif (
-                event.get("ok") is True
-                and open_pit is not None
-                and event.get("command")
-                and not is_probe(event.get("command"))
-            ):
-                open_pit["recovered"] = at
-                open_pit = None
-            if at is not None:
-                last_result = at
-        for pit in session_pits:
-            end = pit.get("recovered") or ended.get(sid) or last_result
-            pit["minutes"] = _minutes(pit["at"], end)
-            pit["signatures"] = sorted(pit["signatures"])
-        pits[sid] = session_pits
+    pits = {sid: _find_pits(events, sid, ended.get(sid)) for sid, events in results.items()}
     notes_of_run = []
     for record_ref, title, kind, origin_ref, created, text in db.execute(
         "SELECT record_ref, title, type, origin_session_ref, created_at, content_json FROM records"
@@ -413,6 +419,117 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
         "notes": notes_of_run,
         "handles": handles,
     }
+
+
+def _wanted(
+    exposures: Iterable[Mapping[str, Any]], sessions: Mapping[str, Mapping[str, Any]]
+) -> dict[str, set[tuple[str, bool]]]:
+    """The work each card met in a run: the node and the role of every session it was shown to or held from."""
+    wanted: dict[str, set[tuple[str, bool]]] = defaultdict(set)
+    for item in exposures:
+        session = sessions.get(item["session_id"])
+        if session is not None:
+            wanted[item["record_ref"]].add((session["node"], bool(session["verifier"])))
+    return wanted
+
+
+def read_history(
+    console_db: sqlite3.Connection,
+    store: sqlite3.Connection,
+    run_id: str,
+    wanted: Mapping[str, set[tuple[str, bool]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """For each card, the sessions of the runs before this one that did the work it met in this run (the same node,
+    the same role): whether the card was pushed to the session at its start, and the pits the session fell into.
+    A card not pushed at a session's start was absent there, whether it was withheld or did not exist yet."""
+    if not wanted:
+        return {}
+    began = console_db.execute("SELECT created_at FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+    start_of = to_epoch(began[0]) if began else None
+    if start_of is None:
+        return {}
+    earlier = {
+        run
+        for run, created in console_db.execute("SELECT run_id, created_at FROM runs")
+        if run != run_id and (to_epoch(created) or 0) < start_of
+    }
+    if not earlier:
+        return {}
+    roles = set().union(*wanted.values())
+    handles: dict[str, list[str]] = defaultdict(
+        list
+    )  # console session -> the Runtime's handles of it
+    session_of: dict[str, str] = {}  # Runtime handle -> console session
+    for handle, ref in store.execute("SELECT session_handle, session_ref FROM sessions"):
+        sid = str(ref).split("#")[0]
+        handles[sid].append(handle)
+        session_of[handle] = sid
+    sids: dict[str, tuple[str, bool, str]] = {}  # console session -> node, verifier, run
+    marks = ",".join("?" * len(earlier))
+    for run, sid, context in console_db.execute(
+        f"SELECT run_id, session_id, context FROM run_sessions WHERE run_id IN ({marks})",
+        tuple(sorted(earlier)),
+    ):
+        name = str(context or "")
+        node = name[5:] if name.startswith("node=") else name
+        role = (node.removesuffix("/verify"), node.endswith("/verify"))
+        if role in roles and sid in handles:
+            sids[sid] = (*role, run)
+    if not sids:
+        return {}
+    theirs = {handle for sid in sids for handle in handles[sid]}
+    refs = sorted(wanted)
+    shown: dict[tuple[str, str], list[tuple[float | None, str, str]]] = defaultdict(
+        list
+    )  # (session, card) -> when, pushed or withheld, trigger
+    marks = ",".join("?" * len(refs))
+    for handle, record, kind, payload, created in store.execute(
+        "SELECT session_handle, record_ref, exposure_kind, payload_json, created_at "
+        f"FROM receipts WHERE kind = 'view_exposure' AND record_ref IN ({marks})",
+        tuple(refs),
+    ):
+        if handle not in theirs or kind not in ("pushed", "withheld"):
+            continue
+        body = json.loads(payload or "{}")
+        trigger = str(body.get("trigger") or "")
+        if not trigger:
+            trigger = (
+                "after_failure"
+                if "after_failure" in str(body.get("dedupe_key") or "")
+                else "session_start"
+            )
+        shown[(session_of[handle], record)].append((to_epoch(created), kind, trigger))
+    results: dict[str, list[tuple[float | None, Mapping[str, Any]]]] = defaultdict(list)
+    mine = sorted(theirs)
+    for index in range(
+        0, len(mine), 500
+    ):  # SQLite bounds the number of marks a statement may carry
+        part = mine[index : index + 500]
+        marks = ",".join("?" * len(part))
+        for handle, payload, created in store.execute(
+            "SELECT session_handle, event_json, created_at FROM evidence_events "
+            f"WHERE kind = 'result' AND session_handle IN ({marks})",
+            tuple(part),
+        ):
+            results[session_of[handle]].append((to_epoch(created), json.loads(payload or "{}")))
+    history: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sid, (node, verifier, run) in sids.items():
+        pits = [
+            {"at": pit["at"], "signatures": pit["signatures"]}
+            for pit in _find_pits(results.get(sid, []), sid, None)
+        ]
+        for record in refs:
+            if (node, verifier) not in wanted[record]:
+                continue
+            pushes = [
+                at
+                for at, kind, trigger in shown.get((sid, record), [])
+                if kind == "pushed" and trigger != "after_failure"
+            ]
+            history[record].append(
+                {"run": run, "start": min(pushes) if pushes else None, "pits": pits}
+            )
+    return history
 
 
 def read_outbox(runtime_root: Path, note_refs: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -647,43 +764,57 @@ def _follows(
     return check(calls)
 
 
+def _split_pits(
+    session_pits: list[Mapping[str, Any]], delivered: float | None
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+    """A session's pits in two: those met before the card reached the session (all of them when it never did), and
+    those met after it was delivered."""
+    if delivered is None:
+        return list(session_pits), []
+    return (
+        [pit for pit in session_pits if (pit["at"] or 0) <= delivered + RECALL_GRACE],
+        [pit for pit in session_pits if (pit["at"] or 0) > delivered + RECALL_GRACE],
+    )
+
+
 def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -> None:
     """Fill in what happened to one card in the run and whether the evidence says it helped, hurt, both or neither.
 
-    A hit is the card's own pit: a signature only this card claims was among a failed command's. A hit is evidence
-    against the card only when the card was there to prevent it (pushed before the pit) and for it only when the
-    card was withheld: the pit that brought a card in through an after-failure recall is not evidence against it.
-    A failed node attempt is charged to the card only for the card's own pit in it — a node fails for many reasons,
-    and every card withheld from that attempt would otherwise share the blame."""
+    A hit is the card's own pit: a signature only this card claims was among a failed command's. A pit met before the
+    card reached the session is evidence for the card, whether it was withheld there or an after-failure recall
+    brought it in on the strength of that very pit; one met after the card was delivered (at the session's start, or
+    by such a recall) is evidence against it. A failed node attempt is charged to a withheld card only for the card's
+    own pit in it — a node fails for many reasons, and every card withheld from that attempt would otherwise share
+    the blame."""
     own = {
         "pushed": [0, 0],
         "withheld": [0, 0],
-    }  # [sessions with a hit, sessions that had a failure to judge by]
+    }  # [sessions with a hit, sessions that had a failure to judge by]: pits met after the card came, pits met without it
     followed = {
         "pushed": [0, 0],
         "withheld": [0, 0],
     }  # [sessions that did as the card says, sessions with a command to judge by]
+    from_start = [
+        0,
+        0,
+    ]  # sessions that had the card from their start: [with its pit after that, all of them]
     cost = {"pushed": 0.0, "withheld": 0.0}  # minutes lost to the card's own pit, by arm
     reasons: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     for sid, arms in card["sessions"].items():
         session = sessions[sid]
         arm = "pushed" if "pushed" in arms else "withheld"
-        hits: list[Mapping[str, Any]] = []
-        judged = False
-        if card["signatures"]:
-            pushed_at = card["pushed_at"].get(sid)
-            candidates = [
-                pit
-                for pit in pits.get(sid, [])
-                if arm == "withheld"
-                or (pushed_at is not None and (pit["at"] or 0) > pushed_at + RECALL_GRACE)
-            ]
-            judged = bool(candidates)
-            hits = [pit for pit in candidates if _own_pit(card, pit, shared)]
-            if judged:
-                own[arm][1] += 1
-                own[arm][0] += bool(hits)
+        delivered = card["pushed_at"].get(sid)
+        met, after = _split_pits(pits.get(sid, []), delivered)
+        hits = {
+            key: [pit for pit in group if _own_pit(card, pit, shared)]
+            for key, group in (("withheld", met), ("pushed", after))
+        }
+        judged = bool(card["signatures"]) and bool(met or after)
+        for key, group in (("withheld", met), ("pushed", after)):
+            if card["signatures"] and group:
+                own[key][1] += 1
+                own[key][0] += bool(hits[key])
         verdict = _follows(card, session, calls.get(sid, []))
         if judged or verdict is not None:
             history.append(
@@ -694,28 +825,31 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
                     "attempt": session["attempt"],
                     "status": session["attempt_status"],
                     "arm": arm,
+                    # the card reached this session only after a failure in it brought it in
+                    "after_recall": arm == "pushed" and card["recall_at"].get(sid) == delivered,
                     "at": card["shown_at"].get(sid),
-                    "own_pit": bool(hits) if judged else None,
+                    "own_pit": bool(hits["withheld"] or hits["pushed"]) if judged else None,
                     "followed": None if verdict is None else verdict == "followed",
                 }
             )
         if verdict is not None:
             followed[arm][1] += 1
             followed[arm][0] += verdict == "followed"
-        if not hits:
+        if delivered is not None and card["recall_at"].get(sid) != delivered:
+            from_start[1] += 1
+            from_start[0] += bool(hits["pushed"])
+        if hits["pushed"]:
+            cost["pushed"] += sum(pit["minutes"] for pit in hits["pushed"])
+        if not hits["withheld"]:
             continue
-        if arm == "pushed":
-            cost["pushed"] += sum(pit["minutes"] for pit in hits)
-            continue
+        first, last = hits["withheld"][0], hits["withheld"][-1]
         failed = not session["verifier"] and session["attempt_status"] == "failed"
         # the attempt ended still in the card's pit: nothing after the pit got the node through
-        stuck = (
-            failed and session["attempt_ended"] is not None and hits[-1].get("recovered") is None
-        )
+        stuck = failed and session["attempt_ended"] is not None and last.get("recovered") is None
         minutes = (
-            _minutes(hits[-1]["at"], session["attempt_ended"])
+            _minutes(last["at"], session["attempt_ended"])
             if stuck
-            else sum(pit["minutes"] for pit in hits)
+            else sum(pit["minutes"] for pit in hits["withheld"])
         )
         cost["withheld"] += minutes
         reasons.append(
@@ -724,15 +858,16 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
                 "node": session["node"],
                 "verifier": session["verifier"],
                 "attempt": session["attempt"],
-                "at": hits[0]["at"],
+                "at": first["at"],
                 "minutes": round(minutes),
                 "failed_attempt": failed,
-                "command": hits[0]["commands"][0] if hits[0]["commands"] else None,
+                "command": first["commands"][0] if first["commands"] else None,
             }
         )
     card["pits"] = own
     card["cost"] = {arm: round(minutes) for arm, minutes in cost.items()}
     card["followed"] = followed
+    card["from_start"] = from_start
     card["reasons"] = sorted(reasons, key=lambda reason: -(reason.get("minutes") or 0))
     card["history"] = history
     card["benefit"] = _benefit(card)
@@ -751,9 +886,9 @@ def _judged(card: Mapping[str, Any], arm: str) -> int:
 def _benefit(card: Mapping[str, Any]) -> str:
     """positive, negative, mixed or neutral, on evidence only.
 
-    For the card: its own pit in a session it was withheld from; the agent not doing as it says when withheld while
-    every session it was pushed to did. Against it: the mirror image with the arms swapped. A card nothing can judge
-    either way is neutral, however many times it was pushed."""
+    For the card: its own pit met in a session before the card reached it; the agent not doing as it says when
+    withheld while every session it was pushed to did. Against it: the mirror image with the arms swapped. A card
+    nothing can judge either way is neutral, however many times it was pushed."""
     pushed, withheld = card["followed"]["pushed"], card["followed"]["withheld"]
     followed = (
         pushed[1] >= CARD_FOLLOW_MIN and pushed[0] == pushed[1] and withheld[1] > withheld[0]
@@ -781,6 +916,16 @@ def _evidence(card: Mapping[str, Any]) -> list[str]:
                 f"{name} {own[arm][1]} 个会话中 {own[arm][0]} 个出现对应故障{lost}"
                 + ("（上限）" if arm == "withheld" and lost else "")
             )
+    started = card["from_start"]
+    if started[1] and card["signatures"] and not started[0]:
+        # delivered from the session's start, and its pit did not show: what there is to say when a card kept its pit away
+        lines.append(f"已下发的 {started[1]} 个会话均未出现对应故障")
+    earlier = card.get("earlier")
+    if earlier:
+        text = f"此前 {earlier['runs']} 次运行：未下发 {earlier['without'][1]} 个会话中 {earlier['without'][0]} 个出现对应故障"
+        if earlier["with"][1]:
+            text += f"；已下发 {earlier['with'][1]} 个会话中 {earlier['with'][0]} 个出现"
+        lines.append(text)
     for arm, name in (("withheld", "未下发的"), ("pushed", "已下发的")):
         missed = followed[arm][1] - followed[arm][0]
         if missed > 0:
@@ -790,6 +935,29 @@ def _evidence(card: Mapping[str, Any]) -> list[str]:
     if card["origin"]:
         lines.append(f"本次运行产出（节点 {card['origin']['node']}）")
     return lines
+
+
+def _earlier(
+    card: Mapping[str, Any], sessions: list[Mapping[str, Any]] | None, shared: set[str]
+) -> dict[str, Any] | None:
+    """Over the runs before this one: in how many sessions of the work the card met in this run its own pit occurred,
+    in those that had it from their start and in those that did not (``[with the pit, sessions]``); None when there
+    is nothing to compare (a card without a signature of its own, or no earlier session of that work)."""
+    if not card["signatures"] or not sessions:
+        return None
+    tally = {"with": [0, 0], "without": [0, 0]}
+    runs: set[str] = set()
+    for session in sessions:
+        runs.add(session["run"])
+        start = session["start"]
+        arm = "with" if start is not None else "without"
+        tally[arm][1] += 1
+        tally[arm][0] += any(
+            _own_pit(card, pit, shared)
+            for pit in session["pits"]
+            if start is None or (pit["at"] or 0) > start + RECALL_GRACE
+        )
+    return {"runs": len(runs), **tally}
 
 
 def _pit_at(pits: list[Mapping[str, Any]], at: float) -> Mapping[str, Any] | None:
@@ -923,8 +1091,10 @@ def build(
     memory: Mapping[str, Any],
     outbox: Mapping[str, Mapping[str, Any]],
     release: Release | None,
+    earlier: Mapping[str, list[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """The backflow view of one run from what was read; pure, so it can be tested on fixtures."""
+    """The backflow view of one run from what was read; pure, so it can be tested on fixtures. ``earlier`` is what
+    ``read_history`` found about the runs before this one, by record."""
     sessions = run["sessions"]
     exposures = [item for item in memory["exposures"] if item["session_id"] in sessions]
     pits = {sid: items for sid, items in memory["pits"].items() if sid in sessions}
@@ -972,6 +1142,7 @@ def build(
             "sessions": defaultdict(set),
             "shown_at": {},
             "pushed_at": {},
+            "recall_at": {},  # when an after-failure recall first brought the card into the session
             "sent_nodes": set(),
             "pushed": Counter(),
             "withheld": Counter(),
@@ -994,6 +1165,8 @@ def build(
         if item["kind"] == "pushed":  # whenever and however it reached the session
             card["pushed_at"][sid] = min(at, card["pushed_at"].get(sid, at))
             card["sent_nodes"].add(session["node"])
+            if item["trigger"] == "after_failure":
+                card["recall_at"][sid] = min(at, card["recall_at"].get(sid, at))
         if item["trigger"] == "after_failure":
             card["after_failure"][item["kind"]] += 1
             after_failure[item["kind"]] += 1
@@ -1017,11 +1190,12 @@ def build(
         )
         card["sessions"] = {sid: set(arms) for sid, arms in card["sessions"].items()}
         _judge_card(card, sessions, pits, calls, shared)
+        card["earlier"] = _earlier(card, (earlier or {}).get(record_ref) or [], shared)
         card["evidence"] = _evidence(card)
         for key in ("pushed", "withheld", "after_failure"):
             card[key] = dict(card[key])
         card["sent_nodes"] = sorted(card["sent_nodes"])
-        for key in ("sessions", "shown_at", "pushed_at"):
+        for key in ("sessions", "shown_at", "pushed_at", "recall_at", "from_start"):
             card.pop(key, None)
     for note in notes:  # the card this note became, shown again later in the run
         ref = "rr_" + note["memory_id"] if note["in_library"] else None
@@ -1092,6 +1266,7 @@ def backflow(
         return {"run_id": run_id, "error": "run not found"}
     errors: dict[str, str] = {}
     memory: dict[str, Any] = {"exposures": [], "pits": {}, "notes": [], "handles": {}}
+    earlier: dict[str, list[dict[str, Any]]] = {}
     outbox: dict[str, dict[str, Any]] = {}
     release = None
     if runtime_root is None:
@@ -1107,6 +1282,12 @@ def backflow(
                 memory = read_memory(store, run)
             except sqlite3.Error as exc:
                 errors["store"] = f"Runtime store unreadable: {type(exc).__name__}"
+            try:
+                earlier = read_history(
+                    console_db, store, run_id, _wanted(memory["exposures"], run["sessions"])
+                )
+            except sqlite3.Error as exc:
+                errors["history"] = f"earlier runs unreadable: {type(exc).__name__}"
             finally:
                 store.close()
         try:
@@ -1118,6 +1299,6 @@ def backflow(
             errors["release"] = release.error
     memory["calls"] = read_calls(console_db, run_id)
     memory["failures"] = read_failures(console_db, run)
-    view = build(run, memory, outbox, release)
+    view = build(run, memory, outbox, release, earlier)
     view["errors"] = errors
     return view

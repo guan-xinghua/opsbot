@@ -290,7 +290,32 @@ class Disk:
         memory["calls"] = backflow.read_calls(console.db, RUN)
         memory["failures"] = backflow.read_failures(console.db, run)
         outbox = backflow.read_outbox(self.root, [note["record_ref"] for note in memory["notes"]])
-        return build(run, memory, outbox, backflow.Release(self.root))
+        earlier = backflow.read_history(
+            console.db, store.db, RUN, backflow._wanted(memory["exposures"], run["sessions"])
+        )
+        return build(run, memory, outbox, backflow.Release(self.root), earlier)
+
+
+class Earlier:
+    """A run before the one the page is open on: its row among the console's runs, and its sessions."""
+
+    def __init__(
+        self, console: Console, store: Store, run_id: str, created: str = "2026-12-14T08:00:00Z"
+    ) -> None:
+        self.console, self.store, self.run_id = console, store, run_id
+        console.db.execute("INSERT INTO runs VALUES (?, 'completed', ?, NULL)", (run_id, created))
+
+    def session(self, sid: str, node: str, *, verifier: bool = False) -> None:
+        self.console.db.execute(
+            "INSERT INTO run_sessions VALUES (?, ?, ?, ?)",
+            (
+                self.run_id,
+                sid,
+                "verifier" if verifier else "executor",
+                f"node={node}{'/verify' if verifier else ''}",
+            ),
+        )
+        self.store.session(sid)
 
 
 @pytest.fixture
@@ -426,7 +451,11 @@ def test_a_card_whose_own_pit_was_hit_while_it_was_withheld_helped(world) -> Non
         "withheld": [1, 1],
     }  # nothing failed in p1: nothing to judge
     assert card["cost"] == {"pushed": 0, "withheld": 28}
-    assert card["evidence"] == ["未下发的 1 个会话中 1 个出现对应故障，耗时 28 分钟（上限）"]
+    assert card["evidence"] == [
+        "未下发的 1 个会话中 1 个出现对应故障，耗时 28 分钟（上限）",
+        "已下发的 1 个会话均未出现对应故障",
+    ]
+    assert card["history"][0]["after_recall"] is False
     event = events_of(view, "pit_without")[0]
     assert (event["minutes"], event["failed_attempt"], event["node"]) == (
         28,
@@ -481,12 +510,13 @@ def test_a_pit_the_agent_got_out_of_is_charged_only_its_own_minutes(world) -> No
     assert card["cost"]["withheld"] == 1 and card["benefit"] == "positive"
 
 
-def test_a_pit_that_brought_a_card_in_is_not_held_against_it(world) -> None:
+def test_the_pit_that_brought_a_card_in_counts_for_it(world) -> None:
     console, store, disk = world
     disk.activate("r1")
     disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
     console.session("e1", "kernel-bringup")
     store.session("e1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
     store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
     store.expose(
         "e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:10:01Z", trigger="after_failure"
@@ -494,20 +524,34 @@ def test_a_pit_that_brought_a_card_in_is_not_held_against_it(world) -> None:
     store.result("e1", "2026-12-15T08:10:04Z", ok=True)
     store.result(
         "e1", "2026-12-15T08:11:00Z", ok=False, signature=OTHER
-    )  # another pit: not this card's
+    )  # another pit after the card came: not this card's
     view = disk.read(console, store)
     card = card_of(view, CARD_TTK_DEVICE)
-    assert card["benefit"] == "neutral"
-    assert card["pits"] == {"pushed": [0, 1], "withheld": [0, 0]}
+    # held back at the start, the pit came: the card is what the run did without, and what got it out
+    assert card["benefit"] == "positive"
+    assert card["pits"] == {"pushed": [0, 1], "withheld": [1, 1]}
+    assert card["cost"] == {"pushed": 0, "withheld": 0}
+    assert card["evidence"] == ["未下发的 1 个会话中 1 个出现对应故障"]
     assert card["after_failure"] == {"pushed": 1} and card["pushed"] == {}
-    recall = events_of(view, "recall")[0]
-    assert (recall["benefit"], recall["recovered_in"], recall["command"]) == ("positive", 4, "make")
-    assert view["counters"] == {
-        "pushed": {"executor": 1},
-        "withheld": {},
-        "after_failure_pushed": 1,
-        "after_failure_withheld": 0,
-    }
+    assert card["history"] == [
+        {
+            "session_id": "e1",
+            "node": "kernel-bringup",
+            "verifier": False,
+            "attempt": None,
+            "status": None,
+            "arm": "pushed",
+            "after_recall": True,
+            "at": backflow.to_epoch("2026-12-15T08:05:00Z"),
+            "own_pit": True,
+            "followed": None,
+        }
+    ]
+    assert [(event["kind"], event["benefit"]) for event in view["timeline"]] == [
+        ("withheld", "neutral"),
+        ("pit_without", "positive"),
+        ("recall", "positive"),
+    ]
 
 
 def test_a_recall_after_which_the_same_error_comes_straight_back_did_not_help(world) -> None:
@@ -524,7 +568,99 @@ def test_a_recall_after_which_the_same_error_comes_straight_back_did_not_help(wo
     store.result("e1", "2026-12-15T08:11:00Z", ok=False, signature=SIG)  # the card did not take
     view = disk.read(console, store)
     assert events_of(view, "recall")[0]["benefit"] == "neutral"
-    assert card_of(view, CARD_TTK_DEVICE)["pits"] == {"pushed": [1, 1], "withheld": [0, 0]}
+    # the first pit was met without the card, the second with it: each is charged where it belongs
+    card = card_of(view, CARD_TTK_DEVICE)
+    assert card["pits"] == {"pushed": [1, 1], "withheld": [1, 1]}
+    assert card["benefit"] == "positive"  # one session against it is not harm
+    assert card["history"][0]["own_pit"] is True
+
+
+def test_a_delivered_card_whose_pit_showed_is_not_said_to_have_kept_it_away(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    for sid in ("p1", "p2"):
+        console.session(sid, "kernel-bringup")
+        store.session(sid)
+        store.expose(sid, "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    store.result("p1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.result("p1", "2026-12-15T08:10:04Z", ok=True)
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    assert card["pits"] == {"pushed": [1, 1], "withheld": [0, 0]}
+    assert card["evidence"] == ["已下发的 1 个会话中 1 个出现对应故障"]
+
+
+def test_the_runs_before_this_one_say_how_often_the_pit_shows_without_the_card(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SHARED, SIG])
+    disk.card("r1", "problem-advice", "advice")  # no signature of its own
+    disk.card("r1", "problem-other", "other", signatures=[OTHER, SHARED])  # SHARED is generic
+    for sid in ("e1", "v1"):
+        console.session(sid, "kernel-bringup", verifier=sid == "v1")
+        store.session(sid)
+    console.session("x1", "aclnn-impl-smoke")
+    store.session("x1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    store.expose("v1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    store.expose("e1", "rr_problem-advice", "pushed", "2026-12-15T08:05:00Z")
+    store.expose("x1", "rr_problem-other", "withheld", "2026-12-15T08:05:00Z")
+    old = Earlier(console, store, "run0")
+    old.session("a1", "kernel-bringup")
+    old.session("a2", "kernel-bringup")
+    old.session("a3", "kernel-bringup", verifier=True)
+    old.session("b1", "kernel-bringup")
+    old.session("b2", "kernel-bringup")
+    old.session("c1", "aclnn-impl-smoke")
+    store.expose("b1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-14T08:05:00Z")
+    store.expose("b2", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-14T08:05:00Z")
+    store.result("a1", "2026-12-14T08:12:00Z", ok=False, signature=SIG)  # without the card
+    store.result("a2", "2026-12-14T08:12:00Z", ok=False, signature=SHARED)  # the generic error only
+    store.result(
+        "a3", "2026-12-14T08:12:00Z", ok=False, signature=SIG
+    )  # the verifier's own session
+    store.result("b1", "2026-12-14T08:12:00Z", ok=False, signature=SIG)  # with the card, and still
+    store.result(
+        "c1", "2026-12-14T08:12:00Z", ok=False, signature=OTHER
+    )  # other work: counted for its own card only
+    older = Earlier(console, store, "run-1", created="2026-12-13T08:00:00Z")
+    older.session("z1", "kernel-bringup")
+    store.result("z1", "2026-12-13T08:12:00Z", ok=False, signature=SIG)
+    later = Earlier(console, store, "run2", created="2026-12-16T08:00:00Z")
+    later.session("n1", "kernel-bringup")
+    store.result("n1", "2026-12-16T08:12:00Z", ok=False, signature=SIG)  # a later run: not compared
+    view = disk.read(console, store)
+    card = card_of(view, CARD_TTK_DEVICE)
+    # the two earlier runs' sessions of the work this card met here (the node's executors, and its verifiers): 4
+    # without the card, 3 with the pit; 2 with it from the start, 1 with the pit all the same
+    assert card["earlier"] == {"runs": 2, "with": [1, 2], "without": [3, 4]}
+    assert card["evidence"] == [
+        "已下发的 1 个会话均未出现对应故障",
+        "此前 2 次运行：未下发 4 个会话中 3 个出现对应故障；已下发 2 个会话中 1 个出现",
+    ]
+    # a card only held back is compared on the same grounds; one without a signature of its own cannot be
+    assert card_of(view, "problem-other")["earlier"] == {
+        "runs": 1,
+        "with": [0, 0],
+        "without": [1, 1],
+    }
+    assert card_of(view, "problem-advice")["earlier"] is None
+    assert card_of(view, "problem-advice")["evidence"] == []
+
+
+def test_a_run_nothing_came_before_has_no_earlier_runs_to_compare_with(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    console.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    later = Earlier(console, store, "run2", created="2026-12-16T08:00:00Z")
+    later.session("n1", "kernel-bringup")
+    store.result("n1", "2026-12-16T08:12:00Z", ok=False, signature=SIG)
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    assert card["earlier"] is None
+    assert card["evidence"] == ["已下发的 1 个会话均未出现对应故障"]
 
 
 def test_a_node_failure_is_not_blamed_on_every_card_withheld_from_it(world) -> None:

@@ -42,6 +42,7 @@ function card(over: Partial<BackflowCard>): BackflowCard {
     cost: { pushed: 0, withheld: 0 },
     followed: { pushed: ZERO, withheld: ZERO },
     evidence: [],
+    earlier: null,
     origin: null,
     sent_nodes: [],
     history: [],
@@ -89,6 +90,7 @@ const GOOD = card({
       attempt: 1,
       status: 'passed',
       arm: 'pushed',
+      after_recall: false,
       at: 1797370000,
       own_pit: null,
       followed: true,
@@ -248,6 +250,68 @@ describe('ExperiencePanel', () => {
     await quiet.trigger('click')
     expect(quiet.find('.ex-detail').text()).toContain('该卡片暂无正文')
     expect(quiet.find('.ex-detail').text()).toContain('该卡片的执行方式无法从命令中识别')
+  })
+
+  it('says when a card reached a session only after a failure, and counts a control card on this run alone', async () => {
+    // held back when the session began, the pit came, the recall brought it in: the row says so
+    const RECALLED = card({
+      record_ref: 'rr_problem-recalled',
+      title: 'setsid 后台启动命令超时 124',
+      benefit: 'positive',
+      pushed: {},
+      withheld: { executor: 1 },
+      after_failure: { pushed: 1 },
+      sent_nodes: ['setup-xpu-server'],
+      pits: { pushed: ZERO, withheld: [1, 1] },
+      evidence: [
+        '未下发的 1 个会话中 1 个出现对应故障',
+        '此前 14 次运行：未下发 25 个会话中 4 个出现对应故障；已下发 1 个会话中 0 个出现',
+      ],
+      earlier: { runs: 14, with: [0, 1], without: [4, 25] },
+      history: [
+        {
+          session_id: 'b579027b177c',
+          node: 'setup-xpu-server',
+          verifier: false,
+          attempt: 1,
+          status: 'passed',
+          arm: 'pushed',
+          after_recall: true,
+          at: 1797399791,
+          own_pit: true,
+          followed: null,
+        },
+      ],
+    })
+    // its pit showed in earlier runs only: nothing this run can be credited with
+    const HISTORY_ONLY = card({
+      record_ref: 'rr_problem-history-only',
+      title: '只在此前运行里出过故障',
+      pushed: {},
+      withheld: { executor: 1 },
+      evidence: ['此前 9 次运行：未下发 9 个会话中 1 个出现对应故障'],
+      earlier: { runs: 9, with: [0, 0], without: [1, 9] },
+    })
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({ ...VIEW, cards: [HISTORY_ONLY, RECALLED, ...VIEW.cards] }),
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('.ex-summary').text()).toContain('召回经验卡 5 张：正向 2、负面 1、无明显效果 2')
+    expect(wrapper.find('.ex-summary').text()).toContain('对照组 2 张（1 张出现对应故障）')
+    const row = wrapper.findAll('.ex-card:not(.ex-card--note)')[1]!
+    expect(row.find('.ex-effect').text()).toBe('正向')
+    expect(row.find('.ex-line').text()).toBe(
+      '下发至 1 个节点，失败后召回 1 次；未下发的 1 个会话中 1 个出现对应故障',
+    )
+    await row.trigger('click')
+    const detail = row.find('.ex-detail').text()
+    expect(detail).toContain('未下发的 1 个会话中 1 个出现对应故障')
+    expect(detail).toContain('此前 14 次运行：未下发 25 个会话中 4 个出现对应故障；已下发 1 个会话中 0 个出现')
+    expect(detail).toContain('未下发 1 次（对照组）')
+    const cells = row.findAll('.ex-tr:not(.ex-tr--head) span').map((cell) => cell.text())
+    expect(cells.slice(0, 3)).toEqual(['setup-xpu-server 第 1 次', '失败后', '是'])
   })
 
   it('keeps the cards that were held back as the control in a fold, and filters the list by effect', async () => {

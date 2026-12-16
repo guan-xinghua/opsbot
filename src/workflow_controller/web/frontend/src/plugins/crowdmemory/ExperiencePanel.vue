@@ -141,8 +141,10 @@ const summary = computed(() => {
     notesInLibrary: notes.value.filter((note) => note.in_library).length,
     notesRecalled: notes.value.filter((note) => note.recalled > 0).length,
     control: controlCards.value.length,
-    // 没送、可没送的那些会话踩了它讲的坑：这张卡用得上的证据
-    controlUseful: controlCards.value.filter((card) => card.evidence.some((line) => line.includes('出现对应故障'))).length,
+    // 没送、可没送的那些会话踩了它讲的坑：这张卡用得上的证据（只看这次运行，此前运行的对照不算）
+    controlUseful: controlCards.value.filter((card) =>
+      card.evidence.some((line) => line.startsWith('未下发的') && line.includes('出现对应故障')),
+    ).length,
   }
 })
 const empty = computed(
@@ -453,7 +455,7 @@ function rowClass(event: BackflowEvent): string {
                       >{{ sessionLabel(row) }}</a
                     >
                   </span>
-                  <span>{{ row.arm === 'pushed' ? '是' : '否' }}</span>
+                  <span>{{ row.arm === 'pushed' ? (row.after_recall ? '失败后' : '是') : '否' }}</span>
                   <span :class="{ 'ex-mark-bad': row.own_pit === true }">{{ yesNo(row.own_pit) }}</span>
                   <span :class="{ 'ex-mark-bad': row.followed === false }">{{ yesNo(row.followed) }}</span>
                   <span>{{ row.status ? STATUS_LABELS[row.status] ?? row.status : '—' }}</span>

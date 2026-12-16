@@ -38,7 +38,7 @@ from workflow_controller.plugin.base import Plugin
 from workflow_controller.session.events import EventType
 from workflow_controller.support.tasks import spawn
 
-from .backflow import backflow, open_read_only
+from .backflow import CARDS_TTL, backflow, backflow_cards, open_read_only
 from .bridge import (
     METADATA_KEY,
     RecallSession,
@@ -395,6 +395,9 @@ class CrowdMemoryPlugin(Plugin):
         self.sessions: dict[str, RecallSession] = {}
         self.totals: Counter[str] = Counter()
         self._web_router = None
+        self._cards: tuple[float, dict[str, Any]] | None = (
+            None  # when the cards were last read over every run
+        )
 
     @staticmethod
     def _new_client(settings: BridgeSettings) -> IngressClient | None:
@@ -1672,10 +1675,9 @@ class CrowdMemoryPlugin(Plugin):
 
     def backflow_view(self, run_id: str) -> dict[str, Any]:
         """One run's backflow view: the console's event log, and the Runtime's files next to its socket."""
-        root = None  # left out when the endpoint cannot be read: the view then names it
-        if self.settings.endpoint is not None:
-            with contextlib.suppress(EndpointError):
-                root = Path(load_endpoint(self.settings.endpoint).socket_path).parent
+        root = (
+            self._runtime_root()
+        )  # left out when the endpoint cannot be read: the view then names it
         resolver = self._ctx.services.events_db_resolver
         if resolver is None:  # the kernel gave this plugin no event log to read
             return {
@@ -1687,6 +1689,31 @@ class CrowdMemoryPlugin(Plugin):
         except (TypeError, ValueError):
             console_db = None
         return backflow(run_id, open_read_only(console_db), root)
+
+    def cards_view(self, *, refresh: bool = False) -> dict[str, Any]:
+        """The cards over every run, read again once the last reading is ``CARDS_TTL`` old or ``refresh`` is set:
+        it walks every run, which takes seconds on a long event log."""
+        if not refresh and self._cards is not None and time.time() - self._cards[0] < CARDS_TTL:
+            return self._cards[1]
+        resolver = self._ctx.services.events_db_resolver
+        if resolver is None:  # the kernel gave this plugin no event log to read
+            return {"error": "the console's event log is not available to plugins"}
+        try:
+            # the event log is one file whatever session is named: it lists every run
+            console_db = Path(resolver(""))
+        except (TypeError, ValueError):
+            console_db = None
+        view = backflow_cards(open_read_only(console_db), self._runtime_root())
+        self._cards = (time.time(), view)
+        return view
+
+    def _runtime_root(self) -> Path | None:
+        """The Runtime's directory, next to its socket; None when the endpoint cannot be read."""
+        if self.settings.endpoint is None:
+            return None
+        with contextlib.suppress(EndpointError):
+            return Path(load_endpoint(self.settings.endpoint).socket_path).parent
+        return None
 
     def listing(self) -> list[dict[str, Any]]:
         """Every session the plugin remembers, most recently touched last."""

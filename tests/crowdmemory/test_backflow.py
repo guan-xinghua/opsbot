@@ -139,8 +139,8 @@ class Console:
 class Store:
     """The Runtime's local store, with the tables the reader looks at."""
 
-    def __init__(self) -> None:
-        self.db = sqlite3.connect(":memory:")
+    def __init__(self, path: str = ":memory:") -> None:
+        self.db = sqlite3.connect(path)
         self.db.executescript(
             """
             CREATE TABLE sessions (session_handle TEXT, session_ref TEXT, ended_at TEXT, domain_status TEXT);
@@ -1100,3 +1100,71 @@ async def test_the_run_page_gets_its_view_over_http_and_is_told_what_could_not_b
     reply = TestClient(app).get(f"/api/v1/plugins/crowdmemory/runs/{RUN}/backflow")
     assert reply.status_code == 503 and "event log" in reply.json()["detail"]
     await unload(blind)
+
+
+def test_the_cards_of_every_run_are_folded_into_one_view(tmp_path: Path) -> None:
+    console, disk = Console(), Disk(tmp_path)
+    console.run()
+    console.db.execute(
+        "INSERT INTO runs VALUES ('run2', 'completed', '2026-12-15T09:00:00Z', NULL)"
+    )
+    disk.activate("r-cards")  # an id of its own: a Release is kept by id across readings
+    disk.card("r-cards", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    store_dir = disk.root / "crowdmemory"  # where the reader takes the Runtime's store from
+    store_dir.mkdir()
+    store = Store(str(store_dir / "local-memory.sqlite3"))
+    for run_id, sid, kind in ((RUN, "p1", "pushed"), ("run2", "w1", "withheld")):
+        console.db.execute(
+            "INSERT INTO run_sessions VALUES (?, ?, 'executor', 'node=kernel-bringup')",
+            (run_id, sid),
+        )
+        store.session(sid)
+        store.expose(sid, "rr_" + CARD_TTK_DEVICE, kind, "2026-12-15T08:05:00Z")
+    store.result("w1", "2026-12-15T08:12:00Z", ok=False, signature=SIG)  # its pit, without the card
+    store.result("w1", "2026-12-15T08:20:00Z", ok=True)
+    store.db.commit()  # the reader opens the store for itself
+    view = backflow.backflow_cards(console.db, disk.root)
+    assert [run["run_id"] for run in view["runs"]] == [RUN, "run2"]  # oldest first
+    assert len(view["cards"]) == 1
+    card = view["cards"][0]
+    assert (card["runs"], card["sessions"], card["title"]) == (2, 2, "card")
+    assert card["pits"] == {"pushed": [0, 0], "withheld": [1, 1]}
+    assert card["cost"] == {"pushed": 0, "withheld": 8}
+    assert card["benefits"] == {
+        "positive": 1,
+        "negative": 0,
+        "mixed": 0,
+        "neutral": 1,
+    }  # once per run
+    assert card["pushed"] == {"executor": 1} and card["withheld"] == {"executor": 1}
+    assert view["counters"]["withheld"] == {"executor": 1}
+    assert view["totals"] == {
+        "cards": 1,
+        "pits": {"pushed": [0, 0], "withheld": [1, 1]},
+        "cost": {"pushed": 0, "withheld": 8},
+        "benefits": {"positive": 1, "negative": 0, "mixed": 0, "neutral": 1},
+    }
+    assert "body" not in card and "history" not in card  # the folded view stays small
+    assert view["sources"]["release"] == "r-cards" and view["errors"] == {}
+
+
+async def test_the_folded_cards_are_served_over_http_and_kept_for_a_minute(tmp_path: Path) -> None:
+    log = tmp_path / "events.db"
+    console = Console(str(log))
+    console.run()
+    root = tmp_path / "runtime"  # no Runtime store and no Release here: the view names both
+    plugin = make_plugin({"endpoint": str(write_endpoint(root, "runtime.sock"))})
+    plugin.install(plugin_context(events_db=log))
+    app = FastAPI()
+    app.include_router(build_router(lambda: plugin))
+    client = TestClient(app)
+    view = client.get("/api/v1/plugins/crowdmemory/backflow/cards").json()
+    assert [run["run_id"] for run in view["runs"]] == [RUN]
+    assert set(view["errors"][RUN]) == {"store", "release"}
+    console.db.execute("INSERT INTO runs VALUES ('later', 'running', '2026-12-16T08:00:00Z', NULL)")
+    assert len(client.get("/api/v1/plugins/crowdmemory/backflow/cards").json()["runs"]) == 1  # kept
+    assert (
+        len(client.get("/api/v1/plugins/crowdmemory/backflow/cards?refresh=true").json()["runs"])
+        == 2
+    )
+    await unload(plugin)

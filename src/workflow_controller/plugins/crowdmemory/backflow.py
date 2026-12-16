@@ -1189,13 +1189,16 @@ def build(
             {"kind": "this_run", "node": origin["node"], "at": origin["at"]} if origin else None
         )
         card["sessions"] = {sid: set(arms) for sid, arms in card["sessions"].items()}
+        card["met"] = len(
+            card["sessions"]
+        )  # how many sessions of the run it was shown to or held from
         _judge_card(card, sessions, pits, calls, shared)
         card["earlier"] = _earlier(card, (earlier or {}).get(record_ref) or [], shared)
         card["evidence"] = _evidence(card)
         for key in ("pushed", "withheld", "after_failure"):
             card[key] = dict(card[key])
         card["sent_nodes"] = sorted(card["sent_nodes"])
-        for key in ("sessions", "shown_at", "pushed_at", "recall_at", "from_start"):
+        for key in ("sessions", "shown_at", "pushed_at", "recall_at"):
             card.pop(key, None)
     for note in notes:  # the card this note became, shown again later in the run
         ref = "rr_" + note["memory_id"] if note["in_library"] else None
@@ -1302,3 +1305,165 @@ def backflow(
     view = build(run, memory, outbox, release, earlier)
     view["errors"] = errors
     return view
+
+
+# ---- every run: the cards folded over all of them -----------------------------------------------------------
+
+CARDS_TTL = 60  # seconds the folded view is kept before it is read again
+
+CARD_KEYS = (
+    "record_ref",
+    "memory_id",
+    "title",
+    "runs",
+    "sessions",
+    "pushed",
+    "withheld",
+    "after_failure",
+    "pits",
+    "cost",
+    "followed",
+    "from_start",
+    "benefits",
+    "sent_nodes",
+)
+BENEFITS = ("positive", "negative", "mixed", "neutral")
+
+
+def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The cards of every run in one view: what each card met, what its own pit cost in the sessions it reached
+    and in those it was held from, and how many runs judged it positive, negative, both or neither. Pure, so it
+    can be tested on views alone."""
+    cards: dict[str, dict[str, Any]] = {}
+    counters: dict[str, Counter] = {key: Counter() for key in ("pushed", "withheld")}
+    after_failure: Counter = Counter()
+    runs: list[dict[str, Any]] = []
+    sources: dict[str, Any] = {}
+    errors: dict[str, dict[str, str]] = {}
+    for view in views:
+        run_id = str(view.get("run_id") or "")
+        runs.append(
+            {
+                "run_id": run_id,
+                "status": view.get("status"),
+                "started": view.get("started"),
+                "ended": view.get("ended"),
+            }
+        )
+        if view.get("errors"):
+            errors[run_id] = dict(view["errors"])
+        if view.get("sources"):
+            sources.update(view["sources"])
+        for key in counters:
+            counters[key].update(view.get("counters", {}).get(key) or {})
+        after_failure["pushed"] += (view.get("counters") or {}).get("after_failure_pushed") or 0
+        after_failure["withheld"] += (view.get("counters") or {}).get("after_failure_withheld") or 0
+        for card in view.get("cards") or []:
+            folded = cards.setdefault(
+                card["record_ref"],
+                {
+                    "record_ref": card["record_ref"],
+                    "memory_id": card.get("memory_id"),
+                    "title": card.get("title") or card["record_ref"],
+                    "runs": 0,
+                    "sessions": 0,
+                    "pushed": Counter(),
+                    "withheld": Counter(),
+                    "after_failure": Counter(),
+                    "pits": {arm: [0, 0] for arm in ("pushed", "withheld")},
+                    "cost": {"pushed": 0, "withheld": 0},
+                    "followed": {arm: [0, 0] for arm in ("pushed", "withheld")},
+                    "from_start": [0, 0],
+                    "benefits": dict.fromkeys(BENEFITS, 0),
+                    "sent_nodes": set(),
+                },
+            )
+            folded["runs"] += 1
+            folded["sessions"] += card["met"]
+            for key in ("pushed", "withheld", "after_failure"):
+                folded[key].update(card.get(key) or {})
+            for arm in ("pushed", "withheld"):
+                for slot in (0, 1):
+                    folded["pits"][arm][slot] += card["pits"][arm][slot]
+                    folded["followed"][arm][slot] += card["followed"][arm][slot]
+                folded["cost"][arm] += card["cost"][arm]
+            for slot in (0, 1):
+                folded["from_start"][slot] += card["from_start"][slot]
+            benefit = card.get("benefit") or "neutral"
+            folded["benefits"][benefit if benefit in BENEFITS else "neutral"] += 1
+            folded["sent_nodes"].update(card.get("sent_nodes") or [])
+    listed = []
+    for folded in cards.values():
+        item = {
+            key: folded[key]
+            for key in CARD_KEYS
+            if key not in ("pushed", "withheld", "after_failure")
+        }
+        for key in ("pushed", "withheld", "after_failure"):
+            item[key] = dict(folded[key])
+        item["sent_nodes"] = sorted(folded["sent_nodes"])
+        listed.append(item)
+    listed.sort(
+        key=lambda item: (
+            BENEFIT_ORDER.get(_benefit_over_runs(item["benefits"]), 9),
+            -item["sessions"],
+            item["title"],
+        )
+    )
+    return {
+        "runs": runs,
+        "counters": {key: dict(value) for key, value in counters.items()}
+        | {
+            "after_failure_pushed": after_failure["pushed"],
+            "after_failure_withheld": after_failure["withheld"],
+        },
+        "totals": {
+            "cards": len(listed),
+            "pits": {
+                arm: [
+                    sum(item["pits"][arm][0] for item in listed),
+                    sum(item["pits"][arm][1] for item in listed),
+                ]
+                for arm in ("pushed", "withheld")
+            },
+            "cost": {
+                arm: sum(item["cost"][arm] for item in listed) for arm in ("pushed", "withheld")
+            },
+            "benefits": {
+                label: sum(item["benefits"][label] for item in listed) for label in BENEFITS
+            },
+        },
+        "cards": listed,
+        "sources": sources,
+        "errors": errors,
+        "built_at": time.time(),
+    }
+
+
+def _benefit_over_runs(benefits: Mapping[str, int]) -> str:
+    """One label for a card judged over several runs: what it was judged most often; neutral last, ties to the
+    worse side."""
+    return max(
+        BENEFITS,
+        key=lambda label: (benefits.get(label, 0), label != "neutral", -BENEFIT_ORDER[label]),
+    )
+
+
+def backflow_cards(
+    console_db: sqlite3.Connection | None, runtime_root: Path | None
+) -> dict[str, Any]:
+    """The cards over every run the console's event log knows; ``error`` alone when the log cannot be read."""
+    if console_db is None:
+        return {"error": "the console's event log is unreadable"}
+    try:
+        run_ids = [
+            str(row[0]) for row in console_db.execute("SELECT run_id FROM runs ORDER BY created_at")
+        ]
+    except sqlite3.Error as exc:
+        return {"error": f"the console's event log is unreadable: {type(exc).__name__}"}
+    views = []
+    for run_id in run_ids:
+        view = backflow(run_id, console_db, runtime_root)
+        if "error" not in view:  # a run the log no longer has: nothing of it to fold
+            views.append(view)
+    return fold_cards(views)

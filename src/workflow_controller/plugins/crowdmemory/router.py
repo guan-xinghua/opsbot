@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The plugin's HTTP surface for the console: the recall status, one session's recall view and a run's backflow."""
+"""The plugin's HTTP surface for the console: the recall status, one session's recall view, a run's backflow and
+the cards over every run."""
 
 from __future__ import annotations
 
@@ -63,6 +64,16 @@ def build_router(resolve: Callable[[], CrowdMemoryPlugin | None]) -> APIRouter:
         view = await asyncio.to_thread(plugin.backflow_view, run_id)
         if view.get("error") == "run not found":
             raise HTTPException(status_code=404, detail=view["error"])
+        if "error" in view:
+            raise HTTPException(status_code=503, detail=view["error"])
+        return view
+
+    @router.get("/backflow/cards")
+    async def every_run_cards(refresh: bool = False) -> dict[str, Any]:
+        """The cards over every run: what each met, what its own pit cost with and without it, and its verdicts."""
+        plugin = _loaded(resolve)
+        # it reads every run of the event log: off the event loop
+        view = await asyncio.to_thread(plugin.cards_view, refresh=refresh)
         if "error" in view:
             raise HTTPException(status_code=503, detail=view["error"])
         return view

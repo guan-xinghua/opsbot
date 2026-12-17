@@ -171,7 +171,7 @@ export async function getRecallStatus(): Promise<RecallStatusView> {
 // ---- 一次运行的知识回流：记忆为这次运行做了什么，这次运行又给了记忆什么 ----
 
 // 卡片在这次运行里的效果：positive = 有证据说明它起了作用；negative = 有证据说明它添了乱；mixed = 两样都有；
-// neutral = 无明显效果（包括样本不足以判定的）
+// neutral = 两样都看不出。它再按 measured 分成“未见差别”和“未出现对应故障”两种说法（见 backflowText 的 readingOf）
 export type BackflowBenefit = 'positive' | 'negative' | 'mixed' | 'neutral'
 
 // 复核未通过的一次节点尝试：哪一个节点、第几次、花了多久，和复核结论的摘要
@@ -223,6 +223,9 @@ export type BackflowCard = {
   // 中心线上账上的状态：trial、verified、suspended
   ledger: string | null
   benefit: BackflowBenefit
+  // 这次运行里有没有可核对的：它讲的故障在某个会话里出现过，或有命令能看出是否按卡片执行。
+  // 没有的话，看不出好坏只是因为无从判断，不是核对过没差别
+  measured: boolean
   // 节点开始时推送、扣留的会话数，执行器和复核会话分开
   pushed: Partial<Record<'executor' | 'verifier', number>>
   withheld: Partial<Record<'executor' | 'verifier', number>>
@@ -234,8 +237,8 @@ export type BackflowCard = {
   cost: { pushed: number; withheld: number }
   // 做法能从命令里认出来的卡：照做的会话数 [有, 可判定]
   followed: { pushed: BackflowPair; withheld: BackflowPair }
-  // 此前运行里，同一节点、同一种会话中，这张卡讲的故障出现了几次：有卡的会话 [出现, 全部]、没卡的会话 [出现, 全部]；
-  // 卡没有自己独有的报错签名，或此前没有这样的会话时为 null
+  // 此前运行里（本控制台的，和设置里列出的别的控制台的），同一节点、同一种会话中，这张卡讲的故障出现了几次：
+  // 有卡的会话 [出现, 全部]、没卡的会话 [出现, 全部]；卡没有自己独有的报错签名，或此前没有这样的会话时为 null
   earlier: { runs: number; with: BackflowPair; without: BackflowPair } | null
   // 这次运行里关于这张卡能说的话，最能说明问题的在前
   evidence: string[]
@@ -318,7 +321,8 @@ export type BackflowView = {
   cards: BackflowCard[]
   notes: BackflowNote[]
   timeline: BackflowEvent[]
-  sources: { release: string | null; release_at: number | null }
+  // history_logs：“此前运行”的对照读了几个控制台的事件库（本控制台的，加上设置里列出的别的控制台的）
+  sources: { release: string | null; release_at: number | null; history_logs: number }
   built_at: number
   // 哪一处数据没读到，为什么
   errors: Record<string, string>

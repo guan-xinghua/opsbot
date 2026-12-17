@@ -226,6 +226,12 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
             "节点总结用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
             "留空则不带令牌；令牌不进设置、不进日志。"
         ),
+        "history_event_logs": (
+            "运行页“经验回流”里“此前 N 次运行”的对照，默认只读这个控制台自己以前的运行。几个控制台并行跑、"
+            "共用同一个记忆服务时，把它们的事件库路径写在这里（console/.workflow-controller/events.db，"
+            "每行一个，或用逗号隔开），对照会把它们都算上；几个控制台共用一份设置时把它们全列上即可，"
+            "自己的那份会自动跳过。只读，不写那些文件；读不了的会在页面上说明。"
+        ),
     }
     # the same lookups the routes perform, on the real plugin class through real discovery
     client = _client({"crowdmemory": type(plugin)})

@@ -260,6 +260,7 @@ class Disk:
         *,
         signatures: list[str] | None = None,
         refs: list[str] | None = None,
+        symptom: str | None = None,
     ) -> None:
         """One more card in a Release: its index entry, gate record, metadata and content."""
         base = self.releases / release
@@ -290,7 +291,7 @@ class Disk:
                             "observed": {"signatures": signatures or []},
                             "evidence_refs": refs or [],
                         },
-                        "symptoms": [{"text": f"{title} 时的现象"}],
+                        "symptoms": [{"text": symptom or f"{title} 时的现象"}],
                         "diagnosis": {"claims": [{"text": "原因是这样"}]},
                         "resolutions": [
                             {"claims": [{"text": "第一步这样做"}, {"text": "第二步那样做"}]}
@@ -589,6 +590,49 @@ def test_a_signature_more_than_one_card_claims_tells_neither_cards_pit(world) ->
     assert card_of(view, "problem-first")["benefit"] == "neutral"
 
 
+def test_an_error_line_without_a_word_of_the_cards_own_tells_no_pit(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card(
+        "r1",
+        "problem-numeric-key",
+        "读 route_cases.json 时报 KeyError: 0",
+        signatures=[backflow._signature_of("KeyError: 0")],
+        symptom="读 route_cases.json 时报 KeyError: 0，脚本退出。",
+    )
+    disk.card(
+        "r1",
+        "problem-named-key",
+        "KeyError: 'cst_tiling_key'",
+        signatures=[backflow._signature_of("KeyError: 'cst_tiling_key'")],
+        symptom="按 cst_tiling_key 读结果表后报 KeyError: 'cst_tiling_key'",
+    )
+    console.session("w1", "kernel-impl:branch-1-run-50pct")
+    store.session("w1")
+    for memory_id in ("problem-numeric-key", "problem-named-key"):
+        store.expose("w1", "rr_" + memory_id, "withheld", "2026-12-15T08:05:00Z")
+    store.result(  # another script's numeric key: the same line as the first card's, not its pit
+        "w1",
+        "2026-12-15T08:12:00Z",
+        ok=False,
+        signature=backflow._signature_of("KeyError: 12"),
+    )
+    view = disk.read(console, store)
+    assert card_of(view, "problem-numeric-key")["benefit"] == "neutral"
+    assert card_of(view, "problem-numeric-key")["pits"] == {
+        "pushed": [0, 0],
+        "withheld": [0, 1],
+    }
+    store.result(
+        "w1",
+        "2026-12-15T08:20:00Z",
+        ok=False,
+        signature=backflow._signature_of("KeyError: 'cst_tiling_key'"),
+    )
+    card = card_of(disk.read(console, store), "problem-named-key")
+    assert card["benefit"] == "positive" and card["pits"]["withheld"] == [1, 1]
+
+
 def test_a_pit_the_agent_got_out_of_is_charged_only_its_own_minutes(world) -> None:
     console, store, disk = world
     disk.activate("r1")
@@ -692,6 +736,23 @@ def test_a_recall_after_which_the_same_error_comes_straight_back_did_not_help(wo
     assert card["pits"] == {"pushed": [1, 1], "withheld": [1, 1]}
     assert card["benefit"] == "positive"  # one session against it is not harm
     assert card["history"][0]["own_pit"] is True
+
+
+def test_a_recall_of_a_card_without_a_signature_of_its_own_is_not_said_to_help(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    console.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    # an advice card, or one the Release no longer holds: nothing ties this failure to it
+    store.expose(
+        "e1", "rr_problem-advice", "pushed", "2026-12-15T08:10:01Z", trigger="after_failure"
+    )
+    store.result("e1", "2026-12-15T08:10:04Z", ok=True)
+    view = disk.read(console, store)
+    assert [(event["benefit"], event["recovered_in"]) for event in events_of(view, "recall")] == [
+        ("neutral", 4)
+    ]
 
 
 def test_a_delivered_card_whose_pit_showed_is_not_said_to_have_kept_it_away(world) -> None:
@@ -1095,6 +1156,111 @@ def test_a_run_nothing_came_before_has_no_earlier_runs_to_compare_with(world) ->
     assert card["evidence"] == ["已下发的 1 个会话均未出现对应故障"]
 
 
+def test_the_runs_before_this_one_are_also_read_from_other_consoles_event_logs(
+    tmp_path: Path,
+) -> None:
+    # two consoles on one memory service: the run the page is open on is in this console's event log, the run before
+    # it in another's; the plugin names the other logs in its settings
+    runtime = tmp_path / "runtime"
+    disk = Disk(runtime)
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    (runtime / "crowdmemory").mkdir()
+    store = Store(str(runtime / "crowdmemory" / "local-memory.sqlite3"))
+    here = Console(str(tmp_path / "here.db"))
+    here.run()
+    here.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    there = Console(str(tmp_path / "there.db"))
+    old = Earlier(there, store, "run0")
+    old.session("a1", "kernel-bringup")
+    store.result("a1", "2026-12-14T08:12:00Z", ok=False, signature=SIG)  # without the card
+    store.db.commit()  # a file-backed store is read through another connection
+    view = backflow.backflow(
+        RUN, here.db, runtime, [tmp_path / "there.db", tmp_path / "nowhere.db"]
+    )
+    assert set(view["errors"]) == {"history"}
+    assert card_of(view, CARD_TTK_DEVICE)["earlier"] == {
+        "runs": 1,
+        "with": [0, 0],
+        "without": [1, 1],
+    }
+    assert view["sources"]["history_logs"] == 2  # this console's and the other one's
+    assert "nowhere.db" in view["errors"]["history"]
+    alone = backflow.backflow(RUN, here.db, runtime)
+    assert card_of(alone, CARD_TTK_DEVICE)["earlier"] is None  # not named in the settings: not read
+    assert alone["sources"]["history_logs"] == 1 and "history" not in alone["errors"]
+
+
+def test_a_console_that_shares_its_settings_skips_its_own_log_among_those_listed(
+    tmp_path: Path,
+) -> None:
+    # consoles that read one settings file all list every console's log; a console must not read its own twice
+    runtime = tmp_path / "runtime"
+    disk = Disk(runtime)
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    (runtime / "crowdmemory").mkdir()
+    store = Store(str(runtime / "crowdmemory" / "local-memory.sqlite3"))
+    here = Console(str(tmp_path / "here.db"))
+    here.run()
+    here.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    there = Console(str(tmp_path / "there.db"))
+    for console, run_id, sid in ((here, "run-1", "z1"), (there, "run0", "a1")):
+        Earlier(console, store, run_id).session(sid, "kernel-bringup")
+        store.result(sid, "2026-12-14T08:12:00Z", ok=False, signature=SIG)  # without the card
+    store.db.commit()
+    every = [tmp_path / "here.db", tmp_path / "there.db", tmp_path / "there.db"]
+    view = backflow.backflow(RUN, here.db, runtime, every, own_log=tmp_path / "here.db")
+    assert card_of(view, CARD_TTK_DEVICE)["earlier"] == {
+        "runs": 2,
+        "with": [0, 0],
+        "without": [2, 2],
+    }
+    assert view["sources"]["history_logs"] == 2 and "history" not in view["errors"]
+    twice = backflow.backflow(RUN, here.db, runtime, every)  # not told which is its own
+    assert card_of(twice, CARD_TTK_DEVICE)["earlier"]["without"] == [3, 3]
+    assert twice["sources"]["history_logs"] == 3
+
+
+def test_a_card_whose_pit_came_in_this_run_is_told_apart_from_one_whose_pit_never_came(
+    world,
+) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", "problem-met", "met", signatures=[SIG])
+    disk.card("r1", "problem-unmet", "unmet", signatures=[OTHER])
+    disk.card("r1", "problem-advice", "advice")
+    for sid in ("e1", "e2"):
+        console.session(sid, "kernel-bringup")
+        store.session(sid)
+    for record in ("rr_problem-met", "rr_problem-unmet", "rr_problem-advice"):
+        store.expose("e1", record, "pushed", "2026-12-15T08:05:00Z")
+        store.expose("e2", record, "withheld", "2026-12-15T08:05:00Z")
+    store.result(
+        "e1", "2026-12-15T08:12:00Z", ok=False, signature=SIG
+    )  # met's own pit, with the card there
+    view = disk.read(console, store)
+    met, unmet, advice = (
+        card_of(view, name) for name in ("problem-met", "problem-unmet", "problem-advice")
+    )
+    assert (met["benefit"], met["measured"]) == (
+        "neutral",
+        True,
+    )  # one session against it: short of 负面
+    assert met["evidence"] == ["已下发的 1 个会话中 1 个出现对应故障"]
+    # the other card's pit is not this card's: there was a failure in the session, but nothing of this card's to compare
+    assert (unmet["benefit"], unmet["measured"]) == ("neutral", False)
+    assert unmet["evidence"] == ["已下发的 1 个会话均未出现对应故障"]
+    assert (advice["benefit"], advice["measured"]) == (
+        "neutral",
+        False,
+    )  # nothing of its own to look for at all
+
+
 def test_a_node_failure_is_not_blamed_on_every_card_withheld_from_it(world) -> None:
     console, store, disk = world
     disk.activate("r1")
@@ -1196,6 +1362,8 @@ def test_one_session_on_a_side_is_too_little_to_call_following_the_cards_doing(w
             "not_followed",
         ),
         ([("python3 -m ttk aclnn -i s.csv", ""), ("python3 -m ttk kernel --help", "")], None),
+        # a look at the process list quotes the run; it is not one
+        ([("ps aux | grep '[p]ython3 -m ttk kernel' -i'; ls -lai", "")], None),
     ],
 )
 def test_ttk_kernel_runs_count_only_when_they_carry_both_flags(calls, expected) -> None:
@@ -1214,6 +1382,14 @@ def test_ttk_kernel_runs_count_only_when_they_carry_both_flags(calls, expected) 
             "not_followed",
         ),
         ([("python3 -m ttk aclnn -i s.csv; source set_env.bash", "")], "not_followed"),
+        # a look at the process list quotes the run; it is not one
+        (
+            [
+                ("ps aux | grep '[p]ython3 -m ttk aclnn'; ls -lai", ""),
+                ("source x/set_env.bash && python3 -m ttk aclnn -i s.csv", ""),
+            ],
+            "followed",
+        ),
         ([("ls", "")], None),
     ],
 )
@@ -1226,8 +1402,35 @@ def test_the_package_is_loaded_before_the_first_ttk_run(calls, expected) -> None
     [
         ([("bash build.sh --soc=ascend950", ""), ("bash custom_opp.run --force", "")], "followed"),
         ([("bash build.sh", "")], "not_followed"),
-        ([("bash custom_opp.run --install-path=x", "")], "not_followed"),
-        ([("grep -n soc build.sh", ""), ("ls", "")], None),
+        # asked for the usage first, then built as the card says
+        (
+            [
+                ("cd op && bash build.sh 2>&1 | tail -5", ""),
+                ("bash build.sh --soc=ascend950 -j8 > /tmp/b.log 2>&1; echo EXIT=$?", ""),
+            ],
+            "followed",
+        ),
+        (
+            [
+                ("bash build.sh --make_clean > /tmp/c.log 2>&1", ""),
+                ("bash custom_opp.run --quiet --force --install-path=x", ""),
+            ],
+            "followed",
+        ),
+        (
+            [("bash custom_opp.run --install-path=x", ""), ("bash custom_opp.run --force", "")],
+            "not_followed",
+        ),
+        # looked inside the package first: that is not an installation
+        (
+            [
+                ("bash custom_opp.run --noexec --target .", ""),
+                ("bash custom_opp.run --list", ""),
+                ("bash custom_opp.run --quiet --install-path=x --force", ""),
+            ],
+            "followed",
+        ),
+        ([("echo a; grep -n SOC op/build.sh", ""), ("ls", "")], None),
     ],
 )
 def test_the_package_is_built_and_installed_as_the_card_says(calls, expected) -> None:

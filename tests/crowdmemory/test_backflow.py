@@ -148,7 +148,8 @@ class Store:
                 kind TEXT, exposure_kind TEXT, session_handle TEXT, record_ref TEXT, payload_json TEXT, created_at TEXT
             );
             CREATE TABLE evidence_events (
-                seq INTEGER PRIMARY KEY, session_handle TEXT, kind TEXT, event_json TEXT, created_at TEXT
+                seq INTEGER PRIMARY KEY, session_handle TEXT, kind TEXT, event_json TEXT, created_at TEXT,
+                occurred_at TEXT
             );
             CREATE TABLE records (
                 record_ref TEXT, title TEXT, summary TEXT, type TEXT, origin_session_ref TEXT, created_at TEXT, topic_key TEXT,
@@ -183,8 +184,10 @@ class Store:
         command: str = "make",
         code: int | None = 1,
         signature: str | None = None,
+        happened: str | None = None,
     ) -> None:
-        """One tool result the Runtime kept: a failed command unless ``ok``."""
+        """One tool result the Runtime kept: a failed command unless ``ok``. ``at`` is when the Runtime received it,
+        ``happened`` when it really happened (the envelope's ``occurred_at``; unknown unless given)."""
         event = {
             "kind": "result",
             "ok": ok,
@@ -194,8 +197,9 @@ class Store:
             "tool_name": "bash",
         }
         self.db.execute(
-            "INSERT INTO evidence_events (session_handle, kind, event_json, created_at) VALUES (?, 'result', ?, ?)",
-            (self.handles[sid], json.dumps(event), at),
+            "INSERT INTO evidence_events (session_handle, kind, event_json, created_at, occurred_at) "
+            "VALUES (?, 'result', ?, ?, ?)",
+            (self.handles[sid], json.dumps(event), at, happened),
         )
 
     def owns(self, record: str, *signatures: str) -> None:
@@ -351,6 +355,9 @@ def test_epochs_are_read_from_every_form_the_console_and_the_runtime_write() -> 
     assert backflow.to_epoch("2026-12-15 08:30:05") == expected
     assert backflow.to_epoch("2026-12-15T08:30:05+00:00") == expected
     assert backflow.to_epoch(expected) == expected
+    assert (
+        backflow.to_epoch("2026-12-15T08:30:05.123456Z") == expected + 0.123456
+    )  # as the Runtime stores occurred_at
     assert backflow.to_epoch(None) is None and backflow.to_epoch("soon") is None
 
 
@@ -414,6 +421,64 @@ def test_a_pit_lasts_until_a_command_that_does_something_succeeds_and_a_look_is_
         [SIG],
     )
     assert second["minutes"] == 0 and "recovered" not in second
+
+
+def test_a_pit_is_dated_by_when_the_result_happened_not_when_the_runtime_received_it(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    console.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    # the kernel reported both at the end of the turn: twelve and eight minutes after they happened
+    store.result(
+        "e1",
+        "2026-12-15T08:22:00Z",
+        ok=False,
+        signature=SIG,
+        happened="2026-12-15T08:10:00Z",
+    )
+    store.result("e1", "2026-12-15T08:33:00Z", ok=True, happened="2026-12-15T08:25:00Z")
+    # the recall that answered the failure went out at 08:20: by the receive time it would come before the pit
+    store.expose(
+        "e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:20:00Z", trigger="after_failure"
+    )
+    at = backflow.to_epoch
+    pit = backflow.read_memory(store.db, backflow.read_run(console.db, RUN))["pits"]["e1"][0]
+    assert (pit["at"], pit["recovered"], pit["minutes"]) == (
+        at("2026-12-15T08:10:00Z"),
+        at("2026-12-15T08:25:00Z"),
+        15,
+    )
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    assert (card["uses"][0]["stuck_minutes"], card["uses"][0]["left_minutes"]) == (10.0, 5.0)
+    # open ten minutes before the card came: not time the agent took on its own, but cut short by the card
+    assert card["self_repair"] == {"pits": 0, "minutes": 0}
+    assert card["truncated"] == {"pits": 1, "minutes": 15}
+
+
+@pytest.mark.parametrize("column", [True, False], ids=["unknown", "no column"])
+def test_a_result_without_the_time_it_happened_is_dated_by_when_the_runtime_received_it(
+    world, column: bool
+) -> None:
+    """occurred_at 为 NULL 的行（列出现之前写的）；以及还没有这一列的库（新 Runtime 尚未打开过）。"""
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    console.session("w1", "kernel-bringup")
+    store.session("w1")
+    store.expose("w1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    store.result("w1", "2026-12-15T08:12:00Z", ok=False, signature=SIG)
+    store.result("w1", "2026-12-15T08:20:00Z", ok=True)
+    old = Earlier(console, store, "run0")  # the runs before are read the same way
+    old.session("a1", "kernel-bringup")
+    store.result("a1", "2026-12-14T08:12:00Z", ok=False, signature=SIG)
+    if not column:
+        store.db.execute("ALTER TABLE evidence_events DROP COLUMN occurred_at")
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    assert card["self_repair"] == {"pits": 1, "minutes": 8}
+    assert card["cost"]["withheld"] == 8
+    assert card["earlier"] == {"runs": 1, "with": [0, 0], "without": [1, 1]}
 
 
 def test_a_session_the_runtime_took_twice_is_read_as_one_timeline(world) -> None:

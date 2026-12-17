@@ -58,6 +58,19 @@ def to_epoch(value: Any) -> float | None:
     return parsed.timestamp()
 
 
+def _event_time(occurred_at: Any, created_at: Any) -> float | None:
+    """When an evidence event happened, read as the Runtime reads it (``local_evidence.event_time``): the time the
+    adapter gave (``occurred_at``) when the row has one that parses, else ``created_at``, when the Runtime received
+    it. ``occurred_at`` is what ``client._stamp`` wrote into the envelope, so it parses here like every other time.
+
+    ``created_at`` is late by however long the adapter held the result: to the end of a turn for results the kernel
+    reports there, a whole session for failures held back on purpose. Taken as the time of the failure it opened
+    pits late and made them look short, and put them after the recall that answered them, while exposures are
+    written as they happen. Rows written before the column existed have no ``occurred_at``: for them the receive
+    time is all there is."""
+    return to_epoch(occurred_at) or to_epoch(created_at)
+
+
 def _minutes(start: float | None, end: float | None) -> float:
     """Whole minutes between two moments, never negative; 0 when either is missing."""
     if start is None or end is None:
@@ -339,6 +352,30 @@ def _find_pits(
     return session_pits
 
 
+def _has_column(db: sqlite3.Connection, table: str, column: str) -> bool:
+    """Whether a table of the store has a column: one a later Runtime added is missing until it opens the store."""
+    return any(row[1] == column for row in db.execute(f"PRAGMA table_info({table})"))
+
+
+def _results(
+    db: sqlite3.Connection, clause: str, params: tuple[Any, ...]
+) -> list[tuple[str, float | None, Mapping[str, Any]]]:
+    """The tool results the Runtime kept, as ``(session handle, when it happened, event)``, for the rows of
+    ``evidence_events`` that ``clause`` selects (its marks filled from ``params``), in arrival order."""
+    dated = (
+        ", occurred_at" if _has_column(db, "evidence_events", "occurred_at") else ", NULL"
+    )  # a store no new Runtime has opened: its rows are all on their receive time
+    rows = db.execute(
+        f"SELECT session_handle, event_json, created_at{dated} FROM evidence_events "
+        f"WHERE kind = 'result' AND {clause} ORDER BY seq",
+        params,
+    ).fetchall()
+    return [
+        (handle, _event_time(occurred, created), json.loads(payload or "{}"))
+        for handle, payload, created, occurred in rows
+    ]
+
+
 def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any]:
     """What the Runtime keeps about the run's sessions: which memory session is which, what was shown, what failed,
     which pits followed and how long each lasted, and the notes the run's sessions took."""
@@ -410,13 +447,10 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
                 ],
             }
     results: dict[str, list[tuple[float | None, Mapping[str, Any]]]] = defaultdict(list)
-    for handle, payload, created in db.execute(
-        "SELECT session_handle, event_json, created_at FROM evidence_events WHERE kind = 'result' "
-        "AND created_at >= ? ORDER BY seq",
-        (day,),
-    ):
+    # rows are picked by the receive time (a result is never received before it happened), dated by when it happened
+    for handle, at, event in _results(db, "created_at >= ?", (day,)):
         if handle in handles:
-            results[handles[handle]].append((to_epoch(created), json.loads(payload or "{}")))
+            results[handles[handle]].append((at, event))
     pits = {sid: _find_pits(events, sid, ended.get(sid)) for sid, events in results.items()}
     notes_of_run = []
     for record_ref, title, kind, origin_ref, created, text in db.execute(
@@ -537,12 +571,8 @@ def read_history(
     ):  # SQLite bounds the number of marks a statement may carry
         part = mine[index : index + 500]
         marks = ",".join("?" * len(part))
-        for handle, payload, created in store.execute(
-            "SELECT session_handle, event_json, created_at FROM evidence_events "
-            f"WHERE kind = 'result' AND session_handle IN ({marks})",
-            tuple(part),
-        ):
-            results[session_of[handle]].append((to_epoch(created), json.loads(payload or "{}")))
+        for handle, at, event in _results(store, f"session_handle IN ({marks})", tuple(part)):
+            results[session_of[handle]].append((at, event))
     history: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for sid, (node, verifier, run) in sids.items():
         pits = [

@@ -73,7 +73,7 @@ crowdmemory 插件 ──note（worker 修好的坑）──▶ Runtime（本机
 - 钩子回调带来的结果（`after-tool`）：用钩子自己在回调里记下的时刻（请求体的 `at`，Unix 秒）。请求要先等到插件手里的锁才会被处理，到达的时刻会晚于调用结束；装的是不带 `at` 的旧钩子时，退回当前时钟。
 - 插件自己引起的事件（`session.start`、`step.before`、`goal.changed`、`session.end`）：它们就发生在发送的那一刻，用当前时钟。
 
-代写笔记（`note`）跟随证实这次修复的那条工具结果的时刻。`event_id` 的算法不变，仍是事件体（去掉 `event_id`，含 `occurred_at`）、一个换行和 native key 的 SHA-256，所以同一条结果重发时 id 不变。带时区的时间换算成 UTC 再写，不带的按 UTC 读。回流读数里的坑的起止目前仍取 Runtime 库里的入库时刻（`created_at`），Runtime 把 `occurred_at` 存下来之后要改成读它。
+代写笔记（`note`）跟随证实这次修复的那条工具结果的时刻。`event_id` 的算法不变，仍是事件体（去掉 `event_id`，含 `occurred_at`）、一个换行和 native key 的 SHA-256，所以同一条结果重发时 id 不变。带时区的时间换算成 UTC 再写，不带的按 UTC 读。Runtime 把这个时刻存进本机库每条结果旁边（`evidence_events.occurred_at`）；经验回流读工具结果时与它用同一个取法：优先 `occurred_at`，行上没有（这一列出现之前写的）或解析不了时退回入库时刻 `created_at`。坑的起止、卡片每次注入时已经卡了多久 / 还剩多久、`self_repair` / `truncated` 的分钟数都由此而来。
 
 ### 被掩盖的失败
 

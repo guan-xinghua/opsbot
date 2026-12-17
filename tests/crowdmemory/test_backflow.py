@@ -139,8 +139,8 @@ class Console:
 class Store:
     """The Runtime's local store, with the tables the reader looks at."""
 
-    def __init__(self) -> None:
-        self.db = sqlite3.connect(":memory:")
+    def __init__(self, path: str = ":memory:") -> None:
+        self.db = sqlite3.connect(path)
         self.db.executescript(
             """
             CREATE TABLE sessions (session_handle TEXT, session_ref TEXT, ended_at TEXT, domain_status TEXT);
@@ -722,6 +722,78 @@ def test_a_run_nothing_came_before_has_no_earlier_runs_to_compare_with(world) ->
     card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
     assert card["earlier"] is None
     assert card["evidence"] == ["已下发的 1 个会话均未出现对应故障"]
+
+
+def test_the_runs_before_this_one_are_also_read_from_other_consoles_event_logs(
+    tmp_path: Path,
+) -> None:
+    # two consoles on one memory service: the run the page is open on is in this console's event log, the run before
+    # it in another's; the plugin names the other logs in its settings
+    runtime = tmp_path / "runtime"
+    disk = Disk(runtime)
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    (runtime / "crowdmemory").mkdir()
+    store = Store(str(runtime / "crowdmemory" / "local-memory.sqlite3"))
+    here = Console(str(tmp_path / "here.db"))
+    here.run()
+    here.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    there = Console(str(tmp_path / "there.db"))
+    old = Earlier(there, store, "run0")
+    old.session("a1", "kernel-bringup")
+    store.result("a1", "2026-12-14T08:12:00Z", ok=False, signature=SIG)  # without the card
+    store.db.commit()  # a file-backed store is read through another connection
+    view = backflow.backflow(
+        RUN, here.db, runtime, [tmp_path / "there.db", tmp_path / "nowhere.db"]
+    )
+    assert set(view["errors"]) == {"history"}
+    assert card_of(view, CARD_TTK_DEVICE)["earlier"] == {
+        "runs": 1,
+        "with": [0, 0],
+        "without": [1, 1],
+    }
+    assert view["sources"]["history_logs"] == 2  # this console's and the other one's
+    assert "nowhere.db" in view["errors"]["history"]
+    alone = backflow.backflow(RUN, here.db, runtime)
+    assert card_of(alone, CARD_TTK_DEVICE)["earlier"] is None  # not named in the settings: not read
+    assert alone["sources"]["history_logs"] == 1 and "history" not in alone["errors"]
+
+
+def test_a_card_whose_pit_came_in_this_run_is_told_apart_from_one_whose_pit_never_came(
+    world,
+) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", "problem-met", "met", signatures=[SIG])
+    disk.card("r1", "problem-unmet", "unmet", signatures=[OTHER])
+    disk.card("r1", "problem-advice", "advice")
+    for sid in ("e1", "e2"):
+        console.session(sid, "kernel-bringup")
+        store.session(sid)
+    for record in ("rr_problem-met", "rr_problem-unmet", "rr_problem-advice"):
+        store.expose("e1", record, "pushed", "2026-12-15T08:05:00Z")
+        store.expose("e2", record, "withheld", "2026-12-15T08:05:00Z")
+    store.result(
+        "e1", "2026-12-15T08:12:00Z", ok=False, signature=SIG
+    )  # met's own pit, with the card there
+    view = disk.read(console, store)
+    met, unmet, advice = (
+        card_of(view, name) for name in ("problem-met", "problem-unmet", "problem-advice")
+    )
+    assert (met["benefit"], met["measured"]) == (
+        "neutral",
+        True,
+    )  # one session against it: short of 负面
+    assert met["evidence"] == ["已下发的 1 个会话中 1 个出现对应故障"]
+    # the other card's pit is not this card's: there was a failure in the session, but nothing of this card's to compare
+    assert (unmet["benefit"], unmet["measured"]) == ("neutral", False)
+    assert unmet["evidence"] == ["已下发的 1 个会话均未出现对应故障"]
+    assert (advice["benefit"], advice["measured"]) == (
+        "neutral",
+        False,
+    )  # nothing of its own to look for at all
 
 
 def test_a_node_failure_is_not_blamed_on_every_card_withheld_from_it(world) -> None:

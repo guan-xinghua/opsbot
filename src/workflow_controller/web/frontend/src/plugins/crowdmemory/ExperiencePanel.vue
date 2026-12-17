@@ -16,14 +16,14 @@
 
 <script setup lang="ts">
 // crowdmemory 插件 — 一次运行的“经验回流”，给用 opsbot 的人看两件事：召回了哪些经验卡、每张的效果；这次运行
-// 自己写了哪些笔记。读数收成开头的一句话；无明显效果的卡排在后面；每张卡、每条笔记点开能读全文。
+// 自己写了哪些笔记。读数收成开头的一句话；看不出差别的卡排在后面，其中讲的故障这次运行没出现的排在最后；
+// 每张卡、每条笔记点开能读全文。
 // 节点尝试为什么失败不在这里，在运行页的页头。数据来自插件的只读接口（控制台事件库、Runtime 的库与 outbox、
 // 当前 Release）；运行中每 30 秒刷新一次，运行结束即停。页头要用失败的原因，所以所在页签不在眼前时也读第一次。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NAlert, NButton, NCheckbox, NCollapse, NCollapseItem, NEmpty, NFlex, NSpin, NTag } from 'naive-ui'
 import { RecallApiError, getRunBackflow } from './api'
 import type {
-  BackflowBenefit,
   BackflowCard,
   BackflowCardBody,
   BackflowEvent,
@@ -39,8 +39,9 @@ import {
   clockShort,
   eventText,
   plain,
+  readingOf,
 } from './backflowText'
-import type { EffectFilter } from './backflowText'
+import type { EffectFilter, EffectReading } from './backflowText'
 
 const POLL_MS = 30_000
 
@@ -101,10 +102,10 @@ function withheldSessions(card: BackflowCard): number {
   )
 }
 
-// 正向在前、负面其次、正负都有的再次、无明显效果的在后；同一档里送得多的在前
+// 正向在前、负面其次、正负都有的再次、未见差别的在后、未出现对应故障的最后；同一档里送得多的在前
 function byEffect(a: BackflowCard, b: BackflowCard): number {
   return (
-    EFFECT_ORDER[a.benefit] - EFFECT_ORDER[b.benefit] ||
+    EFFECT_ORDER[readingOf(a)] - EFFECT_ORDER[readingOf(b)] ||
     sentSessions(b) - sentSessions(a) ||
     a.title.localeCompare(b.title)
   )
@@ -123,20 +124,28 @@ const notes = computed(() => view.value?.notes ?? [])
 const shownCards = computed(() => {
   if (filter.value === 'all') return sentCards.value
   // “负面”一档里正负都有的也算
-  const wanted: BackflowBenefit[] = filter.value === 'negative' ? ['negative', 'mixed'] : [filter.value]
-  return sentCards.value.filter((card) => wanted.includes(card.benefit))
+  const wanted: EffectReading[] = filter.value === 'negative' ? ['negative', 'mixed'] : [filter.value]
+  return sentCards.value.filter((card) => wanted.includes(readingOf(card)))
 })
 const summary = computed(() => {
-  const tally = (benefit: BackflowBenefit) =>
-    sentCards.value.filter((card) => card.benefit === benefit).length
+  const tally = (reading: EffectReading) =>
+    sentCards.value.filter((card) => readingOf(card) === reading).length
   const mixed = tally('mixed')
+  // 此前运行的对照，只作参考、不改这次运行的说法：没拿到这张卡的会话里出过它讲的故障的卡有几张，
+  // 其中这次运行下发以后没有出现的又有几张
+  const seenEarlier = sentCards.value.filter((card) => (card.earlier?.without[0] ?? 0) > 0)
   return {
     sent: sentCards.value.length,
     positive: tally('positive'),
     // 正负都有的算负面：对用它的人来说，添了乱就得知道
     negative: tally('negative') + mixed,
     mixed,
-    neutral: tally('neutral'),
+    compared: tally('compared'),
+    unseen: tally('unseen'),
+    earlierSeen: seenEarlier.length,
+    earlierKept: seenEarlier.filter((card) => card.pits.pushed[0] === 0 && card.pits.pushed[1] > 0)
+      .length,
+    historyLogs: view.value?.sources.history_logs ?? 0,
     notes: notes.value.length,
     notesInLibrary: notes.value.filter((note) => note.in_library).length,
     notesRecalled: notes.value.filter((note) => note.recalled > 0).length,
@@ -286,6 +295,9 @@ function noEvidenceText(card: BackflowCard): string {
   if (!card.history.length) {
     return '该卡片的执行方式无法从命令中识别，且未声明报错签名，只能确认下发范围，无法判定效果。'
   }
+  if (!card.measured) {
+    return '本次运行未出现该卡片对应的故障，也无从核对是否按卡片执行，暂无法判定效果。'
+  }
   return '已下发的会话中未出现与该卡片相关的事件，且样本量不足以与未下发的会话对比，暂无法判定效果。'
 }
 
@@ -333,7 +345,8 @@ function rowClass(event: BackflowEvent): string {
           <template v-if="summary.sent">
             召回经验卡 <strong>{{ summary.sent }}</strong> 张：正向
             <strong class="ex-good">{{ summary.positive }}</strong>、负面
-            <strong class="ex-bad">{{ summary.negative }}</strong>、无明显效果 {{ summary.neutral }}
+            <strong class="ex-bad">{{ summary.negative }}</strong>、未见差别 {{ summary.compared }}、未出现对应故障
+            {{ summary.unseen }}（无从判断）
             <template v-if="summary.mixed">（负面中 {{ summary.mixed }} 张正负兼有）</template>
           </template>
           <template v-else>尚未召回经验卡</template>
@@ -350,6 +363,13 @@ function rowClass(event: BackflowEvent): string {
             <template v-if="summary.notesRecalled">、后续节点召回 {{ summary.notesRecalled }} 条</template>
           </template>
           <template v-else>尚未产出笔记</template>
+        </span>
+        <!-- 此前运行的对照只作参考：各次运行的条件不同，不改这次运行里每张卡的说法 -->
+        <span v-if="summary.earlierSeen" class="ex-summary-line ex-summary-earlier">
+          此前运行的对照（{{ summary.historyLogs }} 个控制台的记录）：<strong>{{ summary.earlierSeen }}</strong>
+          张卡在未下发它的会话里出现过对应故障<template v-if="summary.earlierKept"
+            >，其中 {{ summary.earlierKept }} 张本次运行下发后未出现</template
+          >；只作参考，不计入正向
         </span>
       </p>
 
@@ -388,14 +408,24 @@ function rowClass(event: BackflowEvent): string {
               负面 {{ summary.negative + summary.mixed }}
             </n-button>
             <n-button
-              v-if="summary.neutral"
+              v-if="summary.compared"
               size="tiny"
               round
-              :type="filter === 'neutral' ? 'primary' : 'default'"
-              :secondary="filter !== 'neutral'"
-              @click="filter = 'neutral'"
+              :type="filter === 'compared' ? 'primary' : 'default'"
+              :secondary="filter !== 'compared'"
+              @click="filter = 'compared'"
             >
-              无明显效果 {{ summary.neutral }}
+              未见差别 {{ summary.compared }}
+            </n-button>
+            <n-button
+              v-if="summary.unseen"
+              size="tiny"
+              round
+              :type="filter === 'unseen' ? 'primary' : 'default'"
+              :secondary="filter !== 'unseen'"
+              @click="filter = 'unseen'"
+            >
+              未出现对应故障 {{ summary.unseen }}
             </n-button>
           </span>
         </div>
@@ -408,7 +438,7 @@ function rowClass(event: BackflowEvent): string {
           @click="toggle(openCards, card.record_ref)"
         >
           <div class="ex-row">
-            <span class="ex-effect" :class="`ex-effect--${card.benefit}`">{{ EFFECT_LABELS[card.benefit] }}</span>
+            <span class="ex-effect" :class="`ex-effect--${card.benefit}`">{{ EFFECT_LABELS[readingOf(card)] }}</span>
             <span class="ex-title" :title="plain(card.title)">{{ plain(card.title) }}</span>
             <n-tag v-if="card.origin" size="tiny" :bordered="false" type="success">本次运行产出</n-tag>
             <span class="ex-toggle">
@@ -482,7 +512,7 @@ function rowClass(event: BackflowEvent): string {
               @click="toggle(openCards, card.record_ref)"
             >
               <div class="ex-row">
-                <span class="ex-effect" :class="`ex-effect--${card.benefit}`">{{ EFFECT_LABELS[card.benefit] }}</span>
+                <span class="ex-effect" :class="`ex-effect--${card.benefit}`">{{ EFFECT_LABELS[readingOf(card)] }}</span>
                 <span class="ex-title" :title="plain(card.title)">{{ plain(card.title) }}</span>
                 <span class="ex-toggle">{{ openCards.has(card.record_ref) ? '收起' : '查看' }}</span>
               </div>
@@ -643,6 +673,9 @@ html[data-theme-mode='dark'] .experience {
 }
 .ex-summary strong {
   font-weight: 700;
+}
+.ex-summary-earlier {
+  color: var(--workflow-controller-text-muted, #6f6f6f);
 }
 
 .ex-heading {

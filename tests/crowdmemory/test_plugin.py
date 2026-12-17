@@ -189,6 +189,25 @@ def test_the_timeout_is_a_positive_number_or_the_default(value: Any, expected: f
     assert BridgeSettings.from_extra({"timeout_seconds": value}).timeout == expected
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("", ()),
+        (None, ()),
+        ("/a/events.db\n/b/events.db\n", ("/a/events.db", "/b/events.db")),
+        ("/a/events.db, /b/events.db；/a/events.db", ("/a/events.db", "/b/events.db")),
+        (["/a/events.db", "/b/events.db"], ("/a/events.db", "/b/events.db")),
+        ("/missing\n\n", ("/missing",)),
+    ],
+)
+def test_the_event_logs_of_other_consoles_are_a_list_of_paths(
+    value: Any, expected: tuple[str, ...]
+) -> None:
+    """The settings form sends text; the file may hold a list: one path per line, or separated by commas."""
+    settings = BridgeSettings.from_extra({"history_event_logs": value})
+    assert tuple(str(path) for path in settings.history_event_logs) == expected
+
+
 async def test_a_session_that_cannot_run_another_iteration_is_not_asked_for_a_card(
     harness: SimpleNamespace,
 ) -> None:

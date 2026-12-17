@@ -14,20 +14,31 @@
 
 // “经验回流”面板用的文字 helper：时间、时长、时间线上一件事的一句话。纯函数，组件和测试共用。
 
-import type { BackflowEvent } from './api'
+import type { BackflowCard, BackflowEvent } from './api'
 
-// 卡片的效果给使用者的说法；mixed 是正向和负面的证据都有
-export type EffectFilter = 'all' | 'positive' | 'negative' | 'neutral'
+// 表上按哪种说法筛选
+export type EffectFilter = 'all' | 'positive' | 'negative' | 'compared' | 'unseen'
+
+// 卡片的效果给使用者的说法。mixed 是正向和负面的证据都有。两样都看不出的分两种：compared 是这次运行里有可核对的
+// （它讲的故障出现过，或核对过是否按卡片执行），两边未见差别；unseen 是它讲的故障这次运行没有出现，无从判断
+export type EffectReading = 'positive' | 'negative' | 'mixed' | 'compared' | 'unseen'
 
 export const EFFECT_LABELS = {
   positive: '正向',
   negative: '负面',
   mixed: '正负都有',
-  neutral: '无明显效果',
+  compared: '未见差别',
+  unseen: '未出现对应故障',
 } as const
 
-// 表里正向的在前、负面的其次、无明显效果的在后
-export const EFFECT_ORDER = { positive: 0, negative: 1, mixed: 2, neutral: 3 } as const
+// 表里正向的在前、负面的其次、正负都有的再次、未见差别的在后、未出现对应故障的最后
+export const EFFECT_ORDER = { positive: 0, negative: 1, mixed: 2, compared: 3, unseen: 4 } as const
+
+// 一张卡的说法：后端给的 benefit，加上“两样都看不出”的那两种的分法
+export function readingOf(card: Pick<BackflowCard, 'benefit' | 'measured'>): EffectReading {
+  if (card.benefit === 'neutral') return card.measured ? 'compared' : 'unseen'
+  return card.benefit
+}
 
 // 一条笔记在去卡库路上的位置
 export const NOTE_STATE_LABELS = {

@@ -136,6 +136,7 @@ class BridgeSettings:
     summary_endpoint: str
     summary_model: str
     summary_token_file: Path | None
+    history_event_logs: tuple[Path, ...]
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -153,6 +154,7 @@ class BridgeSettings:
             summary_endpoint=str(extra.get("summary_endpoint") or "").strip()[:1024],
             summary_model=str(extra.get("summary_model") or "").strip()[:256],
             summary_token_file=_absolute(str(extra.get("summary_token_file") or "")),
+            history_event_logs=_paths(extra.get("history_event_logs")),
         )
 
 
@@ -268,6 +270,20 @@ def _summary_ready(settings: BridgeSettings) -> tuple[bool, str]:
 
 def _absolute(value: str) -> Path | None:
     return Path(value.strip()).expanduser().resolve() if value.strip() else None
+
+
+def _paths(value: Any) -> tuple[Path, ...]:
+    """A setting that lists files: a list, or text with the paths one per line or separated by commas or semicolons.
+    Absolute paths, in the order written, without blanks or repeats."""
+    items = (
+        value if isinstance(value, (list, tuple)) else re.split(r"[,，;；\n]+", str(value or ""))
+    )
+    found: list[Path] = []
+    for item in items:
+        path = _absolute(str(item))
+        if path is not None and path not in found:
+            found.append(path)
+    return tuple(found)
 
 
 def _positive_number(value: Any, *, default: float) -> float:
@@ -443,6 +459,11 @@ class CrowdMemoryPlugin(Plugin):
             ),
             "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则不做节点总结。",
             "summary_model": "节点总结用的模型名。",
+            "history_event_logs": (
+                "运行页“经验回流”里“此前 N 次运行”的对照，默认只读这个控制台自己以前的运行。几个控制台并行跑、"
+                "共用同一个记忆服务时，把别的控制台的事件库路径写在这里（console/.workflow-controller/events.db，"
+                "每行一个，或用逗号隔开），对照会把它们都算上。只读，不写那些文件；读不了的会在页面上说明。"
+            ),
             "summary_token_file": (
                 "节点总结用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
                 "留空则不带令牌；令牌不进设置、不进日志。"
@@ -1650,6 +1671,7 @@ class CrowdMemoryPlugin(Plugin):
             "dimension_sources": self.settings.dimension_sources,
             "write_summary": self.settings.write_summary,
             "summary_model": self.settings.summary_model,
+            "history_event_logs": [str(path) for path in self.settings.history_event_logs],
             "runtime_down": self.client.is_down() if self.client is not None else None,
             "totals": dict(self.totals),
             "step_hook": self.step_hook_view(),
@@ -1686,7 +1708,7 @@ class CrowdMemoryPlugin(Plugin):
             console_db = Path(resolver(run_id))
         except (TypeError, ValueError):
             console_db = None
-        return backflow(run_id, open_read_only(console_db), root)
+        return backflow(run_id, open_read_only(console_db), root, self.settings.history_event_logs)
 
     def listing(self) -> list[dict[str, Any]]:
         """Every session the plugin remembers, most recently touched last."""

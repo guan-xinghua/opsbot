@@ -437,22 +437,27 @@ def _wanted(
 def read_history(
     console_db: sqlite3.Connection,
     store: sqlite3.Connection,
-    run_id: str,
+    run_id: str | None,
     wanted: Mapping[str, set[tuple[str, bool]]],
+    started: float | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """For each card, the sessions of the runs before this one that did the work it met in this run (the same node,
     the same role): whether the card was pushed to the session at its start, and the pits the session fell into.
-    A card not pushed at a session's start was absent there, whether it was withheld or did not exist yet."""
+    A card not pushed at a session's start was absent there, whether it was withheld or did not exist yet.
+    ``started`` is when this run began, for an event log that has no row for this run (another console's)."""
     if not wanted:
         return {}
-    began = console_db.execute("SELECT created_at FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-    start_of = to_epoch(began[0]) if began else None
-    if start_of is None:
+    if started is None:
+        began = console_db.execute(
+            "SELECT created_at FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        started = to_epoch(began[0]) if began else None
+    if started is None:
         return {}
     earlier = {
         run
         for run, created in console_db.execute("SELECT run_id, created_at FROM runs")
-        if run != run_id and (to_epoch(created) or 0) < start_of
+        if (to_epoch(created) or 0) < started
     }
     if not earlier:
         return {}
@@ -531,6 +536,35 @@ def read_history(
                 {"run": run, "start": min(pushes) if pushes else None, "pits": pits}
             )
     return history
+
+
+def read_history_elsewhere(
+    logs: Iterable[Path],
+    store: sqlite3.Connection,
+    started: float | None,
+    wanted: Mapping[str, set[tuple[str, bool]]],
+) -> tuple[dict[str, list[dict[str, Any]]], int, list[str]]:
+    """The same comparison over other consoles' event logs, for consoles that run in parallel on one memory service
+    and so share its store: what they add by record, how many logs were read, and the paths that could not be."""
+    added: dict[str, list[dict[str, Any]]] = {}
+    read = 0
+    unreadable: list[str] = []
+    for path in logs:
+        db = open_read_only(path)
+        if db is None:
+            unreadable.append(str(path))
+            continue
+        try:
+            more = read_history(db, store, None, wanted, started=started)
+        except sqlite3.Error:
+            unreadable.append(str(path))
+            continue
+        finally:
+            db.close()
+        read += 1
+        for record, rows in more.items():
+            added.setdefault(record, []).extend(rows)
+    return added, read, unreadable
 
 
 def read_outbox(runtime_root: Path, note_refs: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -1078,6 +1112,12 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
                 "command": first["commands"][0] if first["commands"] else None,
             }
         )
+    # whether this run gave anything to measure the card by: its own pit was met in some session, or there was a
+    # command of its own to see whether the agent did as it says. Without it a card that is neither positive nor
+    # negative was not found wanting: its pit never came, so there was nothing to compare
+    card["measured"] = bool(
+        own["pushed"][0] + own["withheld"][0] + followed["pushed"][1] + followed["withheld"][1]
+    )
     card["pits"] = own
     card["cost"] = {arm: round(minutes) for arm, minutes in cost.items()}
     card["followed"] = followed
@@ -1468,10 +1508,14 @@ def build(
 
 
 def backflow(
-    run_id: str, console_db: sqlite3.Connection | None, runtime_root: Path | None
+    run_id: str,
+    console_db: sqlite3.Connection | None,
+    runtime_root: Path | None,
+    other_logs: Iterable[Path] = (),
 ) -> dict[str, Any]:
     """The backflow view of one run, read from the console's event log and the Runtime's files; ``errors`` names what
-    could not be read. ``error`` alone, with no view, when the run cannot be read at all."""
+    could not be read. ``other_logs`` are other consoles' event logs: with several consoles on one memory service,
+    the runs before this one are spread over them. ``error`` alone, with no view, when the run cannot be read at all."""
     if console_db is None:
         return {"run_id": run_id, "error": "the console's event log is unreadable"}
     run = read_run(console_db, run_id)
@@ -1482,6 +1526,7 @@ def backflow(
     earlier: dict[str, list[dict[str, Any]]] = {}
     outbox: dict[str, dict[str, Any]] = {}
     release = None
+    history_logs = 0
     if runtime_root is None:
         errors["runtime"] = (
             "the plugin has no endpoint: the Runtime's store, outbox and Release were not read"
@@ -1496,9 +1541,20 @@ def backflow(
             except sqlite3.Error as exc:
                 errors["store"] = f"Runtime store unreadable: {type(exc).__name__}"
             try:
-                earlier = read_history(
-                    console_db, store, run_id, _wanted(memory["exposures"], run["sessions"])
+                wanted = _wanted(memory["exposures"], run["sessions"])
+                earlier = read_history(console_db, store, run_id, wanted)
+                history_logs = 1
+                added, read, unreadable = read_history_elsewhere(
+                    other_logs, store, run["started"], wanted
                 )
+                history_logs += read
+                for record, rows in added.items():
+                    earlier.setdefault(record, []).extend(rows)
+                if unreadable:
+                    errors["history"] = (
+                        f"{len(unreadable)} other event logs unreadable: "
+                        + ", ".join(unreadable)[:300]
+                    )
             except sqlite3.Error as exc:
                 errors["history"] = f"earlier runs unreadable: {type(exc).__name__}"
             finally:
@@ -1514,4 +1570,7 @@ def backflow(
     memory["failures"] = read_failures(console_db, run)
     view = build(run, memory, outbox, release, earlier)
     view["errors"] = errors
+    view["sources"]["history_logs"] = (
+        history_logs  # how many consoles' event logs the comparison read
+    )
     return view

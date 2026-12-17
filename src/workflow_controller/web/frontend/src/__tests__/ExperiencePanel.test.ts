@@ -18,8 +18,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import ExperiencePanel from '../plugins/crowdmemory/ExperiencePanel.vue'
 import type { BackflowCard, BackflowNote, BackflowView } from '../plugins/crowdmemory/api'
 
-// crowdmemory 经验回流面板：给用 opsbot 的人看两件事——召回了哪些经验卡、每张的效果（正向 / 负面 / 无明显
-// 效果），这次运行写了哪些笔记。开头一句汇总，卡和笔记点开读全文；被否决的节点尝试不在这一页。
+// crowdmemory 经验回流面板：给用 opsbot 的人看两件事——召回了哪些经验卡、每张的效果（正向 / 负面 / 未见差别 /
+// 未出现对应故障），这次运行写了哪些笔记。开头一句汇总，卡和笔记点开读全文；被否决的节点尝试不在这一页。
 
 enableAutoUnmount(afterEach)
 
@@ -35,6 +35,7 @@ function card(over: Partial<BackflowCard>): BackflowCard {
     body: NO_BODY,
     ledger: 'trial',
     benefit: 'neutral',
+    measured: false,
     pushed: { executor: 1 },
     withheld: {},
     after_failure: {},
@@ -107,7 +108,17 @@ const BAD = card({
   pits: { pushed: [2, 3], withheld: ZERO },
 })
 const QUIET = [
-  card({ record_ref: 'rr_problem-quiet-a', title: '看不出效果的一张', pushed: { executor: 2 }, sent_nodes: ['gen-golden'] }),
+  // its pit came once with the card there: something to compare, short of the bar for 负面
+  card({
+    record_ref: 'rr_problem-quiet-a',
+    title: '看不出效果的一张',
+    pushed: { executor: 2 },
+    sent_nodes: ['gen-golden'],
+    measured: true,
+    pits: { pushed: [1, 2], withheld: ZERO },
+    evidence: ['已下发的 2 个会话中 1 个出现对应故障'],
+  }),
+  // its pit never came in this run: there was nothing to judge it by
   card({ record_ref: 'rr_problem-quiet-b', title: '看不出效果的另一张', pushed: { executor: 1 }, sent_nodes: ['gen-golden'] }),
 ]
 const CONTROL = card({
@@ -163,7 +174,7 @@ const VIEW: BackflowView = {
     { at: 1797376560, kind: 'note', benefit: 'neutral', node: 'write-tiling-ut', record_ref: 'lr_1', note: NOTES[0]!.title },
     { at: 1797376660, kind: 'published', benefit: 'positive', node: 'write-tiling-ut', record_ref: 'lr_1', note: NOTES[0]!.title },
   ],
-  sources: { release: 'release-1', release_at: 1797376000 },
+  sources: { release: 'release-1', release_at: 1797376000, history_logs: 1 },
   built_at: 1797377000,
   errors: {},
 }
@@ -196,18 +207,20 @@ describe('ExperiencePanel', () => {
       expect.anything(),
     )
     const summary = wrapper.find('.ex-summary').text()
-    // a card with evidence both ways counts under 负面, and the sentence says so
-    expect(summary).toContain('召回经验卡 4 张：正向 1、负面 1、无明显效果 2')
+    // a card with evidence both ways counts under 负面, and the sentence says so; the cards that show nothing either
+    // way are counted apart: compared and found no difference, or their fault never came
+    expect(summary).toContain('召回经验卡 4 张：正向 1、负面 1、未见差别 1、未出现对应故障 1（无从判断）')
     expect(summary).toContain('负面中 1 张正负兼有')
     expect(summary).toContain('对照组 1 张')
     expect(summary).toContain('1 张出现对应故障')
     expect(summary).toContain('产出笔记 2 条：已入库 1、后续节点召回 1 条')
-    // positive first, negative next, the ones with nothing to show after them, in the reader's words
+    expect(summary).not.toContain('此前运行的对照')
+    // positive first, negative next, the ones that show nothing after them, in the reader's words
     expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-effect').map((item) => item.text())).toEqual([
       '正向',
       '正负都有',
-      '无明显效果',
-      '无明显效果',
+      '未见差别',
+      '未出现对应故障',
     ])
     expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-title').map((item) => item.text())).toEqual([
       GOOD.title,
@@ -245,7 +258,7 @@ describe('ExperiencePanel', () => {
     expect(row.find('a.ex-link').attributes('href')).toBe('/session/c7e8615498f8')
     // a card with nothing to judge by says so instead of showing an empty box
     await row.trigger('click')
-    const quiet = wrapper.findAll('.ex-card:not(.ex-card--note)')[2]!
+    const quiet = wrapper.findAll('.ex-card:not(.ex-card--note)')[3]!
     expect(quiet.find('.ex-line').text()).toBe('下发至 1 个节点')
     await quiet.trigger('click')
     expect(quiet.find('.ex-detail').text()).toContain('该卡片暂无正文')
@@ -298,8 +311,14 @@ describe('ExperiencePanel', () => {
     const wrapper = mountPanel()
     await flushPromises()
 
-    expect(wrapper.find('.ex-summary').text()).toContain('召回经验卡 5 张：正向 2、负面 1、无明显效果 2')
-    expect(wrapper.find('.ex-summary').text()).toContain('对照组 2 张（1 张出现对应故障）')
+    const summary = wrapper.find('.ex-summary').text()
+    expect(summary).toContain('召回经验卡 5 张：正向 2、负面 1、未见差别 1、未出现对应故障 1（无从判断）')
+    expect(summary).toContain('对照组 2 张（1 张出现对应故障）')
+    // what earlier runs show is said on its own line, for reference: it does not change the cards' readings
+    expect(summary).toContain(
+      '此前运行的对照（1 个控制台的记录）：1 张卡在未下发它的会话里出现过对应故障；只作参考，不计入正向',
+    )
+    expect(summary).not.toContain('其中')
     const row = wrapper.findAll('.ex-card:not(.ex-card--note)')[1]!
     expect(row.find('.ex-effect').text()).toBe('正向')
     expect(row.find('.ex-line').text()).toBe(
@@ -326,8 +345,35 @@ describe('ExperiencePanel', () => {
     // a card with evidence both ways counts under 负面
     await chip('负面').trigger('click')
     expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-title').map((item) => item.text())).toEqual([BAD.title])
+    // the two readings that show nothing are filtered apart
+    await chip('未见差别').trigger('click')
+    expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-title').map((item) => item.text())).toEqual([QUIET[0]!.title])
+    await chip('未出现对应故障').trigger('click')
+    expect(wrapper.findAll('.ex-card:not(.ex-card--note) .ex-title').map((item) => item.text())).toEqual([QUIET[1]!.title])
     await chip('全部').trigger('click')
     expect(wrapper.findAll('.ex-card:not(.ex-card--note)')).toHaveLength(4)
+  })
+
+  it('tells what earlier runs show on its own line, and how many consoles it read', async () => {
+    // its pit came in earlier runs without the card, and did not come in this run with it: worth knowing, not a
+    // reading of this run
+    const KEPT = card({
+      record_ref: 'rr_problem-kept',
+      title: '此前出过故障、这次下发后未出现',
+      pushed: { executor: 2 },
+      sent_nodes: ['gen-golden'],
+      measured: true,
+      pits: { pushed: [0, 2], withheld: ZERO },
+      evidence: ['此前 9 次运行：未下发 9 个会话中 1 个出现对应故障'],
+      earlier: { runs: 9, with: [0, 0], without: [1, 9] },
+    })
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({ ...VIEW, cards: [KEPT, ...VIEW.cards], sources: { ...VIEW.sources, history_logs: 4 } }),
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+    const summary = wrapper.find('.ex-summary').text()
+    expect(summary).toContain('此前运行的对照（4 个控制台的记录）：1 张卡在未下发它的会话里出现过对应故障，其中 1 张本次运行下发后未出现')
   })
 
   it('lists the notes this run wrote and lets each be read in full', async () => {

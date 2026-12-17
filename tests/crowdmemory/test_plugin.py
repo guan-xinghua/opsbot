@@ -2055,7 +2055,7 @@ async def test_a_success_before_the_first_failure_is_not_sent_and_not_kept(
     await unload(plugin)
 
 
-# ---- node summaries: pits the worker got around without rerunning the failing command, written up by a model ----
+# ---- node closing: whether each pit still open was got round, judged by a model and checked against the record ----
 
 SUMMARY_SETTINGS = {
     "write_notes": True,
@@ -2064,47 +2064,45 @@ SUMMARY_SETTINGS = {
     "summary_model": "small",
 }
 MISSING_MODULE = "ModuleNotFoundError: No module named 'x'"
+SETUP_OUTPUT = "numpy 1.26.4 installed"
 
 
-def _model(requests: list[dict[str, Any]], answer: str) -> Callable[[dict[str, Any]], str]:
-    """A stand-in for the model: it remembers each request and answers with the given text."""
+def _model(requests: list[dict[str, Any]], *answers: str) -> Callable[[dict[str, Any]], str]:
+    """A stand-in for the model: it remembers each request and answers with ``answers`` in turn, the last one again."""
 
     def transport(request: dict[str, Any]) -> str:
         requests.append(request)
-        return answer
+        return answers[min(len(requests) - 1, len(answers) - 1)]
 
     return transport
 
 
-ONE_SUMMARY = json.dumps(
+SOLVED_WITH_EVIDENCE = json.dumps(
     {
-        "notes": [
-            {
-                "anchor": 0,
-                "title": "缺模块 x → 先跑 setup_env.sh",
-                "what": "python3 -m x 报没有模块 x",
-                "why": "环境没加载",
-                "learned": "下次先 bash setup_env.sh，再继续",
-            }
-        ]
+        "solved": "yes",
+        "where": "+1",
+        "evidence_quote": "numpy 1.26.4 installed",
+        "how": "先跑 setup_env.sh 装好 numpy",
     }
 )
+UNSOLVED = json.dumps({"solved": "no", "where": None, "evidence_quote": None, "how": None})
 
 
-def _client_answering(requests: list[dict[str, Any]]) -> Callable[[Any], SummaryClient]:
-    """A plug-in method standing in for ``_summary_client``: the model answers with ``ONE_SUMMARY`` and logs its requests."""
-    return lambda self: SummaryClient("", "", transport=_model(requests, ONE_SUMMARY))
+def _client_answering(
+    requests: list[dict[str, Any]], *answers: str
+) -> Callable[[Any], SummaryClient]:
+    """A plug-in method standing in for ``_summary_client``: the model answers with ``answers`` and logs its requests."""
+    return lambda self: SummaryClient("", "", transport=_model(requests, *answers))
 
 
-async def test_at_the_node_s_end_the_model_writes_up_the_pit_the_worker_got_around(
+async def test_at_the_node_s_end_a_pit_the_worker_got_around_becomes_a_card_with_its_proof(
     runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # the failing command was never run again: no fix note, so the model turns what the worker did instead into advice
+    # the failing command was never run again: no fix note. The model finds the step that did the job, the code
+    # checks what it quoted, and the card carries the worker's action and that step
     requests: list[dict[str, Any]] = []
     monkeypatch.setattr(
-        CrowdMemoryPlugin,
-        "_summary_client",
-        lambda self: SummaryClient("", "", transport=_model(requests, ONE_SUMMARY)),
+        CrowdMemoryPlugin, "_summary_client", _client_answering(requests, SOLVED_WITH_EVIDENCE)
     )
     worker = Worker("s1", native="ses_root")
     plugin, bus = wire_plugin(runtime, worker, **SUMMARY_SETTINGS)
@@ -2115,7 +2113,9 @@ async def test_at_the_node_s_end_the_model_writes_up_the_pit_the_worker_got_arou
 
     assert await plugin.after_tool(_hook_failure("python3 -m x", MISSING_MODULE)) != {}
     await plugin.after_tool(
-        _hook_success("call_c", tool="bash", args={"command": "bash setup_env.sh"})
+        _hook_success(
+            "call_c", tool="bash", args={"command": "bash setup_env.sh"}, output=SETUP_OUTPUT
+        )
     )
     await plugin.after_tool(
         _hook_failure("ls /no/such/dir", "ls: cannot access '/no/such/dir'", "call_p")
@@ -2123,7 +2123,7 @@ async def test_at_the_node_s_end_the_model_writes_up_the_pit_the_worker_got_arou
     assert "note" not in runtime.kinds()
     await outcome(bus, worker, "completed", "evaluator_complete")
 
-    # the summary note comes before the failure that was held back until the end
+    # the closing note comes before the failure that was held back until the end
     assert runtime.kinds() == [
         "session.start",
         "tool.result",
@@ -2138,28 +2138,68 @@ async def test_at_the_node_s_end_the_model_writes_up_the_pit_the_worker_got_arou
     assert (note["type"], note["scope"], note["title"]) == (
         "pitfall",
         "project",
-        "缺模块 x → 先跑 setup_env.sh",
+        "ModuleNotFoundError: No module named 'x' → 先跑 setup_env.sh 装好 numpy",
     )
     assert "fix" not in note
     assert note["evidence_refs"] == ["call:h1:call_f", "call:h1:call_c"]
     assert note["topic_key"] == topic_key(MISSING_MODULE)
     assert note["content"]["where"] == f"worker，目录 {worker.config.cwd}"
-    assert "python3 -m x" in requests[0]["messages"][1]["content"]
+    assert (
+        "bash setup_env.sh" in note["content"]["learned"]
+        and SETUP_OUTPUT in note["content"]["learned"]
+    )
+    assert (
+        "python3 -m x" in requests[0]["messages"][1]["content"]
+        and SETUP_OUTPUT in requests[0]["messages"][1]["content"]
+    )
     view = plugin.session_view("s1")
     assert view is not None
     assert [(item["title"], item["fix_kind"]) for item in view["notes_detail"]] == [
-        ("缺模块 x → 先跑 setup_env.sh", "summary")
+        ("ModuleNotFoundError: No module named 'x' → 先跑 setup_env.sh 装好 numpy", "summary")
     ]
     assert (plugin.totals["summary_asked"], plugin.totals["summary_notes"]) == (1, 1)
+    assert plugin.totals["pits_solved"] == 1
+    await unload(plugin)
+
+
+async def test_a_pit_the_model_twice_leaves_unsolved_is_written_as_not_confirmed_solved(
+    runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[dict[str, Any]] = []
+    monkeypatch.setattr(CrowdMemoryPlugin, "_summary_client", _client_answering(requests, UNSOLVED))
+    worker = Worker("s1", native="ses_root")
+    plugin, bus = wire_plugin(runtime, worker, **SUMMARY_SETTINGS)
+    runtime.answer("step.before", recall())
+    runtime.answer(
+        "note", (200, {"ok": True, "result": {"record_ref": "problem-advice", "revision": 1}})
+    )
+
+    await plugin.after_tool(_hook_failure("python3 -m x", MISSING_MODULE))
+    await plugin.after_tool(
+        _hook_success(
+            "call_c", tool="bash", args={"command": "bash setup_env.sh"}, output=SETUP_OUTPUT
+        )
+    )
+    await outcome(bus, worker, "completed", "evaluator_complete")
+
+    note = runtime.sent("note")[0]["payload"]
+    assert len(requests) == 2
+    assert note["title"] == "ModuleNotFoundError: No module named 'x' → 未确认解决"
+    assert (
+        "没有确认解决" in note["content"]["learned"] and "验证：" not in note["content"]["learned"]
+    )
+    assert plugin.totals["pits_unsolved"] == 1
     await unload(plugin)
 
 
 async def test_the_model_is_not_asked_when_the_pit_was_fixed_by_a_rerun(
     runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # a pit the worker fixed and verified by rerunning is a fix note's job: nothing is left to summarize
+    # a pit the worker fixed and verified by rerunning is a fix note's job: nothing is left to judge
     requests: list[dict[str, Any]] = []
-    monkeypatch.setattr(CrowdMemoryPlugin, "_summary_client", _client_answering(requests))
+    monkeypatch.setattr(
+        CrowdMemoryPlugin, "_summary_client", _client_answering(requests, SOLVED_WITH_EVIDENCE)
+    )
     worker = Worker("s1", native="ses_root")
     plugin, bus = wire_plugin(runtime, worker, **SUMMARY_SETTINGS)
     runtime.answer("step.before", recall())
@@ -2179,15 +2219,17 @@ async def test_the_model_is_not_asked_when_the_pit_was_fixed_by_a_rerun(
     await unload(plugin)
 
 
-async def test_the_model_is_not_asked_when_summaries_are_off(runtime: FakeRuntime) -> None:
-    # nothing stands in for the model here: with summaries off the plugin must never look for one
+async def test_the_model_is_not_asked_when_closing_judgements_are_off(runtime: FakeRuntime) -> None:
+    # nothing stands in for the model here: with the judgement off the plugin must never look for one
     worker = Worker("s1", native="ses_root")
     plugin, bus = wire_plugin(runtime, worker, **{**SUMMARY_SETTINGS, "write_summary": False})
     runtime.answer("step.before", recall())
 
     await plugin.after_tool(_hook_failure("python3 -m x", MISSING_MODULE))
     await plugin.after_tool(
-        _hook_success("call_c", tool="bash", args={"command": "bash setup_env.sh"})
+        _hook_success(
+            "call_c", tool="bash", args={"command": "bash setup_env.sh"}, output=SETUP_OUTPUT
+        )
     )
     await outcome(bus, worker, "completed", "evaluator_complete")
 
@@ -2196,9 +2238,10 @@ async def test_the_model_is_not_asked_when_summaries_are_off(runtime: FakeRuntim
     await unload(plugin)
 
 
-async def test_a_model_that_fails_leaves_the_session_sealed_and_its_pit_unwritten(
+async def test_a_model_that_cannot_be_reached_leaves_the_session_sealed_and_its_pit_marked_unconfirmed(
     runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # nothing proves the pit was got round, so it is written as not confirmed solved, never as solved
     def transport(request: dict[str, Any]) -> str:
         raise OSError("model down")
 
@@ -2210,24 +2253,29 @@ async def test_a_model_that_fails_leaves_the_session_sealed_and_its_pit_unwritte
     worker = Worker("s1", native="ses_root")
     plugin, bus = wire_plugin(runtime, worker, **SUMMARY_SETTINGS)
     runtime.answer("step.before", recall())
+    runtime.answer(
+        "note", (200, {"ok": True, "result": {"record_ref": "problem-advice", "revision": 1}})
+    )
 
     await plugin.after_tool(_hook_failure("python3 -m x", MISSING_MODULE))
     await plugin.after_tool(
-        _hook_success("call_c", tool="bash", args={"command": "bash setup_env.sh"})
+        _hook_success(
+            "call_c", tool="bash", args={"command": "bash setup_env.sh"}, output=SETUP_OUTPUT
+        )
     )
     await outcome(bus, worker, "completed", "evaluator_complete")
 
-    assert runtime.kinds()[-2:] == ["goal.changed", "session.end"]
-    assert "note" not in runtime.kinds()
+    assert runtime.kinds()[-3:] == ["note", "goal.changed", "session.end"]
+    assert (
+        runtime.sent("note")[0]["payload"]["title"]
+        == "ModuleNotFoundError: No module named 'x' → 未确认解决"
+    )
     assert (
         plugin.totals["summary_asked"],
         plugin.totals["summary_failed"],
         plugin.totals["summary_notes"],
-    ) == (
-        1,
-        1,
-        0,
-    )
+        plugin.totals["pits_unconfirmed"],
+    ) == (1, 0, 1, 1)
     await unload(plugin)
 
 
@@ -2262,11 +2310,11 @@ async def test_the_check_says_when_node_summaries_cannot_run(
     harness: SimpleNamespace, tmp_path: Path
 ) -> None:
     off = await CrowdMemoryPlugin.check_config(_typed(harness.runtime.endpoint))
-    assert not any(line["label"] == "节点总结" for line in off["lines"])
+    assert not any(line["label"] == "关坑判断" for line in off["lines"])
     on = await CrowdMemoryPlugin.check_config(
         {**_typed(harness.runtime.endpoint), "write_summary": True}
     )
-    line = _line(on, "节点总结")
+    line = _line(on, "关坑判断")
     assert (line["ok"], line["text"]) == (
         False,
         "write_summary 已开，但没填 summary_endpoint 和 summary_model",
@@ -2282,5 +2330,5 @@ async def test_the_check_says_when_node_summaries_cannot_run(
             "summary_token_file": str(token),
         }
     )
-    line = _line(ready, "节点总结")
+    line = _line(ready, "关坑判断")
     assert (line["ok"], line["text"]) == (True, "节点收尾时总结，模型 small")

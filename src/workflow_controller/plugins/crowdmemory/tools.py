@@ -27,6 +27,8 @@ PATH_CHARS = 1024
 TOOL_NAME_CHARS = 128
 # 一处编辑的新旧文本各留这么多字符：够看出改了什么，不至于把整份文件塞进笔记
 EDIT_CHARS = 4000
+# 一条命令的输出末尾留这么多字符，成功的命令也留：关坑判断把它给模型看，并拿它核对模型引用的证据
+OUTPUT_TAIL_CHARS = 3000
 
 # 动手类工具：它们的一次成功说明一次失败已经被消化
 DOER_TOOLS = frozenset({"bash", "edit", "write"})
@@ -44,6 +46,13 @@ _TOOL_TIMEOUT = re.compile(
     r"<shell_metadata>\s*shell tool terminated command after exceeding timeout[^\n]*\s*</shell_metadata>\s*$",
     re.IGNORECASE,
 )
+
+
+def output_text(output: Any) -> str | None:
+    """A tool result's text: a string as it is, a list of content parts joined on their ``text``."""
+    if isinstance(output, list):
+        output = "\n".join(str(part.get("text") or "") for part in output if isinstance(part, dict))
+    return output if isinstance(output, str) else None
 
 
 def tool_killed(output: Any) -> bool:
@@ -72,6 +81,9 @@ class ToolObservation:
     # an edit tool's old and new text: the change a fix was made of; never sent as a tool.result
     edit_old: str | None = None
     edit_new: str | None = None
+    # the end of a command's output, successful ones too: what the closing judgement shows the model and checks
+    # its evidence against; never sent to the Runtime
+    output_tail: str | None = None
 
     def payload(self, root: str = "") -> dict[str, Any]:
         """The ``tool.result`` payload fields this observation carries (None-valued ones left out).
@@ -185,6 +197,9 @@ def from_tool_call(
         error_tail=clip(data.get("error") or output, ERROR_TAIL_CHARS, tail=True)
         if failed or masked is not None
         else None,
+        output_tail=clip(output_text(output), OUTPUT_TAIL_CHARS, tail=True)
+        if tool.lower() == "bash"
+        else None,
     )
 
 
@@ -227,6 +242,9 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
         exit_code=exit_code if masked is None else masked,
         error_tail=clip(body.get("error") or output, ERROR_TAIL_CHARS, tail=True)
         if failed
+        else None,
+        output_tail=clip(output_text(output), OUTPUT_TAIL_CHARS, tail=True)
+        if tool.lower() == "bash"
         else None,
     )
 
@@ -351,6 +369,11 @@ def from_normalized_messages(
                     exit_code=masked,
                     error_tail=clip(message.get("content"), ERROR_TAIL_CHARS, tail=True)
                     if failed or masked is not None
+                    else None,
+                    output_tail=clip(
+                        output_text(message.get("content")), OUTPUT_TAIL_CHARS, tail=True
+                    )
+                    if tool.lower() == "bash"
                     else None,
                 )
             )

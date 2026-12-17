@@ -52,9 +52,10 @@ from .bridge import (
     undigested_failure,
 )
 from .client import EndpointError, IngressClient, Reply, load_endpoint
+from .closing import SOLVED, resolution_note, resolve_pits
 from .notes import NoteDraft, NoteTaker, is_probe
 from .router import build_router
-from .summary import SummaryClient, open_pits, summarize
+from .summary import SummaryClient, open_pits
 from .tools import (
     ToolObservation,
     from_hook_call,
@@ -98,11 +99,10 @@ HOOK_PATH = "/plugins/crowdmemory/after-tool"
 NOTE_CAPABILITIES = ("note_tool", "local_evidence_facts")
 # 一个 Runtime 会话最多代写这么多条笔记
 MAX_NOTES_PER_SESSION = 20
-# 节点收尾的总结：worker 换了做法绕过去的坑（没有原样重跑通过，成不了修法卡）让模型写成建议卡。一个会话最多
-# 总结这么多条；一次调用最多等这么久；worker 的收尾报告最多给模型看这么多字符
+# 节点收尾的关坑判断：仍然开着的坑后来解决了没有（closing.py），按结论写成建议卡。一个会话最多写这么多条；
+# 问模型一次最多等这么久
 MAX_SUMMARY_NOTES = 3
 SUMMARY_TIMEOUT_SECONDS = 120.0
-SUMMARY_REPORT_CHARS = 4000
 # 模型的令牌从文件现读（不进设置、不进日志），文件最多读这么多字节
 MAX_TOKEN_FILE_BYTES = 4096
 # graph 引擎把节点的每次状态变化记进运行的事件日志（events.db 的 run_events 表，事件类型 node_history）。
@@ -249,7 +249,7 @@ def read_token(path: Path) -> str | None:
 
 
 def _summary_ready(settings: BridgeSettings) -> tuple[bool, str]:
-    """Whether node summaries can run with these settings, and what the settings check should say about it."""
+    """Whether the closing judgement can run with these settings, and what the settings check should say about it."""
     missing = [
         name
         for name, value in (
@@ -436,14 +436,14 @@ class CrowdMemoryPlugin(Plugin):
                 "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
             ),
             "write_summary": (
-                "节点收尾时让模型把“换了做法绕过去、没有原样重跑通过”的坑总结成建议卡（类型 pitfall，不带修法），"
-                "每个节点最多 3 条，写成之前就留给记忆服务的候选。只对干活的会话生效，write_notes 为 false 时不做。"
-                "模型只写叙述；类型、主题键、证据引用由插件确定，做法里没有证据中出现过的命令或文件的那条会丢掉。"
+                "节点收尾时判断仍然开着的坑（换了做法绕过去、没有原样重跑通过）后来解决了没有：规则先找候选，"
+                "模型判断，程序核对模型引用的证据。按结论写成建议卡（类型 pitfall，不带修法），每个节点最多 3 条。"
+                "只对干活的会话生效，write_notes 为 false 时不做。"
             ),
-            "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则不做节点总结。",
-            "summary_model": "节点总结用的模型名。",
+            "summary_endpoint": "关坑判断用的模型地址（OpenAI 兼容的 chat/completions）。留空则不做关坑判断。",
+            "summary_model": "关坑判断用的模型名。",
             "summary_token_file": (
-                "节点总结用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
+                "关坑判断用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
                 "留空则不带令牌；令牌不进设置、不进日志。"
             ),
         }
@@ -505,9 +505,9 @@ class CrowdMemoryPlugin(Plugin):
             ready, text = _summary_ready(settings)
             lines.append(
                 (
-                    "节点总结",
+                    "关坑判断",
                     ready and settings.write_notes,
-                    "write_notes 为 false：开着也不总结"
+                    "write_notes 为 false：开着也不判断"
                     if ready and not settings.write_notes
                     else text,
                 )
@@ -790,9 +790,9 @@ class CrowdMemoryPlugin(Plugin):
                 return
             await self._settle(state, session)
             state.roll()
-            # the node's summary notes come first: the failures held back until now would otherwise hang their
+            # the node's closing notes come first: the failures held back until now would otherwise hang their
             # signatures on them
-            await self._summarize_node(state, session, event.data)
+            await self._resolve_node(state, session)
             await self._send_held(state, session)
             state.outcome = (kind, reason)
             # A graph node is judged after its executor stopped — by its verifier, or by the engine when it
@@ -1182,7 +1182,7 @@ class CrowdMemoryPlugin(Plugin):
         return f"{place}，目录 {cwd}" if cwd else place
 
     def _summary_client(self) -> SummaryClient | None:
-        """The model the node summaries ask; None when they are off or not configured. The token is read from its file
+        """The model the closing judgement asks; None when it is off or not configured. The token is read from its file
         each time and never leaves this process."""
         settings = self.settings
         if not settings.write_summary:
@@ -1193,7 +1193,7 @@ class CrowdMemoryPlugin(Plugin):
             if token is None:
                 self.totals["summary_token_unreadable"] += 1
                 logger.warning(
-                    "crowdmemory: node summary off, token file unreadable: %s",
+                    "crowdmemory: closing judgement off, token file unreadable: %s",
                     settings.summary_token_file,
                 )
                 return None
@@ -1204,11 +1204,10 @@ class CrowdMemoryPlugin(Plugin):
             timeout=SUMMARY_TIMEOUT_SECONDS,
         )
 
-    async def _summarize_node(
-        self, state: RecallSession, session: Any, data: Mapping[str, Any]
-    ) -> None:
-        """At the node's end: let the model turn the pits the worker got around without rerunning the failing command
-        into advice notes (type pitfall, no fix). Written before the failures held back until now are reported."""
+    async def _resolve_node(self, state: RecallSession, session: Any) -> None:
+        """At the node's end: decide for each pit still open whether the worker got the thing done another way,
+        then write the card the verdict calls for — how it was got round, or that it was not (type pitfall, no
+        fix: the failing command itself never passed again). Solved pits are written first."""
         client = self._summary_client()
         if client is None or not state.notes_enabled or state.taker is None:
             return
@@ -1216,36 +1215,24 @@ class CrowdMemoryPlugin(Plugin):
         if not pits:
             return
         self.totals["summary_asked"] += 1
-        report = str(data.get("result_digest") or "").strip()[:SUMMARY_REPORT_CHARS] or None
         began = time.monotonic()
-        result = await asyncio.to_thread(
-            summarize,
-            client,
-            pits,
-            where=self._note_where(session),
-            root=state.root,
-            final_text=report,
-        )
+        verdicts = await asyncio.to_thread(resolve_pits, client, pits)
         took = time.monotonic() - began
-        if result.error is not None:
-            self.totals["summary_failed"] += 1
-            logger.warning(
-                "crowdmemory: node summary for %s failed after %.0fs: %s",
-                session.id[:12],
-                took,
-                result.error[:200],
-            )
-            return
-        # 没写出卡时只有这一行说得出原因：几个坑交给了模型、模型给了几条、哪几条没通过校验
+        self.totals.update(f"pits_{verdict.verdict}" for verdict in verdicts)
         logger.info(
-            "crowdmemory: node summary for %s: %d pits, model offered %d, dropped %s, %.0fs",
+            "crowdmemory: pits of %s resolved in %.0fs: %s",
             session.id[:12],
-            len(pits),
-            result.offered,
-            list(result.dropped) or "none",
             took,
+            dict(Counter(f"{v.verdict} ({v.basis})" for v in verdicts)) or "{}",
         )
-        for note in result.notes[:MAX_SUMMARY_NOTES]:
+        where, root = self._note_where(session), state.root
+        cards = [
+            (verdict, note)
+            for pit, verdict in zip(pits, verdicts, strict=True)
+            if (note := resolution_note(pit, verdict, where=where, root=root)) is not None
+        ]
+        cards.sort(key=lambda card: card[0].verdict != SOLVED)
+        for verdict, note in cards[:MAX_SUMMARY_NOTES]:
             reply = await self._event(
                 state, session, "note", dict(note.payload), f"note:summary:{note.failure_ref}"
             )
@@ -1254,7 +1241,12 @@ class CrowdMemoryPlugin(Plugin):
                 continue
             state.record_note(note, reply.result)
             self.totals["summary_notes"] += 1
-            logger.info("crowdmemory: summary note for %s: %s", session.id[:12], note.title[:100])
+            logger.info(
+                "crowdmemory: %s note for %s: %s",
+                verdict.verdict,
+                session.id[:12],
+                note.title[:100],
+            )
 
     def _session_for_native(self, native_session_id: str) -> Any | None:
         """The tracked session an agent-runtime session id belongs to (the kernel remembers the mapping)."""

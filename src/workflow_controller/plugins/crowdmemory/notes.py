@@ -42,6 +42,8 @@ MAX_PITS = 64
 MAX_EDITS = 6
 # 一条笔记最多列出这么多条失败之后执行的命令（列最早的那几条）
 MAX_FIX_COMMANDS = 6
+# 一个坑记下失败之后这么多条记录（带动作的命令、文件改动），再多就丢最早的
+MAX_AFTER = 400
 # 命令型修法的正文最多这么长
 FIX_COMMAND_CHARS = 2000
 
@@ -223,6 +225,10 @@ def _reads_only(words: list[str]) -> bool:
     if program == "git":
         subcommand = next((word for word in words[1:] if not word.startswith("-")), "")
         return subcommand in READ_ONLY_GIT
+    if program == "env":
+        # ``env`` on its own only prints; with a command behind it (``env -u NAME python3 …``) that command runs
+        rest = [word for word in words[1:] if not word.startswith("-") and "=" not in word]
+        return not rest
     return program in READ_ONLY_PROGRAMS
 
 
@@ -396,15 +402,43 @@ def step_key(command: str) -> str:
 
 @dataclass
 class Pit:
-    """A real command that failed and has not passed again yet."""
+    """A real command that failed and has not passed again yet.
+
+    ``after`` is what the worker did since the failure, in order: every command that runs something (passed or
+    failed) and every file change. The closing judgement (``closing.py``) reads it to tell whether the worker
+    got the thing done another way.
+    """
 
     failure: ToolObservation
-    # successful file changes since the failure
-    writes: list[ToolObservation] = field(default_factory=list)
-    # the first successful real commands since the failure
-    commands: list[ToolObservation] = field(default_factory=list)
-    # how many successful real commands ran since the failure
-    command_count: int = 0
+    after: list[ToolObservation] = field(default_factory=list)
+
+    def passed_commands(self) -> list[ToolObservation]:
+        """The real commands since the failure that passed."""
+        return [
+            item
+            for item in self.after
+            if item.tool == "bash" and item.ok and not is_probe(item.command)
+        ]
+
+    @property
+    def writes(self) -> list[ToolObservation]:
+        """The successful file changes since the failure."""
+        return [item for item in self.after if item.tool in WRITE_TOOLS]
+
+    @property
+    def commands(self) -> list[ToolObservation]:
+        """The first successful real commands since the failure, as far as a note lists them."""
+        return self.passed_commands()[:MAX_FIX_COMMANDS]
+
+    @property
+    def command_count(self) -> int:
+        """How many successful real commands ran since the failure."""
+        return len(self.passed_commands())
+
+    def note(self, item: ToolObservation) -> None:
+        """Remember one thing the worker did after the failure; the oldest go when the pit is full."""
+        self.after.append(item)
+        del self.after[:-MAX_AFTER]
 
 
 @dataclass(frozen=True)
@@ -435,26 +469,29 @@ class NoteTaker:
         if observation.tool in WRITE_TOOLS:
             if observation.ok and observation.path:
                 for pit in self.pits.values():
-                    pit.writes.append(observation)
-                    del pit.writes[:-MAX_EDITS]
+                    pit.note(observation)
             return None
         if observation.tool != "bash" or not observation.command:
             return None
         key = step_key(observation.command)
         if not observation.ok:
             if observation.error_tail and not is_probe(observation.command, observation.exit_code):
+                # a real command failing again is something the worker tried since its other pits opened
+                for pit in self.pits.values():
+                    if pit.failure.call_ref != observation.call_ref:
+                        pit.note(observation)
                 if key not in self.pits and len(self.pits) >= MAX_PITS:
                     del self.pits[next(iter(self.pits))]
                 # the same step failing again: whatever was changed before it did not fix it
                 self.pits[key] = Pit(failure=observation)
             return None
         pit = self.pits.pop(key, None)
-        if not is_probe(observation.command):
-            # what the worker ran besides looking around may be what fixed another pit that is still open
+        if not is_only_looking(observation.command, None) and not is_read_only(observation.command):
+            # what the worker ran besides looking around may be what fixed another pit that is still open — also
+            # when the command ends by printing a status, which the fix notes leave out but a closing judgement
+            # can cite
             for other in self.pits.values():
-                other.command_count += 1
-                if len(other.commands) < MAX_FIX_COMMANDS:
-                    other.commands.append(observation)
+                other.note(observation)
         if pit is None or not (pit.writes or pit.commands):
             # nothing happened before the rerun passed, or the worker only looked around: not a fix
             return None
@@ -633,6 +670,7 @@ def note_draft(pit: Pit, rerun: ToolObservation, *, where: str = "", root: str =
 
 
 __all__ = [
+    "MAX_AFTER",
     "MAX_EDITS",
     "MAX_FIX_COMMANDS",
     "MAX_PITS",

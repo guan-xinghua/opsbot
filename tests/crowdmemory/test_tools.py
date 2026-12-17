@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from workflow_controller.plugins.crowdmemory.tools import (
+    OUTPUT_TAIL_CHARS,
     TOOL_TIMEOUT_EXIT,
     ToolObservation,
     from_hook_call,
@@ -378,3 +379,20 @@ def test_an_edits_old_and_new_text_are_found_whatever_the_runtime_calls_them() -
         "call_ref": "m1:t2",
         "path": "b.cpp",
     }
+
+
+def test_the_end_of_a_command_s_output_is_kept_whether_it_passed_or_failed() -> None:
+    body = {
+        "call_id": "call_1",
+        "tool": "bash",
+        "args": {"command": "bash run_tests.sh"},
+        "output": "line\n" * 2000 + "All tests passed",
+    }
+
+    passed = from_hook_call(dict(body, exit=0), iteration=1)
+    failed = from_hook_call(dict(body, exit=3), iteration=1)
+
+    assert passed is not None and failed is not None
+    assert passed.output_tail is not None and passed.output_tail.endswith("All tests passed")
+    assert len(passed.output_tail) <= OUTPUT_TAIL_CHARS
+    assert failed.output_tail == passed.output_tail and failed.error_tail is not None

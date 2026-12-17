@@ -23,6 +23,7 @@ signatures, their trial state) and, for comparison, the earlier runs' sessions o
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import re
 import sqlite3
@@ -613,22 +614,22 @@ class Release:
             except (OSError, ValueError):
                 continue
             applicability = content.get("applicability") or metadata.get("applicability") or {}
+            signatures = [
+                str(sig) for sig in (applicability.get("observed") or {}).get("signatures") or []
+            ]
+            symptoms = [str(item.get("text") or "") for item in content.get("symptoms") or []]
             self.cards[memory_id] = {
                 "memory_id": memory_id,
                 "version": entry.get("version"),
                 "title": metadata.get("title") or "",
                 "summary": metadata.get("summary") or "",
                 "kind": metadata.get("kind") or content.get("kind") or "",
-                "signatures": [
-                    str(sig)
-                    for sig in (applicability.get("observed") or {}).get("signatures") or []
-                ],
+                "signatures": signatures,
+                "generic": generic_signatures(symptoms, signatures),
                 "evidence_refs": [str(ref) for ref in applicability.get("evidence_refs") or []],
                 "trial": gate.get(memory_id),
                 "body": {  # what the card says: the symptom, the cause, what to do
-                    "symptoms": [
-                        str(item.get("text") or "") for item in content.get("symptoms") or []
-                    ],
+                    "symptoms": symptoms,
                     "causes": [
                         str(claim.get("text") or "")
                         for claim in (content.get("diagnosis") or {}).get("claims") or []
@@ -686,11 +687,20 @@ RECUR_WINDOW = 600
 HARM_MIN = 2
 # sessions a card must have been pushed to before "they did as it says" reads as the card's doing
 CARD_FOLLOW_MIN = 2
-TTK_RUN = re.compile(r"-m\s+ttk\s+(?:kernel|aclnn|geir|e2e|torch)\b")
 TTK_INPUT = re.compile(r"(?:^|\s)(?:-i|--input)\s")
-TTK_KERNEL = re.compile(r"-m\s+ttk\s+kernel\b")
-BUILD = re.compile(r"(?:^|[;&|\s(])bash\s+(?:\S*/)?build\.sh")
-INSTALL = re.compile(r"(?:^|[;&|\s(])bash\s+\S*custom_opp\S*\.run")
+# what may stand before the program inside one simple command: a directory change, variables, options of a wrapper
+_LEAD = re.compile(
+    r"^(?:(?:cd|export|source|set|\.)\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s+"
+    r"|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)\s+"
+    r"|(?:sudo|time|nohup|setsid|env)\s+|nice\s+(?:-\S+\s+)*|timeout\s+(?:-\S+\s+)*\S+\s+)*"
+)
+TTK_START = re.compile(r"python[0-9.]*\s+-m\s+ttk\s+(?P<mode>kernel|aclnn|geir|e2e|torch)\b")
+BUILD = re.compile(r"bash\s+(?:\S*/)?build\.sh(?P<args>.*)$", re.S)
+# build.sh options that clean or describe and do not build: the SoC is not needed for them
+BUILD_NO_BUILD = re.compile(r"--make_clean|--list-socs|--help|-h\b")
+INSTALL = re.compile(r"bash\s+\S*custom_opp\S*\.run(?P<args>.*)$", re.S)
+# .run options that look at the package without installing it: --force is not needed for them
+INSTALL_NO_INSTALL = re.compile(r"--noexec|--list|--extract|--check|--info|--help|-h\b")
 SOURCED = re.compile(r"(?:source|\.)\s+\S*set_env\.bash")
 # Cards whose practice can be read off a session's shell commands, matched by memory id (the same across a card's
 # versions); every other card is judged by its error signature only.
@@ -699,22 +709,47 @@ CARD_TTK_SOURCE = "problem-d0256df5b66e8266f5a37ca9f9acebd2"
 CARD_PACKAGE_BUILD = "problem-caa9e02909f1cfbaac35d6547eafefd9"
 
 
-def _ttk_run(command: str, mode: re.Pattern[str] = TTK_RUN) -> int | None:
-    """Where in a command a TTK run on a case file starts; None when the command is not one."""
-    run = mode.search(command)
-    if run is None or not TTK_INPUT.search(command) or "--help" in command:
-        return None
-    return run.start()
+def _simple_commands(command: str) -> list[tuple[int, str]]:
+    """The simple commands a shell command runs one after another or in a pipeline: where each starts in the
+    command, and the command without what stands before the program."""
+    found = []
+    for match in re.finditer(r"[^;&|\n]+", command):
+        simple = match.group().lstrip()
+        simple = _LEAD.sub("", simple)
+        if simple:
+            found.append((match.end() - len(simple.rstrip()), simple))
+    return found
+
+
+def _ttk_runs(command: str) -> list[int]:
+    """Where in a shell command its TTK runs on a case file start.
+
+    Only a simple command that starts Python counts: ``-m ttk`` inside quotes (a pattern given to grep or ps) is
+    not a run. On 2026-12-16 a session that looked at the process list was read as one that ran its tests without
+    loading the operator package."""
+    runs = []
+    for at, simple in _simple_commands(command):
+        start = TTK_START.match(simple)
+        if start is None:
+            continue
+        rest = simple[start.end("mode") :]
+        if "--help" not in rest and TTK_INPUT.search(rest):
+            runs.append(at + start.start("mode"))
+    return runs
 
 
 def follows_ttk_device(calls: list[tuple[str, str]]) -> str | None:
     """Every TTK kernel run of the session names the platform and the logical device; None when it ran none."""
-    runs = [command for command, _ in calls if _ttk_run(command, TTK_KERNEL) is not None]
+    runs = []
+    for command, _ in calls:
+        for at in _ttk_runs(command):
+            if command[at:].startswith("kernel"):
+                runs.append(command[at:])
     if not runs:
         return None
     return (
         "followed"
-        if all("--plat" in command and "--devices" in command for command in runs)
+        if all("--plat" in run and "--devices" in run for run in runs)
         else "not_followed"
     )
 
@@ -722,23 +757,34 @@ def follows_ttk_device(calls: list[tuple[str, str]]) -> str | None:
 def follows_ttk_source(calls: list[tuple[str, str]]) -> str | None:
     """The session's first TTK run loads the operator package first; None when it ran none."""
     for command, _ in calls:
-        start = _ttk_run(command)
-        if start is not None:
-            return "followed" if SOURCED.search(command[:start]) else "not_followed"
+        for at in _ttk_runs(command):
+            return "followed" if SOURCED.search(command[:at]) else "not_followed"
     return None
 
 
 def follows_package_build(calls: list[tuple[str, str]]) -> str | None:
-    """build.sh names the SoC and the package's .run is installed with --force; None when the session did neither."""
-    judged = False
+    """build.sh names the SoC and the package's .run is installed with --force; None when the session did neither.
+
+    A build without the SoC counts against the session only when it never built with it: an agent that runs
+    ``bash build.sh`` once to see it refuse and then builds properly did as the card says."""
+    built = installed = refused = False
     for command, _ in calls:
-        if BUILD.search(command) and "grep" not in command[:60]:
-            judged = True
-            if "--soc" not in command:
-                return "not_followed"
-        if INSTALL.search(command) and "--force" not in command:
-            return "not_followed"
-    return "followed" if judged else None
+        for _at, simple in _simple_commands(command):
+            install = INSTALL.match(simple)
+            if install and not INSTALL_NO_INSTALL.search(install["args"]):
+                if "--force" not in install["args"]:
+                    return "not_followed"
+                installed = True
+            build = BUILD.match(simple)
+            if build is None or BUILD_NO_BUILD.search(build["args"]):
+                continue
+            if "--soc" in build["args"]:
+                built = True
+            else:
+                refused = True
+    if built or installed:
+        return "followed"
+    return "not_followed" if refused else None
 
 
 FOLLOW_CHECKS = {
@@ -749,9 +795,177 @@ FOLLOW_CHECKS = {
 EXECUTOR_ONLY = {CARD_PACKAGE_BUILD}  # a verifier runs a bare build.sh on purpose: it is checking
 
 
+# --- which of a card's signatures name it -----------------------------------------------------------------------
+# The Runtime hashes the first line of a failure's error tail (crowdmemory-error-signature/v1) after replacing
+# paths, hex and digits, so ``KeyError: 0`` and ``KeyError: 12`` give one signature that any failed script can
+# produce. The lines are recovered from the card's own symptoms and checked against its signatures by hash.
+_SIG_STRIP = re.compile(
+    r"^[ \t\u000b\u000c\u00a0\u3000\ufeff]+|[ \t\u000b\u000c\u00a0\u3000\ufeff]+$"
+)
+_SIG_PATH_STOP = (
+    " \t\u000b\u000c\u00a0\u3000\ufeff'\"`:;,()[]{}<>|"
+    "\uff0c\u3002\uff1a\uff1b\u3001\uff08\uff09\u3010\u3011\u300c\u300d\u300a\u300b\uff01\uff1f"
+)
+_SIG_PATH = re.compile(
+    r"(?<![A-Za-z0-9_.~/\-])(?:~/[^" + _SIG_PATH_STOP + r"]*|/[^" + _SIG_PATH_STOP + r"]+)"
+)
+_SIG_HEX = re.compile(r"0[xX][0-9a-fA-F]+")
+_SIG_DIGITS = re.compile(r"[0-9]+")
+# the words an error line shares with every other one: what it repeats, never what it is about
+_GENERIC_WORDS = frozenset(
+    [
+        "error",
+        "exception",
+        "failure",
+        "traceback",
+        "fail",
+        "failed",
+        "most",
+        "recent",
+        "call",
+        "last",
+        "no",
+        "such",
+        "file",
+        "or",
+        "directory",
+        "not",
+        "found",
+        "command",
+        "exit",
+        "code",
+        "returned",
+        "non",
+        "zero",
+        "status",
+        "invalid",
+        "argument",
+        "arguments",
+        "operand",
+        "unsupported",
+        "object",
+        "none",
+        "null",
+        "true",
+        "false",
+        "index",
+        "out",
+        "of",
+        "range",
+        "line",
+        "column",
+        "char",
+        "at",
+        "in",
+        "on",
+        "to",
+        "for",
+        "and",
+        "with",
+        "from",
+        "by",
+        "the",
+        "an",
+        "of",
+        "is",
+        "are",
+        "was",
+        "were",
+        "must",
+        "be",
+        "all",
+        "any",
+        "has",
+        "have",
+        "had",
+        "assertion",
+        "assert",
+        "expected",
+        "actual",
+        "permission",
+        "denied",
+        "segmentation",
+        "fault",
+        "core",
+        "dumped",
+        "aborted",
+        "killed",
+        "timeout",
+        "timed",
+        "terminated",
+        "interrupted",
+        "path",
+    ]
+)
+_SIG_FENCE = re.compile(
+    r"[`\u201c\u201d\u300c\u300d\u300e\u300f\u3002\uff1b\uff0c\u3001\uff08\uff09\u3010\u3011\u300a\u300b\uff1a\n]"
+)
+_SIG_ERROR_START = re.compile(r"[A-Za-z_.]*(?:error|exception|failure)\b", re.I)
+_CJK_START = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _signature_line(text: str) -> str:
+    """The line the Runtime hashes for an error's signature, normalized as its contract does ("" when there is none)."""
+    for line in str(text or "").splitlines():
+        normalized = _SIG_DIGITS.sub("#", _SIG_HEX.sub("#", _SIG_PATH.sub("<path>", line)))
+        if _SIG_STRIP.sub("", normalized):
+            return _SIG_STRIP.sub("", normalized)
+    return ""
+
+
+def _signature_of(text: str) -> str | None:
+    """An error's signature as the Runtime computes it: ``sha256:`` of its normalized first line."""
+    normalized = _signature_line(text)
+    return (
+        "sha256:" + hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else None
+    )
+
+
+def _own_words(line: str) -> list[str]:
+    """The words of a normalized error line that tell which failure it was."""
+    words = re.findall(r"[A-Za-z_][A-Za-z0-9_]+", line.lower()) + re.findall(
+        r"[\u4e00-\u9fff]{2,}", line
+    )
+    return [
+        word
+        for word in words
+        if word not in _GENERIC_WORDS and not word.endswith(("error", "exception"))
+    ]
+
+
+def generic_signatures(symptoms: list[str], signatures: list[str]) -> list[str]:
+    """The signatures of a card whose error line keeps no word of the card's own: every failure with that line
+    matches the card, so the line cannot tell the card's pit from another script's."""
+    wanted = set(signatures)
+    found = set()
+    if not wanted:
+        return []
+    for text in symptoms:
+        for piece in _SIG_FENCE.split(str(text or "")):
+            for start in [0] + [match.start() for match in _SIG_ERROR_START.finditer(piece)]:
+                tail = piece[start:].strip()
+                if not tail:
+                    continue
+                ends = {len(tail), len(tail.rstrip(" .,;:!?"))}
+                ends.update(match.start() for match in list(_CJK_START.finditer(tail))[:2])
+                for end in ends:
+                    if not tail[:end].strip():
+                        continue
+                    line = tail[:end]
+                    digest = _signature_of(line)
+                    if digest in wanted and not _own_words(_signature_line(line)):
+                        found.add(digest)
+    return sorted(found)
+
+
+def _identifying(card: Mapping[str, Any], shared: set[str]) -> set[str]:
+    """The card's signatures that name it: not one more cards claim, not an error line any failure can give."""
+    return set(card["signatures"]) - shared - set(card["generic"])
+
+
 def _own_pit(card: Mapping[str, Any], pit: Mapping[str, Any], shared: set[str]) -> bool:
-    """Whether one pit is the one the card is about: a signature only this card claims was among the pit's."""
-    return bool(set(card["signatures"]) - shared & set(pit["signatures"]))
+    """Whether one pit is the one the card is about: a signature that names this card alone was among the pit's."""
+    return bool(_identifying(card, shared) & set(pit["signatures"]))
 
 
 def _follows(
@@ -1003,9 +1217,7 @@ def _timeline(exposures, sessions, cards, notes, pits, shared: set[str]) -> list
                 # a recall helped when it was this card's pit (a card with signatures is matched by one only it
                 # claims), the agent got out of it and the same error did not come straight back
                 out = pit.get("recovered") if pit else None
-                on_target = not card["signatures"] or bool(
-                    set(card["signatures"]) - shared & set(pit["signatures"])
-                )
+                on_target = bool(_identifying(card, shared) & set(pit["signatures"]))
                 event.update(
                     kind="recall",
                     recovered_in=round(out - pit["at"]) if out else None,
@@ -1184,6 +1396,7 @@ def build(
         card["body"] = (released or {}).get("body") or {}
         card["ledger"] = ((released or {}).get("trial") or {}).get("outcome")
         card["signatures"] = (released or {}).get("signatures") or []
+        card["generic"] = set((released or {}).get("generic") or [])
         origin = written.get(record_ref)
         card["origin"] = (
             {"kind": "this_run", "node": origin["node"], "at": origin["at"]} if origin else None
@@ -1212,8 +1425,8 @@ def build(
         )
     timeline = _timeline(exposures, sessions, cards, notes, pits, shared)
     for card in cards.values():
-        card.pop("signatures")
-        card.pop("reasons")
+        for key in ("signatures", "generic", "reasons"):
+            card.pop(key)
     # the node attempts the verifier refused, newest first; the ones stopped before it judged are not refused
     refused = sorted(
         (

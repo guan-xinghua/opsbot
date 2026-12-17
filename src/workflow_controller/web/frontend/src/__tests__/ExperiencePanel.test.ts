@@ -314,6 +314,47 @@ describe('ExperiencePanel', () => {
     expect(cells.slice(0, 3)).toEqual(['setup-xpu-server 第 1 次', '失败后', '是'])
   })
 
+  it('lists a card whose pit came in a session it was never offered to, and does not call the run empty', async () => {
+    // neither pushed nor withheld anywhere in the run: the session fell into its pit with no card at all
+    const UNOFFERED = card({
+      record_ref: 'rr_problem-unoffered',
+      title: 'ValueError: unsupported format character',
+      pushed: {},
+      benefit: 'positive',
+      pits: { pushed: ZERO, withheld: [1, 1] },
+      cost: { pushed: 0, withheld: 1 },
+      evidence: ['未下发的 1 个会话中 1 个出现对应故障，耗时 1 分钟（上限）'],
+      history: [
+        {
+          session_id: 'f5667dac16fd',
+          node: 'gen-post',
+          verifier: false,
+          attempt: 1,
+          status: 'passed',
+          arm: 'withheld',
+          after_recall: false,
+          at: null,
+          own_pit: true,
+          followed: null,
+        },
+      ],
+    })
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({ ...VIEW, cards: [UNOFFERED], notes: [], counters: { pushed: {}, withheld: {}, after_failure_pushed: 0, after_failure_withheld: 0 } }),
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('.ex-summary').text()).toBe('尚未召回经验卡 · 对照组 1 张（1 张出现对应故障）尚未产出笔记')
+    expect(wrapper.find('.ex-fold').text()).toContain('未下发的 1 张（对照组）')
+    await wrapper.get('.n-collapse-item__header-main').trigger('click') // open the fold
+    await flushPromises()
+    const row = wrapper.find('.ex-fold .ex-card')
+    expect(row.find('.ex-line').text()).toBe('未下发的 1 个会话中 1 个出现对应故障，耗时 1 分钟（上限）')
+    await row.trigger('click')
+    expect(row.find('.ex-detail').text()).toContain('未下发的 1 个会话中 1 个出现对应故障，耗时 1 分钟（上限）')
+  })
+
   it('keeps the cards that were held back as the control in a fold, and filters the list by effect', async () => {
     globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(reply(VIEW))
     const wrapper = mountPanel()

@@ -114,10 +114,9 @@ function byEffect(a: BackflowCard, b: BackflowCard): number {
 const sentCards = computed(() =>
   (view.value?.cards ?? []).filter((card) => sentSessions(card) > 0).sort(byEffect),
 )
+// 没送到 agent 的卡：对它扣留的，和这次运行里从没拿出过的（它的坑出现了，卡却不在场——同样算没卡的一侧）
 const controlCards = computed(() =>
-  (view.value?.cards ?? [])
-    .filter((card) => sentSessions(card) === 0 && withheldSessions(card) > 0)
-    .sort(byEffect),
+  (view.value?.cards ?? []).filter((card) => sentSessions(card) === 0).sort(byEffect),
 )
 const notes = computed(() => view.value?.notes ?? [])
 const shownCards = computed(() => {

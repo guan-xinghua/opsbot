@@ -85,6 +85,11 @@ def _span(start: float | None, end: float | None) -> float | None:
     return round(max(0.0, end - start) / 60, 1)
 
 
+def _tenths(start: float | None, end: float | None) -> float:
+    """Minutes between two moments, to a tenth, never negative; 0 when either is missing."""
+    return _span(start, end) or 0.0
+
+
 def open_read_only(path: Path) -> sqlite3.Connection | None:
     """A read-only connection to a SQLite file; None when it cannot be opened."""
     try:
@@ -346,7 +351,7 @@ def _find_pits(
             last_result = at
     for pit in session_pits:
         end = pit.get("recovered") or ended or last_result
-        pit["minutes"] = _minutes(pit["at"], end)
+        pit["minutes"] = _tenths(pit["at"], end)
         pit["ended"] = end  # when it was last seen open: recovered, or the end of what was kept
         pit["signatures"] = sorted(pit["signatures"])
     return session_pits
@@ -425,27 +430,6 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
                 "trigger": trigger,
             }
         )
-    # a record the Runtime keeps only here (a note some session took, not yet a card of the Release) that it
-    # showed or held: its title and the failures it answers, as the Release would give them for a card
-    local_cards: dict[str, dict[str, Any]] = {}
-    for record in sorted({item["record_ref"] for item in exposures}):
-        if record.startswith("rr_"):
-            continue
-        row = db.execute(
-            "SELECT title, summary FROM records WHERE record_ref = ?", (record,)
-        ).fetchone()
-        if row is not None:
-            local_cards[record] = {
-                "title": row[0] or record,
-                "summary": row[1] or "",
-                "signatures": [
-                    hit[0]
-                    for hit in db.execute(
-                        "SELECT signature FROM memory_signature WHERE record_ref = ?",
-                        (record,),
-                    )
-                ],
-            }
     results: dict[str, list[tuple[float | None, Mapping[str, Any]]]] = defaultdict(list)
     # rows are picked by the receive time (a result is never received before it happened), dated by when it happened
     for handle, at, event in _results(db, "created_at >= ?", (day,)):
@@ -477,6 +461,43 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
                 }
             )
     notes_of_run.sort(key=lambda item: item["at"] or 0)
+    # a record the Runtime keeps only here (a note some session took, not yet a card of the Release): its title,
+    # summary and the failures it answers, as the Release gives them for a card. Read for every record the run
+    # showed, held or wrote, and for every record that answers a failure the run met: a session that fell into a
+    # record's pit without ever being offered the record met that card all the same
+    local_cards: dict[str, dict[str, Any]] = {}
+    wanted = {item["record_ref"] for item in exposures if not item["record_ref"].startswith("rr_")}
+    wanted.update(note["record_ref"] for note in notes_of_run)
+    seen = sorted({sig for items in pits.values() for pit in items for sig in pit["signatures"]})
+    for index in range(
+        0, len(seen), 500
+    ):  # SQLite bounds the number of marks a statement may carry
+        marks = ",".join("?" * len(seen[index : index + 500]))
+        wanted.update(
+            record
+            for (record,) in db.execute(
+                f"SELECT DISTINCT record_ref FROM memory_signature WHERE signature IN ({marks})",
+                seen[index : index + 500],
+            )
+        )
+    for record in sorted(wanted):
+        row = db.execute(
+            "SELECT title, summary FROM records WHERE record_ref = ?", (record,)
+        ).fetchone()
+        if (
+            row is not None
+        ):  # a name a receipt or a signature gives that the store no longer keeps is passed over
+            local_cards[record] = {
+                "title": row[0] or record,
+                "summary": row[1] or "",
+                "signatures": [
+                    hit[0]
+                    for hit in db.execute(
+                        "SELECT signature FROM memory_signature WHERE record_ref = ?",
+                        (record,),
+                    )
+                ],
+            }
     return {
         "exposures": sorted(exposures, key=lambda item: item["at"] or 0),
         "local_cards": local_cards,
@@ -593,9 +614,10 @@ def read_history(
     return history
 
 
-def read_outbox(runtime_root: Path, note_refs: Iterable[str]) -> dict[str, dict[str, Any]]:
-    """Where each of the run's notes stands on its way to the centre: sent, still on its way, or quarantined."""
-    wanted = set(note_refs)
+def read_outbox(runtime_root: Path, record_refs: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """Where each local record stands on its way to the centre: sent, still on its way, or quarantined. Read for the
+    run's notes and for every local record the run met, published or not: the drafts tell which card it became."""
+    wanted = set(record_refs)
     found: dict[str, dict[str, Any]] = {}
     for state in ("sent", "inflight", "pending", "quarantine"):
         folder = runtime_root / "outbox" / state
@@ -607,17 +629,24 @@ def read_outbox(runtime_root: Path, note_refs: Iterable[str]) -> dict[str, dict[
             except (OSError, ValueError):
                 continue
             record = str(draft.get("record_ref") or "")
-            if record in wanted and record not in found:
-                found[record] = {
-                    "state": "quarantined"
-                    if state == "quarantine"
-                    else "uploaded"
-                    if state == "sent"
-                    else "uploading",
-                    "at": path.stat().st_mtime,
-                    "raw_refs": [str(ref) for ref in draft.get("raw_refs") or []],
-                    "topic_key": str(draft.get("topic_key") or ""),
-                }
+            if record in wanted:
+                # the revisions of one record cite different evidence: the card it became may cite any of it
+                entry = found.setdefault(
+                    record,
+                    {
+                        "state": "quarantined"
+                        if state == "quarantine"
+                        else "uploaded"
+                        if state == "sent"
+                        else "uploading",
+                        "at": path.stat().st_mtime,
+                        "raw_refs": [],
+                        "topic_key": str(draft.get("topic_key") or ""),
+                    },
+                )
+                entry["raw_refs"] = sorted(
+                    set(entry["raw_refs"]) | {str(ref) for ref in draft.get("raw_refs") or []}
+                )
     return found
 
 
@@ -815,6 +844,24 @@ def _own_pit(card: Mapping[str, Any], pit: Mapping[str, Any], shared: set[str]) 
     return bool(set(card["signatures"]) - shared & set(pit["signatures"]))
 
 
+def _met_by_pit(
+    knowledge: Mapping[str, Mapping[str, Any]],
+    pits: Mapping[str, list[Mapping[str, Any]]],
+    shared: set[str],
+) -> dict[str, set[str]]:
+    """The sessions in which each card's own pit occurred, by canonical record_ref: a session the card was never
+    offered still met the card when it fell into the card's pit. A card without a signature is never met this way."""
+    met: dict[str, set[str]] = defaultdict(set)
+    for record_ref, card in knowledge.items():
+        if card["signatures"]:
+            met[record_ref] = {
+                sid
+                for sid, items in pits.items()
+                if any(_own_pit(card, pit, shared) for pit in items)
+            }
+    return met
+
+
 def _follows(
     card: Mapping[str, Any], session: Mapping[str, Any], calls: list[tuple[str, str]]
 ) -> str | None:
@@ -850,7 +897,11 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
 
     ``pits`` and ``cost`` keep to that split by arm; ``self_repair`` and ``truncated`` split the same pits by whether
     the card was there. A pit the agent was in when the card reached the session may have ended because of the card:
-    it is not time the agent took on its own, and goes to ``truncated``, not to the ``self_repair`` baseline."""
+    it is not time the agent took on its own, and goes to ``truncated``, not to the ``self_repair`` baseline.
+
+    A session the card was never offered (no receipt of it: it fell into the card's pit and the card was not there
+    to be shown or held) is read on the side that had no card, like a session the card was withheld from. It is
+    listed in ``history`` with no time of delivery."""
     own = {
         "pushed": [0, 0],
         "withheld": [0, 0],
@@ -917,7 +968,7 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         # the attempt ended still in the card's pit: nothing after the pit got the node through
         stuck = failed and session["attempt_ended"] is not None and last.get("recovered") is None
         minutes = (
-            _minutes(last["at"], session["attempt_ended"])
+            _tenths(last["at"], session["attempt_ended"])
             if stuck
             else sum(pit["minutes"] for pit in hits["withheld"])
         )
@@ -936,8 +987,9 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         )
     card["pits"] = own
     card["cost"] = {arm: round(minutes) for arm, minutes in cost.items()}
-    card["self_repair"] = {"pits": alone[0], "minutes": round(alone[1])}
-    card["truncated"] = {"pits": cut[0], "minutes": round(cut[1])}
+    # to a tenth: the pits of a run often last seconds, and whole minutes would read them all as nothing
+    card["self_repair"] = {"pits": alone[0], "minutes": round(alone[1], 1)}
+    card["truncated"] = {"pits": cut[0], "minutes": round(cut[1], 1)}
     card["followed"] = followed
     card["from_start"] = from_start
     card["reasons"] = sorted(reasons, key=lambda reason: -(reason.get("minutes") or 0))
@@ -1198,6 +1250,57 @@ NOTE_KEYS = (
 )
 
 
+def merge_identities(
+    local_cards: Mapping[str, Mapping[str, Any]],
+    outbox: Mapping[str, Mapping[str, Any]],
+    library: Mapping[str, Mapping[str, Any]],
+) -> dict[str, str]:
+    """The canonical record_ref of each local record: ``rr_<memory_id>`` for a note that was published as a card of
+    the Release (its uploaded draft cites evidence the card cites too), its own ``lr_…`` otherwise. One piece of
+    knowledge then has one name in a view, whatever the Runtime called it when it showed it."""
+    alias = {}
+    for record in local_cards:
+        cited = set((outbox.get(record) or {}).get("raw_refs") or [])
+        alias[record] = next(
+            (
+                "rr_" + memory_id
+                for memory_id, card in library.items()
+                if cited & set(card["evidence_refs"])
+            ),
+            record,
+        )
+    return alias
+
+
+def _known_cards(
+    library: Mapping[str, Mapping[str, Any]],
+    local_cards: Mapping[str, Mapping[str, Any]],
+    alias: Mapping[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Every card the run may have met, by canonical record_ref: the Release's cards and the Runtime's local records,
+    with the title, the summary and the signatures of all that is that card. A card of the Release keeps its own
+    title and takes the signatures of the notes published as it; a note that is no card keeps its own name."""
+    known = {
+        "rr_" + memory_id: {
+            "title": card["title"],
+            "summary": card["summary"],
+            "signatures": list(card["signatures"]),
+        }
+        for memory_id, card in library.items()
+    }
+    for record, card in local_cards.items():
+        ref = alias.get(record, record)
+        entry = known.get(ref)
+        if entry is None:  # a note that is no card of the Release keeps its own name
+            entry = known[ref] = {
+                "title": card["title"],
+                "summary": card["summary"],
+                "signatures": [],
+            }
+        entry["signatures"] = sorted(set(entry["signatures"]) | set(card["signatures"]))
+    return known
+
+
 def build(
     run: Mapping[str, Any],
     memory: Mapping[str, Any],
@@ -1206,27 +1309,28 @@ def build(
     earlier: Mapping[str, list[Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """The backflow view of one run from what was read; pure, so it can be tested on fixtures. ``earlier`` is what
-    ``read_history`` found about the runs before this one, by record."""
+    ``read_history`` found about the runs before this one, by canonical record."""
     sessions = run["sessions"]
-    exposures = [item for item in memory["exposures"] if item["session_id"] in sessions]
-    pits = {sid: items for sid, items in memory["pits"].items() if sid in sessions}
-    calls = {sid: items for sid, items in memory.get("calls", {}).items() if sid in sessions}
     library = release.cards if release else {}
     shared = release.shared if release else set()
-    local_cards = memory.get("local_cards") or {}  # what the Runtime showed from its own records
+    local_cards = memory.get("local_cards") or {}  # what the Runtime keeps from its own records
+    # identity: a note published as a card is that card, under the card's name
+    alias = merge_identities(local_cards, outbox, library)
+    knowledge = _known_cards(library, local_cards, alias)
+    exposures = [
+        {**item, "record_ref": alias.get(item["record_ref"], item["record_ref"])}
+        for item in memory["exposures"]
+        if item["session_id"] in sessions
+    ]
+    pits = {sid: items for sid, items in memory["pits"].items() if sid in sessions}
+    calls = {sid: items for sid, items in memory.get("calls", {}).items() if sid in sessions}
 
     # the notes the run's sessions took, and where each stands on its way into the library
     notes = []
     for note in memory["notes"]:
         draft = outbox.get(note["record_ref"]) or {}
-        memory_id = next(
-            (
-                candidate
-                for candidate, card in library.items()
-                if draft.get("raw_refs") and set(draft["raw_refs"]) & set(card["evidence_refs"])
-            ),
-            None,
-        )
+        ref = alias.get(note["record_ref"], note["record_ref"])
+        memory_id = ref[len("rr_") :] if ref.startswith("rr_") else None
         notes.append(
             {
                 **note,
@@ -1249,7 +1353,7 @@ def build(
             written["rr_" + note["memory_id"]] = note
 
     def new_card(record_ref: str) -> dict[str, Any]:
-        """A card as first met in the run's exposures."""
+        """A card as first met in the run."""
         return {
             "record_ref": record_ref,
             "sessions": defaultdict(set),
@@ -1288,10 +1392,17 @@ def build(
     # a card written here counts even when the run did not show it again
     for ref in written:
         cards.setdefault(ref, new_card(ref))
+    # a card whose own pit occurred in a session it was never offered: the session met it without it, so the card
+    # is in the view with no push and no withholding to its name, saying that its pit came N times and it was
+    # not there once
+    for ref, met in _met_by_pit(knowledge, pits, shared).items():
+        card = cards.setdefault(ref, new_card(ref))
+        for sid in met:
+            card["sessions"].setdefault(sid, set())
     for record_ref, card in cards.items():
         memory_id = record_ref[len("rr_") :] if record_ref.startswith("rr_") else None
         released = library.get(memory_id) if memory_id else None
-        known = released or local_cards.get(record_ref) or {}
+        known = knowledge.get(record_ref) or {}
         card["memory_id"] = memory_id
         card["title"] = known.get("title") or record_ref
         card["summary"] = known.get("summary") or ""
@@ -1305,7 +1416,7 @@ def build(
         card["sessions"] = {sid: set(arms) for sid, arms in card["sessions"].items()}
         card["met"] = len(
             card["sessions"]
-        )  # how many sessions of the run it was shown to or held from
+        )  # sessions it was shown to, held from, or in which its own pit came
         _judge_card(card, sessions, pits, calls, shared)
         card["uses"] = _card_uses(card, run["run_id"], exposures, sessions, pits, shared)
         card["earlier"] = _earlier(card, (earlier or {}).get(record_ref) or [], shared)
@@ -1315,18 +1426,14 @@ def build(
         card["sent_nodes"] = sorted(card["sent_nodes"])
         for key in ("sessions", "shown_at", "pushed_at", "recall_at"):
             card.pop(key, None)
-    for note in notes:  # the card this note became, shown again later in the run
-        ref = "rr_" + note["memory_id"] if note["in_library"] else None
-        note["recalled"] = (
-            sum(
-                1
-                for item in exposures
-                if item["record_ref"] == ref
-                and item["kind"] == "pushed"
-                and (item["at"] or 0) >= (note["at"] or 0)
-            )
-            if ref
-            else 0
+    for note in notes:  # this note, or the card it became, shown again later in the run
+        ref = "rr_" + note["memory_id"] if note["in_library"] else note["record_ref"]
+        note["recalled"] = sum(
+            1
+            for item in exposures
+            if item["record_ref"] == ref
+            and item["kind"] == "pushed"
+            and (item["at"] or 0) >= (note["at"] or 0)
         )
     timeline = _timeline(exposures, sessions, cards, notes, pits, shared)
     for card in cards.values():
@@ -1383,7 +1490,13 @@ def backflow(
     if run is None:
         return {"run_id": run_id, "error": "run not found"}
     errors: dict[str, str] = {}
-    memory: dict[str, Any] = {"exposures": [], "pits": {}, "notes": [], "handles": {}}
+    memory: dict[str, Any] = {
+        "exposures": [],
+        "local_cards": {},
+        "pits": {},
+        "notes": [],
+        "handles": {},
+    }
     earlier: dict[str, list[dict[str, Any]]] = {}
     outbox: dict[str, dict[str, Any]] = {}
     release = None
@@ -1400,21 +1513,29 @@ def backflow(
                 memory = read_memory(store, run)
             except sqlite3.Error as exc:
                 errors["store"] = f"Runtime store unreadable: {type(exc).__name__}"
+        release = load_release(runtime_root)
+        if release.error:
+            errors["release"] = release.error
+        try:
+            outbox = read_outbox(
+                runtime_root,
+                [note["record_ref"] for note in memory["notes"]] + list(memory["local_cards"]),
+            )
+        except OSError as exc:
+            errors["outbox"] = f"unreadable: {type(exc).__name__}"
+        if store is not None:
+            # the runs before are compared on the cards' canonical names
+            alias = merge_identities(memory["local_cards"], outbox, release.cards)
+            shown = [
+                {**item, "record_ref": alias.get(item["record_ref"], item["record_ref"])}
+                for item in memory["exposures"]
+            ]
             try:
-                earlier = read_history(
-                    console_db, store, run_id, _wanted(memory["exposures"], run["sessions"])
-                )
+                earlier = read_history(console_db, store, run_id, _wanted(shown, run["sessions"]))
             except sqlite3.Error as exc:
                 errors["history"] = f"earlier runs unreadable: {type(exc).__name__}"
             finally:
                 store.close()
-        try:
-            outbox = read_outbox(runtime_root, [note["record_ref"] for note in memory["notes"]])
-        except OSError as exc:
-            errors["outbox"] = f"unreadable: {type(exc).__name__}"
-        release = load_release(runtime_root)
-        if release.error:
-            errors["release"] = release.error
     memory["calls"] = read_calls(console_db, run_id)
     memory["failures"] = read_failures(console_db, run)
     view = build(run, memory, outbox, release, earlier)
@@ -1451,10 +1572,10 @@ BENEFITS = ("positive", "negative", "mixed", "neutral")
 
 
 def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """The cards of every run in one view: what each card met, what its own pit cost in the sessions it reached
-    and in those it was held from, how long the agent took in the pits it met without the card, every push of the
-    card, and how many runs judged it positive, negative, both or neither. Pure, so it can be tested on views
-    alone."""
+    """The cards of every run in one view: what each card met (the sessions it was shown to, held from, or in which
+    its own pit came), what its own pit cost in the sessions it reached and in those it was held from, how long the
+    agent took in the pits it met without the card, every push of the card, and how many runs judged it positive,
+    negative, both or neither. Pure, so it can be tested on views alone."""
     cards: dict[str, dict[str, Any]] = {}
     counters: dict[str, Counter] = {key: Counter() for key in ("pushed", "withheld")}
     after_failure: Counter = Counter()
@@ -1522,6 +1643,9 @@ def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             folded["sent_nodes"].update(card.get("sent_nodes") or [])
     listed = []
     for folded in cards.values():
+        # rounded once at the end: the tenths of many runs add up to more digits than there are
+        for key in ("self_repair", "truncated"):
+            folded[key]["minutes"] = round(folded[key]["minutes"], 1)
         folded["uses"] = sorted(folded["uses"], key=lambda use: -(use["at"] or 0))[:USES_KEPT]
         item = {
             key: folded[key]

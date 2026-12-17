@@ -195,10 +195,11 @@ export type BackflowHistoryRow = {
   verifier: boolean
   attempt: number | null
   status: string | null
-  // 推给了这个会话，还是对它扣留
+  // 推给了这个会话，还是对它扣留；卡从没被拿到这个会话面前的（会话踩了它讲的坑，运行时没有它的回执）也算扣留一侧
   arm: 'pushed' | 'withheld'
   // 卡是这个会话里命令失败之后才召回下发的，会话开始时并没有
   after_recall: boolean
+  // 卡第一次到达这个会话的时刻；这次运行里它从没到达过时为 null
   at: number | null
   // 这个会话有没有踩这张卡讲的坑；null = 无从判定
   own_pit: boolean | null
@@ -227,7 +228,7 @@ export type BackflowCard = {
   withheld: Partial<Record<'executor' | 'verifier', number>>
   // 命令失败后按报错签名命中：推了的、被试验扣留的次数
   after_failure: Partial<Record<'pushed' | 'withheld', number>>
-  // 踩了这张卡讲的坑的会话数 [有, 可判定]，推了的一栏、扣留的一栏
+  // 踩了这张卡讲的坑的会话数 [有, 可判定]，推了的一栏、没推的一栏；没推的一栏含卡从没被拿到面前的会话
   pits: { pushed: BackflowPair; withheld: BackflowPair }
   // 花在它讲的坑上的分钟数；扣留一栏是上限（假设推了就不会踩）
   cost: { pushed: number; withheld: number }
@@ -260,7 +261,7 @@ export type BackflowNote = {
   uploaded_at: number | null
   memory_id: string | null
   in_library: boolean
-  // 这篇笔记成了卡以后，在同一次运行里又被推送的次数
+  // 这篇笔记、或它变成的那张卡，在同一次运行里又被推送的次数
   recalled: number
   release: string | null
   published_at: number | null

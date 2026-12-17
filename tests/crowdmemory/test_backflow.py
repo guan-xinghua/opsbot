@@ -295,16 +295,26 @@ class Disk:
         (folder / f"draft-{record}.json").write_text(json.dumps(draft), encoding="utf-8")
 
     def read(self, console: Console, store: Store) -> dict:
-        """The view built from whatever was put into the console, the store and the files."""
+        """The view built from whatever was put into the console, the store and the files, read as ``backflow``
+        reads them."""
         run = backflow.read_run(console.db, RUN)
         memory = backflow.read_memory(store.db, run)
         memory["calls"] = backflow.read_calls(console.db, RUN)
         memory["failures"] = backflow.read_failures(console.db, run)
-        outbox = backflow.read_outbox(self.root, [note["record_ref"] for note in memory["notes"]])
-        earlier = backflow.read_history(
-            console.db, store.db, RUN, backflow._wanted(memory["exposures"], run["sessions"])
+        outbox = backflow.read_outbox(
+            self.root,
+            [note["record_ref"] for note in memory["notes"]] + list(memory["local_cards"]),
         )
-        return build(run, memory, outbox, backflow.Release(self.root), earlier)
+        release = backflow.Release(self.root)
+        alias = backflow.merge_identities(memory["local_cards"], outbox, release.cards)
+        shown = [
+            {**item, "record_ref": alias.get(item["record_ref"], item["record_ref"])}
+            for item in memory["exposures"]
+        ]
+        earlier = backflow.read_history(
+            console.db, store.db, RUN, backflow._wanted(shown, run["sessions"])
+        )
+        return build(run, memory, outbox, release, earlier)
 
 
 class Earlier:
@@ -417,7 +427,7 @@ def test_a_pit_lasts_until_a_command_that_does_something_succeeds_and_a_look_is_
     assert (len(memory["pits"]["e1"]), first["failed"], first["minutes"], first["signatures"]) == (
         2,
         2,
-        9,
+        9.0,
         [SIG],
     )
     assert second["minutes"] == 0 and "recovered" not in second
@@ -448,13 +458,13 @@ def test_a_pit_is_dated_by_when_the_result_happened_not_when_the_runtime_receive
     assert (pit["at"], pit["recovered"], pit["minutes"]) == (
         at("2026-12-15T08:10:00Z"),
         at("2026-12-15T08:25:00Z"),
-        15,
+        15.0,
     )
     card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
     assert (card["uses"][0]["stuck_minutes"], card["uses"][0]["left_minutes"]) == (10.0, 5.0)
     # open ten minutes before the card came: not time the agent took on its own, but cut short by the card
-    assert card["self_repair"] == {"pits": 0, "minutes": 0}
-    assert card["truncated"] == {"pits": 1, "minutes": 15}
+    assert card["self_repair"] == {"pits": 0, "minutes": 0.0}
+    assert card["truncated"] == {"pits": 1, "minutes": 15.0}
 
 
 @pytest.mark.parametrize("column", [True, False], ids=["unknown", "no column"])
@@ -476,7 +486,7 @@ def test_a_result_without_the_time_it_happened_is_dated_by_when_the_runtime_rece
     if not column:
         store.db.execute("ALTER TABLE evidence_events DROP COLUMN occurred_at")
     card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
-    assert card["self_repair"] == {"pits": 1, "minutes": 8}
+    assert card["self_repair"] == {"pits": 1, "minutes": 8.0}
     assert card["cost"]["withheld"] == 8
     assert card["earlier"] == {"runs": 1, "with": [0, 0], "without": [1, 1]}
 
@@ -496,7 +506,7 @@ def test_a_session_the_runtime_took_twice_is_read_as_one_timeline(world) -> None
     (pit,) = memory["pits"]["e1"]
     assert (pit["recovered"], pit["minutes"]) == (
         backflow.to_epoch("2026-12-15T08:20:00Z"),
-        10,
+        10.0,
     )
 
 
@@ -703,11 +713,183 @@ def test_only_the_pits_the_agent_met_without_the_card_are_its_own_repair_time(wo
     )
     store.result("e1", "2026-12-15T08:25:00Z", ok=True)  # the card was there for the last 5 minutes
     card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
-    assert card["self_repair"] == {"pits": 2, "minutes": 19}
-    assert card["truncated"] == {"pits": 1, "minutes": 15}
+    assert card["self_repair"] == {"pits": 2, "minutes": 19.0}
+    assert card["truncated"] == {"pits": 1, "minutes": 15.0}
     # the figures by arm are as they were: the pit a recall answered still reads as met without the card
     assert card["cost"] == {"pushed": 0, "withheld": 34}
     assert card["pits"]["withheld"] == [2, 2]
+
+
+def test_a_session_that_fell_into_a_cards_pit_without_a_receipt_of_it_met_the_card(
+    world,
+) -> None:
+    """运行 101–109 的形状：会话掉进卡对应的坑，运行时既没有下发也没有扣留这张卡（没有它的回执）。"""
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    disk.card(
+        "r1", CARD_TTK_SOURCE, "advice"
+    )  # no signature of its own: no pit can say a session met it
+    console.session("e1", "kernel-bringup")
+    store.session("e1")
+    console.attempt(
+        "kernel-bringup", 1, "passed", "e1", "2026-12-15T08:00:00Z", "2026-12-15T08:12:00Z"
+    )
+    store.result("e1", "2026-12-15T08:10:18Z", ok=False, signature=SIG)  # 42 seconds on its own
+    store.result("e1", "2026-12-15T08:11:00Z", ok=True)
+    view = disk.read(console, store)
+    (card,) = view["cards"]
+    assert card["record_ref"] == "rr_" + CARD_TTK_DEVICE
+    # met once, with no push and no withholding to its name
+    assert (card["met"], card["pushed"], card["withheld"]) == (1, {}, {})
+    assert view["counters"] == {
+        "pushed": {},
+        "withheld": {},
+        "after_failure_pushed": 0,
+        "after_failure_withheld": 0,
+    }
+    # like a session the card was withheld from, and with no time it reached the session
+    assert card["pits"] == {"pushed": [0, 0], "withheld": [1, 1]}
+    assert card["cost"] == {"pushed": 0, "withheld": 1}
+    assert card["self_repair"] == {"pits": 1, "minutes": 0.7}  # a tenth, not a whole minute
+    assert card["truncated"] == {"pits": 0, "minutes": 0.0}
+    assert card["history"] == [
+        {
+            "session_id": "e1",
+            "node": "kernel-bringup",
+            "verifier": False,
+            "attempt": 1,
+            "status": "passed",
+            "arm": "withheld",
+            "after_recall": False,
+            "at": None,
+            "own_pit": True,
+            "followed": None,
+        }
+    ]
+    assert card["uses"] == []
+    assert [(event["kind"], event["at"]) for event in view["timeline"]] == [
+        ("pit_without", backflow.to_epoch("2026-12-15T08:10:18Z"))
+    ]
+
+
+def test_a_run_is_followed_from_the_pit_it_wrote_a_note_about_to_the_card_it_became(world) -> None:
+    """运行 101 的形状：写笔记的会话自己掉过坑；笔记上传后成了卡库里的一张卡。"""
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card(
+        "r1",
+        "problem-new",
+        "ValueError: unsupported format character → 已修复",
+        refs=["sha256:env"],
+    )
+    disk.upload("lr_note", refs=["sha256:env"])
+    console.session("e1", "gen-post")
+    store.session("e1")
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.result("e1", "2026-12-15T08:10:39Z", ok=True)
+    store.note("e1", "lr_note", "ValueError → fixed", "2026-12-15T08:12:00Z")
+    store.owns("lr_note", SIG)
+    view = disk.read(console, store)
+    (card,) = view["cards"]
+    # one identity: the card of the Release, with the note's failure among its own
+    assert (card["record_ref"], card["memory_id"]) == ("rr_problem-new", "problem-new")
+    assert card["title"] == "ValueError: unsupported format character → 已修复"
+    assert card["origin"] == {
+        "kind": "this_run",
+        "node": "gen-post",
+        "at": backflow.to_epoch("2026-12-15T08:12:00Z"),
+    }
+    assert card["self_repair"] == {"pits": 1, "minutes": 0.7}
+    assert (card["pushed"], card["withheld"], card["met"]) == ({}, {}, 1)
+    (note,) = view["notes"]
+    assert (note["record_ref"], note["in_library"], note["memory_id"]) == (
+        "lr_note",
+        True,
+        "problem-new",
+    )
+
+
+def test_a_later_runs_recall_of_a_published_note_is_read_as_a_recall_of_its_card(world) -> None:
+    """运行 202–209 的形状：发卡之前，运行时按本机笔记的编号召回；回流把它记到它变成的那张卡上。"""
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card(
+        "r1",
+        "problem-new",
+        "ValueError: unsupported format character → 已修复",
+        refs=["sha256:env"],
+    )
+    # the revisions of the note's draft cite different evidence: the card cites the later one's
+    disk.upload("lr_note", refs=["sha256:first-try"])
+    (disk.outbox / "sent" / "draft-lr_note-2.json").write_text(
+        json.dumps({"record_ref": "lr_note", "raw_refs": ["sha256:env"]}), encoding="utf-8"
+    )
+    console.session("e1", "gen-post")
+    store.session("e1")
+    store.note(
+        "e0", "lr_note", "ValueError → fixed", "2026-12-15T07:00:00Z"
+    )  # an earlier run's note
+    store.owns("lr_note", SIG)
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.expose("e1", "lr_note", "pushed", "2026-12-15T08:10:30Z", trigger="after_failure")
+    store.result("e1", "2026-12-15T08:11:00Z", ok=True)
+    view = disk.read(console, store)
+    (card,) = view["cards"]
+    assert (card["record_ref"], card["memory_id"], card["title"]) == (
+        "rr_problem-new",
+        "problem-new",
+        "ValueError: unsupported format character → 已修复",
+    )
+    assert card["pushed"] == {} and card["after_failure"] == {"pushed": 1}
+    assert card["uses"] == [
+        {
+            "at": backflow.to_epoch("2026-12-15T08:10:30Z"),
+            "trigger": "after_failure",
+            "node": "gen-post",
+            "run_id": RUN,
+            "stuck_minutes": 0.5,
+            "left_minutes": 0.5,
+            "after_minutes": None,
+        }
+    ]
+    assert card["truncated"] == {"pits": 1, "minutes": 1.0}
+    assert card["self_repair"] == {"pits": 0, "minutes": 0.0}
+    assert card["history"] == [
+        {
+            "session_id": "e1",
+            "node": "gen-post",
+            "verifier": False,
+            "attempt": None,
+            "status": None,
+            "arm": "pushed",
+            "after_recall": True,
+            "at": backflow.to_epoch("2026-12-15T08:10:30Z"),
+            "own_pit": True,
+            "followed": None,
+        }
+    ]
+    assert {event["record_ref"] for event in view["timeline"]} == {"rr_problem-new"}
+    assert view["notes"] == []  # the note was not written in this run
+
+
+def test_a_note_that_is_no_card_keeps_its_own_name_when_its_pit_comes_without_a_receipt(
+    world,
+) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", "problem-new", "card", refs=["sha256:env"])
+    console.session("e1", "gen-post")
+    store.session("e1")
+    store.note("e0", "lr_note", "ValueError → fixed", "2026-12-15T07:00:00Z")  # never uploaded
+    store.owns("lr_note", SIG)
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.result("e1", "2026-12-15T08:10:24Z", ok=True)
+    view = disk.read(console, store)
+    (card,) = view["cards"]
+    assert (card["record_ref"], card["memory_id"]) == ("lr_note", None)
+    assert card["title"] == "ValueError → fixed"  # the note's own words
+    assert card["self_repair"] == {"pits": 1, "minutes": 0.4}
 
 
 def test_every_push_of_a_card_says_what_the_session_was_in_and_what_came_after(world) -> None:
@@ -1333,7 +1515,7 @@ def test_the_cards_of_every_run_are_folded_into_one_view(tmp_path: Path) -> None
 
 
 def test_the_pushes_and_the_repair_times_of_a_card_are_folded_over_the_runs() -> None:
-    def view(run_id: str, pushes: int, first: float) -> dict:
+    def view(run_id: str, pushes: int, first: float, repair: float = 9.0) -> dict:
         return {
             "run_id": run_id,
             "cards": [
@@ -1345,8 +1527,8 @@ def test_the_pushes_and_the_repair_times_of_a_card_are_folded_over_the_runs() ->
                     "cost": {"pushed": 0, "withheld": 0},
                     "followed": {"pushed": [0, 0], "withheld": [0, 0]},
                     "from_start": [0, 0],
-                    "self_repair": {"pits": 1, "minutes": 9},
-                    "truncated": {"pits": pushes, "minutes": 2},
+                    "self_repair": {"pits": 1, "minutes": repair},
+                    "truncated": {"pits": pushes, "minutes": 2.0},
                     "uses": [
                         {"at": first + index, "run_id": run_id, "stuck_minutes": 1.5}
                         for index in range(pushes)
@@ -1357,8 +1539,11 @@ def test_the_pushes_and_the_repair_times_of_a_card_are_folded_over_the_runs() ->
 
     folded = backflow.fold_cards([view("run1", 150, 1000.0), view("run2", 100, 900.0)])
     (card,) = folded["cards"]
-    assert card["self_repair"] == {"pits": 2, "minutes": 18}
-    assert card["truncated"] == {"pits": 250, "minutes": 4}
+    assert card["self_repair"] == {"pits": 2, "minutes": 18.0}
+    assert card["truncated"] == {"pits": 250, "minutes": 4.0}
+    # rounded once at the end: the tenths of many runs do not add digits
+    tenths = backflow.fold_cards([view(f"run{number}", 0, 0.0, repair=0.1) for number in (1, 2, 3)])
+    assert tenths["cards"][0]["self_repair"] == {"pits": 3, "minutes": 0.3}
     assert len(card["uses"]) == 200  # the latest 200 of 250 pushes, newest first
     assert [use["at"] for use in card["uses"][:2]] == [1149.0, 1148.0]
     assert [use["at"] for use in card["uses"][-2:]] == [951.0, 950.0]

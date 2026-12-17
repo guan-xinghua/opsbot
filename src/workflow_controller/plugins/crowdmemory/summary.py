@@ -65,10 +65,13 @@ class SummaryClient:
         *,
         timeout: float = 60.0,
         transport: Callable[[dict], str] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         self.endpoint = endpoint.strip().rstrip("/")
         self.model = model
         self.timeout = timeout
+        # 请求头里可能带着凭证：和令牌一样不设公开属性
+        self._headers = {str(name): str(value) for name, value in (headers or {}).items()}
         # 令牌不设公开属性：它只该进请求头，不该被连带打印出去
         self._token = token.strip()
         self._transport = transport
@@ -97,6 +100,7 @@ class SummaryClient:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
+        headers.update(self._headers)
         url = (
             self.endpoint
             if self.endpoint.endswith(CHAT_COMPLETIONS_PATH)

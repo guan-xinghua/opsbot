@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -53,12 +54,12 @@ from .bridge import (
 )
 from .client import EndpointError, IngressClient, Reply, load_endpoint
 from .closing import SOLVED, resolution_note, resolve_pits
+from .failures import observe
 from .notes import NoteDraft, NoteTaker, is_probe
 from .router import build_router
 from .summary import SummaryClient, open_pits
 from .tools import (
     ToolObservation,
-    from_hook_call,
     from_normalized_messages,
     from_tool_call,
     tool_key,
@@ -135,6 +136,7 @@ class BridgeSettings:
     summary_endpoint: str
     summary_model: str
     summary_token_file: Path | None
+    summary_provider: str
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -152,6 +154,7 @@ class BridgeSettings:
             summary_endpoint=str(extra.get("summary_endpoint") or "").strip()[:1024],
             summary_model=str(extra.get("summary_model") or "").strip()[:256],
             summary_token_file=_absolute(str(extra.get("summary_token_file") or "")),
+            summary_provider=str(extra.get("summary_provider") or "").strip()[:64],
         )
 
 
@@ -248,12 +251,107 @@ def read_token(path: Path) -> str | None:
     return text.strip() or None
 
 
+# 关坑判断也可以直接沿用 worker 用的 opencode 模型服务：地址、令牌和请求头都从 opencode 配置里那个 provider 的 options 读。
+# 依次找环境变量 OPENCODE_CONFIG 列的文件（运行目录里的钩子配置可能排在前面）和 opencode 的默认配置文件，取第一个有这个 provider 的。
+SUMMARY_PROVIDER_CONFIG_ENV = "OPENCODE_CONFIG"
+SUMMARY_PROVIDER_CONFIG = Path("~/.config/opencode/opencode.json")
+# opencode 配置里引用环境变量的写法：{env:名字}
+ENV_REFERENCE = re.compile(r"\{env:([A-Za-z0-9_]+)\}")
+
+
+def _resolve_env(value: Any) -> str:
+    """An opencode config value as a string, each ``{env:NAME}`` replaced by the environment variable (empty when unset)."""
+    return ENV_REFERENCE.sub(
+        lambda match: os.environ.get(match.group(1), ""), "" if value is None else str(value)
+    )
+
+
+def _provider_options(config: Any, name: str) -> dict[str, Any] | None:
+    """The ``options`` of provider ``name`` in one opencode config (``baseURL``, ``apiKey``, ``headers``), each value with
+    its ``{env:NAME}`` replaced; None when the config has no such provider or its options are not a mapping."""
+    try:
+        providers = config.get("provider") or {}
+        options = (providers[name] or {}).get("options") or {}
+    except (AttributeError, KeyError, TypeError):
+        return None
+    if not isinstance(options, dict):
+        return None
+    headers = options.get("headers") or {}
+    return {
+        "baseURL": _resolve_env(options.get("baseURL")).strip(),
+        "apiKey": _resolve_env(options.get("apiKey")).strip(),
+        "headers": {str(key): _resolve_env(value) for key, value in headers.items()}
+        if isinstance(headers, dict)
+        else {},
+    }
+
+
+def _read_opencode_config(path: Path) -> Any:
+    """One opencode config file as parsed data: as JSON first (opencode writes it with tabs, which YAML cannot read),
+    else as YAML; None when it cannot be read or parsed."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    for parse in (json.loads, yaml.safe_load):
+        try:
+            return parse(text)
+        except (ValueError, yaml.YAMLError):
+            continue
+    return None
+
+
+def summary_provider(settings: BridgeSettings) -> dict[str, Any] | None:
+    """The opencode provider the closing judgement uses: the first config that has it, among the files
+    ``OPENCODE_CONFIG`` lists (the run directory's hook config comes first) and then opencode's default file. None
+    when no provider is set or no config has it."""
+    if not settings.summary_provider:
+        return None
+    listed = os.environ.get(SUMMARY_PROVIDER_CONFIG_ENV, "")
+    paths = [Path(part.strip()).expanduser() for part in listed.split(",") if part.strip()]
+    for path in [*paths, SUMMARY_PROVIDER_CONFIG.expanduser()]:
+        options = _provider_options(_read_opencode_config(path), settings.summary_provider)
+        if options is not None:
+            return options
+    return None
+
+
+def summary_endpoint(settings: BridgeSettings) -> str:
+    """The closing judgement's model endpoint: its setting, else the opencode provider's ``baseURL``."""
+    provider = summary_provider(settings) or {}
+    return settings.summary_endpoint or provider.get("baseURL", "")
+
+
+def summary_token(settings: BridgeSettings) -> str | None:
+    """The closing judgement's token: from its file when one is set, else the opencode provider's ``apiKey``. None when
+    the file cannot be read; empty when there is no token."""
+    if settings.summary_token_file is not None:
+        return read_token(settings.summary_token_file)
+    provider = summary_provider(settings) or {}
+    return provider.get("apiKey", "")
+
+
+def summary_headers(settings: BridgeSettings) -> dict[str, str]:
+    """The extra request headers the opencode provider needs; empty when the endpoint comes from the setting."""
+    return (
+        (summary_provider(settings) or {}).get("headers", {})
+        if not settings.summary_endpoint
+        else {}
+    )
+
+
 def _summary_ready(settings: BridgeSettings) -> tuple[bool, str]:
     """Whether the closing judgement can run with these settings, and what the settings check should say about it."""
+    provider = summary_provider(settings)
+    if settings.summary_provider and provider is None:
+        return (
+            False,
+            f"write_summary 已开，但在 opencode 配置里找不到模型服务 {settings.summary_provider}",
+        )
     missing = [
         name
         for name, value in (
-            ("summary_endpoint", settings.summary_endpoint),
+            ("summary_endpoint", summary_endpoint(settings)),
             ("summary_model", settings.summary_model),
         )
         if not value
@@ -440,11 +538,15 @@ class CrowdMemoryPlugin(Plugin):
                 "模型判断，程序核对模型引用的证据。按结论写成建议卡（类型 pitfall，不带修法），每个节点最多 3 条。"
                 "只对干活的会话生效，write_notes 为 false 时不做。"
             ),
-            "summary_endpoint": "关坑判断用的模型地址（OpenAI 兼容的 chat/completions）。留空则不做关坑判断。",
+            "summary_endpoint": "关坑判断用的模型地址（OpenAI 兼容的 chat/completions）。留空则用 summary_provider 指定的模型服务的地址；都没有则不做关坑判断。",
             "summary_model": "关坑判断用的模型名。",
             "summary_token_file": (
                 "关坑判断用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
-                "留空则不带令牌；令牌不进设置、不进日志。"
+                "留空则用 summary_provider 指定的模型服务的令牌；都没有则不带令牌。令牌不进设置、不进日志。"
+            ),
+            "summary_provider": (
+                "关坑判断直接沿用 worker 用的 opencode 模型服务：填 opencode 配置里 provider 的名字（如 cannbot）。"
+                "地址、令牌和请求头都从那里读，不用再填 summary_endpoint 和 summary_token_file。"
             ),
         }
 
@@ -906,7 +1008,7 @@ class CrowdMemoryPlugin(Plugin):
             self.totals["hook_untracked"] += 1
             return {}
         state = self._state_for(session.id, session)
-        observation = from_hook_call(body, iteration=state.iteration or 1)
+        observation = observe(body, iteration=state.iteration or 1)
         if observation is None:
             return {}
         if state.reviewer:
@@ -1182,26 +1284,25 @@ class CrowdMemoryPlugin(Plugin):
         return f"{place}，目录 {cwd}" if cwd else place
 
     def _summary_client(self) -> SummaryClient | None:
-        """The model the closing judgement asks; None when it is off or not configured. The token is read from its file
-        each time and never leaves this process."""
+        """The model the closing judgement asks; None when it is off or not configured. The token is read each time
+        (from its file, or from the opencode provider's config) and never leaves this process."""
         settings = self.settings
         if not settings.write_summary:
             return None
-        token = None
-        if settings.summary_token_file is not None:
-            token = read_token(settings.summary_token_file)
-            if token is None:
-                self.totals["summary_token_unreadable"] += 1
-                logger.warning(
-                    "crowdmemory: closing judgement off, token file unreadable: %s",
-                    settings.summary_token_file,
-                )
-                return None
+        token = summary_token(settings)
+        if token is None:
+            self.totals["summary_token_unreadable"] += 1
+            logger.warning(
+                "crowdmemory: closing judgement off, token file unreadable: %s",
+                settings.summary_token_file,
+            )
+            return None
         return SummaryClient(
-            settings.summary_endpoint,
+            summary_endpoint(settings),
             settings.summary_model,
-            token or "",
+            token,
             timeout=SUMMARY_TIMEOUT_SECONDS,
+            headers=summary_headers(settings),
         )
 
     async def _resolve_node(self, state: RecallSession, session: Any) -> None:

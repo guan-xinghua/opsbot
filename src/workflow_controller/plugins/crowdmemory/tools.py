@@ -84,6 +84,12 @@ class ToolObservation:
     # the end of a command's output, successful ones too: what the closing judgement shows the model and checks
     # its evidence against; never sent to the Runtime
     output_tail: str | None = None
+    # how a failure was told apart (only for a failed command): ``exit`` is the exit status, the tool's error or the
+    # shell tool's kill; ``printed`` is a non-zero status the command printed itself; ``output`` is a failure the
+    # exit status hid, seen in the output (``failures.py``). Never sent to the Runtime.
+    cause: str = "exit"
+    # for ``output``, what in the output showed the failure
+    cause_reason: str | None = None
 
     def payload(self, root: str = "") -> dict[str, Any]:
         """The ``tool.result`` payload fields this observation carries (None-valued ones left out).
@@ -246,6 +252,8 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
         output_tail=clip(output_text(output), OUTPUT_TAIL_CHARS, tail=True)
         if tool.lower() == "bash"
         else None,
+        # ``printed`` is failures.PRINTED: the status came from the command's own last line, not the shell
+        cause="printed" if masked not in (None, TOOL_TIMEOUT_EXIT) else "exit",
     )
 
 

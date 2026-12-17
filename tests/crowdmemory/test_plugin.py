@@ -248,6 +248,66 @@ async def test_the_control_arm_reports_but_never_asks_for_a_card(runtime: FakeRu
     assert NOTE_CAPABILITIES[0] in capabilities
 
 
+async def test_the_closing_judgement_can_use_the_workers_opencode_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the endpoint, token and headers come from the opencode config: nothing is copied into the plugin settings
+    monkeypatch.setenv("CANNBOT_API_KEY", "k3y-from-env")
+    # the run directory's hook config comes first in OPENCODE_CONFIG and has no providers
+    (tmp_path / "hook.json").write_text('{"mcp": {}}', encoding="utf-8")
+    monkeypatch.setenv("OPENCODE_CONFIG", f"{tmp_path / 'hook.json'},{tmp_path / 'opencode.json'}")
+    (tmp_path / "opencode.json").write_text(
+        json.dumps(
+            {
+                "provider": {
+                    "cannbot": {
+                        "options": {
+                            "baseURL": "{env:CANNBOT_GATEWAY_URL}",
+                            "apiKey": "{env:CANNBOT_API_KEY}",
+                            "headers": {
+                                "x-api-vkey": "v-k3y",
+                                "x-harness": "{env:CANNBOT_HARNESS}",
+                            },
+                        }
+                    }
+                }
+            },
+            # the way opencode writes it: indented with tabs
+            indent="\t",
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CANNBOT_GATEWAY_URL", "https://gateway.invalid/v1")
+    fields = {
+        **_typed("https://runtime.invalid"),
+        "write_summary": True,
+        "summary_model": "small",
+        "summary_provider": "cannbot",
+    }
+    settings = plugin_module.BridgeSettings.from_extra(fields)
+
+    line = _line(await CrowdMemoryPlugin.check_config(fields), "关坑判断")
+    assert (line["ok"], line["text"]) == (True, "节点收尾时总结，模型 small")
+    assert plugin_module.summary_endpoint(settings) == "https://gateway.invalid/v1"
+    assert plugin_module.summary_token(settings) == "k3y-from-env"
+    assert plugin_module.summary_headers(settings) == {"x-api-vkey": "v-k3y", "x-harness": ""}
+    # the plugin's own settings win over the provider
+    own = plugin_module.BridgeSettings.from_extra(
+        {**fields, "summary_endpoint": "http://model.invalid/v1"}
+    )
+    assert plugin_module.summary_endpoint(own) == "http://model.invalid/v1"
+    assert plugin_module.summary_headers(own) == {}
+    # a provider the config does not have keeps the judgement off, and the check says so
+    missing = _line(
+        await CrowdMemoryPlugin.check_config({**fields, "summary_provider": "nope"}), "关坑判断"
+    )
+    assert (missing["ok"], missing["text"]) == (
+        False,
+        "write_summary 已开，但在 opencode 配置里找不到模型服务 nope",
+    )
+
+
 def test_every_setting_the_page_shows_has_a_hint(tmp_path: Path) -> None:
     # the keys the settings page lists are what plugin discovery reports for the plugin
     discovered = PluginRegistry(plugins_dir=tmp_path / "plugins", user_config_dir=tmp_path / "user")
@@ -1469,11 +1529,11 @@ async def test_the_hook_route_is_registered_on_the_hook_server_and_answers_throu
     assert (plugin.totals["hook_calls"], newer.totals["hook_calls"]) == (1, 1)
 
 
-async def test_a_failure_the_shell_hid_behind_an_echo_is_seen_and_held_to_the_end(
+async def test_a_failure_the_shell_hid_behind_an_echo_is_a_pit_reported_at_once(
     runtime: FakeRuntime,
 ) -> None:
-    # The tool call itself succeeded (the shell exited 0): only the agent's own echo of the status says the
-    # step failed. That is no pit by the Runtime's rule — it is reported when the session ends, and never recalled.
+    # The tool call itself succeeded (the shell exited 0): only the agent's own echo of the status says the step
+    # failed. A real step failed all the same: it is a pit, reported when it happened and matched with a card.
     worker = Worker("s1")
     plugin, bus = wire_plugin(runtime, worker)
     runtime.answer("step.before", recall())
@@ -1481,15 +1541,23 @@ async def test_a_failure_the_shell_hid_behind_an_echo_is_seen_and_held_to_the_en
         bus, worker, 1, "t1", "bash", ok=True, command=MASKED_TTK, output="kernel exit=1\n"
     )
 
-    assert await boundary(bus, worker, 1) is None
-    assert runtime.requests == []
+    verdict = await boundary(bus, worker, 1)
+
+    assert verdict is not None and verdict.action == "block"
+    assert runtime.kinds() == ["session.start", "tool.result", "step.before"]
     view = plugin.session_view("s1")
     assert view is not None
-    assert (view["failed"], view["held"], view["recent"][0]["status"]) == (1, 1, "held")
+    assert (view["failed"], view["held"]) == (1, 0)
 
     await outcome(bus, worker, "completed", "reviewer_complete")
 
-    assert runtime.kinds() == ["session.start", "tool.result", "goal.changed", "session.end"]
+    assert runtime.kinds() == [
+        "session.start",
+        "tool.result",
+        "step.before",
+        "goal.changed",
+        "session.end",
+    ]
     assert runtime.sent("tool.result")[0]["payload"] == {
         "session_handle": "ash_1",
         "tool_name": "bash",
@@ -1499,7 +1567,6 @@ async def test_a_failure_the_shell_hid_behind_an_echo_is_seen_and_held_to_the_en
         "exit_code": 1,
         "error_tail": "kernel exit=1",
     }
-    assert "step.before" not in runtime.kinds()
     await unload(plugin)
 
 

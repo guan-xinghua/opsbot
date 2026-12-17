@@ -158,6 +158,21 @@ def test_the_client_posts_the_messages_as_a_chat_completion(
     assert second.get_header("Authorization") is None
 
 
+def test_the_client_sends_the_extra_headers_the_gateway_needs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _capture_requests(monkeypatch)
+    messages = [{"role": "user", "content": "在吗"}]
+
+    SummaryClient(
+        "https://model.invalid/v1", "summary-model", "t0k3n", headers={"x-api-vkey": "v-k3y"}
+    ).complete(messages)
+
+    request = requests[0]
+    assert request.get_header("Authorization") == "Bearer t0k3n"
+    assert request.get_header("X-api-vkey") == "v-k3y"
+
+
 def test_the_client_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CROWDMEMORY_MODEL_ENDPOINT", "http://model.invalid/v1/chat/completions")
     monkeypatch.setenv("CROWDMEMORY_MODEL_NAME", "summary-model")

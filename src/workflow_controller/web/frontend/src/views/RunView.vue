@@ -20,7 +20,8 @@ import type { Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NAlert, NButton, NCard, NDataTable, NEmpty, NFlex, NLayout,
-  NLayoutContent, NModal, NProgress, NSpin, NTag, NText, NTooltip,
+  NLayoutContent, NModal, NProgress, NSpin, NTabPane, NTabs, NTag, NText,
+  NTooltip,
 } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import type { RunExportSummary, RunProcess, RunRecord, RunState } from '../types/runs'
@@ -30,6 +31,9 @@ import { usePlugins } from '../composables/usePlugins'
 import { useConfirm } from '../composables/useConfirm'
 import { useToast } from '../composables/useToast'
 import { resolveRunPanel } from '../plugin-components'
+import ExperiencePanel from '../plugins/crowdmemory/ExperiencePanel.vue'
+import RunFailures from '../plugins/crowdmemory/RunFailures.vue'
+import type { BackflowRefusedAttempt, BackflowView } from '../plugins/crowdmemory/api'
 import RunSessionsTable from '../components/RunSessionsTable.vue'
 import RunEventStream from '../components/RunEventStream.vue'
 
@@ -41,7 +45,7 @@ const toast = useToast()
 const { confirmDelete } = useConfirm()
 const { runDetail, refreshRun, fetchState, control, remove, exportRun } = useRuns()
 const { connected, runStateEventCount } = useSSE()
-const { plugins, loadPlugins } = usePlugins()
+const { plugins, loadPlugins, pluginLoaded } = usePlugins()
 
 const runId = computed(() => String(route.params.id ?? ''))
 const run = computed<RunRecord | null>(() => runDetail.value?.run ?? null)
@@ -101,6 +105,18 @@ const panelComponent = computed<Component | null>(() => {
     typeof version === 'number' ? version : null,
   )
 })
+
+// 经验回流页签：crowdmemory 插件装载了才有，和流程图并排；两张面板只有一张时不设页签。
+// 地址带 ?tab=backflow 时直接开在这一页（看回流的人刷新后还停在原处）
+const crowdMemoryLoaded = computed(() => pluginLoaded('crowdmemory'))
+const panelTab = ref<'graph' | 'backflow'>(
+  route.query.tab === 'backflow' ? 'backflow' : 'graph',
+)
+// 被复核否决的节点尝试：经验回流面板读到数据后交出来，显示在页头，不占页签里的位置
+const backflow = ref<BackflowView | null>(null)
+const refusedAttempts = computed<BackflowRefusedAttempt[]>(
+  () => backflow.value?.refused_attempts ?? [],
+)
 
 // 面板路由依赖插件列表：挂载即拉取（幂等去重，不阻塞详情加载）
 onMounted(() => { void loadPlugins() })
@@ -191,6 +207,7 @@ watch(connected, (ok, prev) => { if (ok && !prev) void loadDetail() })
 watch(runId, () => {
   // 切换 run 先清空旧详情，避免新数据返回前按上个 run 渲染
   if (loadTimer) { clearTimeout(loadTimer); loadTimer = null }
+  backflow.value = null
   runDetail.value = null
   state.value = null
   notFound.value = false
@@ -338,9 +355,32 @@ async function doExport() {
             </n-flex>
           </n-card>
 
-          <n-card v-if="panelComponent" size="small" class="run-panel">
-            <component :is="panelComponent" :run-id="runId" :projection="driverProjection"
-                       :terminal="terminal" />
+          <RunFailures
+            v-if="refusedAttempts.length"
+            :attempts="refusedAttempts"
+            :failed="run.status === 'failed'"
+          />
+
+          <n-card v-if="panelComponent || crowdMemoryLoaded" size="small" class="run-panel">
+            <n-tabs v-if="panelComponent && crowdMemoryLoaded" v-model:value="panelTab" type="line" size="small">
+              <n-tab-pane name="graph" tab="流程图" display-directive="show">
+                <component :is="panelComponent" :run-id="runId" :projection="driverProjection"
+                           :terminal="terminal" />
+              </n-tab-pane>
+              <n-tab-pane name="backflow" tab="经验回流" display-directive="show">
+                <ExperiencePanel
+                  :run-id="runId"
+                  :terminal="terminal"
+                  :active="panelTab === 'backflow'"
+                  @loaded="backflow = $event"
+                />
+              </n-tab-pane>
+            </n-tabs>
+            <template v-else>
+              <component :is="panelComponent" v-if="panelComponent" :run-id="runId" :projection="driverProjection"
+                         :terminal="terminal" />
+              <ExperiencePanel v-else :run-id="runId" :terminal="terminal" @loaded="backflow = $event" />
+            </template>
           </n-card>
 
           <div v-if="loadFailed" class="state-error-hint">
@@ -438,6 +478,20 @@ async function doExport() {
   box-sizing: border-box;
   flex: none;
   height: 600px;
+  min-height: 0;
+  overflow: hidden;
+}
+/* 两张面板并排成页签时：页签头之外的高度都归当前面板，面板内部自己滚动 */
+.run-panel :deep(.n-tabs) {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.run-panel :deep(.n-tabs-nav) {
+  flex: none;
+}
+.run-panel :deep(.n-tab-pane) {
+  flex: 1 1 0;
   min-height: 0;
   overflow: hidden;
 }

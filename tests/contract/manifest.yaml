@@ -105,6 +105,7 @@ routes:
     - [PUT, "/api/v1/plugins/{name}/config", []]
     - [GET, "/api/v1/plugins/breather/builtin-instructions/{kind}", [404]]
     - [POST, "/api/v1/plugins/breather/template", [400]]
+    - [POST, "/api/v1/plugins/{name}/check", [404]]
     - [POST, "/api/v1/sessions/{session_id}/cancel-handoff", []]
     - [GET, "/api/v1/sessions/{session_id}/watchdog/alerts", []]
 

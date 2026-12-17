@@ -312,7 +312,7 @@ describe('ExperiencePanel', () => {
     // the session was not left without the card: no line says it was among those that were
     expect(detail).not.toContain('未下发的 1 个会话中')
     expect(detail).toContain('此前 14 次运行：未下发 25 个会话中 4 个出现对应故障；已下发 1 个会话中 0 个出现')
-    expect(detail).toContain('未下发 1 次（对照组）')
+    expect(detail).toContain('命中后未下发 1 次（对照组）')
     const cells = row.findAll('.ex-tr:not(.ex-tr--head) span').map((cell) => cell.text())
     expect(cells.slice(0, 3)).toEqual(['setup-xpu-server 第 1 次', '失败后', '是'])
   })
@@ -402,6 +402,45 @@ describe('ExperiencePanel', () => {
     expect(row.find('.ex-line').text()).toBe('未下发的 1 个会话中 1 个出现对应故障，耗时 1 分钟（上限）')
     await row.trigger('click')
     expect(row.find('.ex-detail').text()).toContain('未下发的 1 个会话中 1 个出现对应故障，耗时 1 分钟（上限）')
+  })
+
+  it('counts the withheld receipts at the foot in words that cannot be read as the cards never sent', async () => {
+    // a run where the card's pit came but the Runtime never offered the card: no withheld receipt at all
+    const UNOFFERED = card({
+      record_ref: 'rr_problem-unoffered',
+      title: 'ValueError: unsupported format character',
+      pushed: {},
+      withheld: {},
+      after_failure: { pushed: 0, withheld: 0 },
+      benefit: 'positive',
+      pits: { pushed: ZERO, withheld: [1, 1] },
+      cost: { pushed: 0, withheld: 1 },
+      evidence: ['未下发的 1 个会话中 1 个出现对应故障，耗时 1 分钟（上限）'],
+      history: [],
+    })
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({ ...VIEW, cards: [UNOFFERED], notes: [], counters: { pushed: {}, withheld: {}, after_failure_pushed: 0, after_failure_withheld: 0 } }),
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('.ex-summary').text()).toContain('对照组 1 张（1 张出现对应故障）')
+    // the fold counts cards never sent; the foot counts receipts: with none withheld it does not open with "未下发 0 次"
+    expect(wrapper.find('.ex-fold').text()).toContain('未下发的 1 张（对照组）')
+    expect(wrapper.find('.ex-foot').text().startsWith('下发 0 次、命中后未下发 0 次（对照组） · ')).toBe(true)
+    // a card sent to some sessions and withheld from others: the same words on the foot and on its line
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({
+        ...VIEW,
+        cards: [{ ...GOOD, withheld: { executor: 2 }, after_failure: { pushed: 0, withheld: 0 } }],
+        counters: { pushed: { executor: 2 }, withheld: { executor: 2 }, after_failure_pushed: 0, after_failure_withheld: 0 },
+      }),
+    )
+    await wrapper.setProps({ runId: 'run2' })
+    await flushPromises()
+    expect(wrapper.find('.ex-foot').text()).toContain('下发 2 次、命中后未下发 2 次（对照组）')
+    await wrapper.find('.ex-card:not(.ex-card--note)').trigger('click')
+    expect(wrapper.find('.ex-card:not(.ex-card--note) .ex-meta').text()).toContain('命中后未下发 2 次（对照组）')
   })
 
   it('keeps the cards that were held back as the control in a fold, and filters the list by effect', async () => {

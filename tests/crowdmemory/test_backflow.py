@@ -143,9 +143,10 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.executescript(
             """
-            CREATE TABLE sessions (session_handle TEXT, session_ref TEXT, ended_at TEXT, domain_status TEXT);
+            CREATE TABLE sessions (session_handle TEXT, session_ref TEXT, ended_at TEXT, domain_status TEXT, task_id TEXT);
             CREATE TABLE receipts (
-                kind TEXT, exposure_kind TEXT, session_handle TEXT, record_ref TEXT, payload_json TEXT, created_at TEXT
+                kind TEXT, exposure_kind TEXT, session_handle TEXT, record_ref TEXT, payload_json TEXT, created_at TEXT,
+                task_id TEXT
             );
             CREATE TABLE evidence_events (
                 seq INTEGER PRIMARY KEY, session_handle TEXT, kind TEXT, event_json TEXT, created_at TEXT,
@@ -159,20 +160,33 @@ class Store:
             """
         )
         self.handles: dict[str, str] = {}
+        self.tasks = {}  # console session → the task the Runtime files its receipts under
 
-    def session(self, sid: str, *, status: str | None = None) -> None:
+    def session(self, sid: str, *, status: str | None = None, task: str | None = None) -> None:
+        """One console session as the Runtime knows it; ``task`` is the task it belongs to (``task_<sid>`` unless given)."""
         self.handles[sid] = "h_" + sid
+        self.tasks[sid] = task if task is not None else f"task_{sid}"
         self.db.execute(
-            "INSERT INTO sessions VALUES (?, ?, NULL, ?)", ("h_" + sid, f"{sid}#1", status)
+            "INSERT INTO sessions VALUES (?, ?, NULL, ?, ?)",
+            ("h_" + sid, f"{sid}#1", status, self.tasks[sid]),
         )
 
     def expose(
-        self, sid: str, record: str, kind: str, at: str, *, trigger: str = "session_start"
+        self,
+        sid: str,
+        record: str,
+        kind: str,
+        at: str,
+        *,
+        trigger: str = "session_start",
+        task: str = "",
     ) -> None:
+        """A view exposure the Runtime kept, filed under ``task`` or else under the session's task."""
         payload = {"trigger": trigger, "dedupe_key": f"{kind}:{trigger}"}
+        filed = task or self.tasks[sid]
         self.db.execute(
-            "INSERT INTO receipts VALUES ('view_exposure', ?, ?, ?, ?, ?)",
-            (kind, self.handles[sid], record, json.dumps(payload), at),
+            "INSERT INTO receipts VALUES ('view_exposure', ?, ?, ?, ?, ?, ?)",
+            (kind, self.handles[sid], record, json.dumps(payload), at, filed),
         )
 
     def result(
@@ -495,7 +509,7 @@ def test_a_session_the_runtime_took_twice_is_read_as_one_timeline(world) -> None
     console, store, _ = world
     console.session("e1", "kernel-bringup")
     store.session("e1")
-    store.db.execute("INSERT INTO sessions VALUES ('h_e1_again', 'e1#2', NULL, NULL)")
+    store.db.execute("INSERT INTO sessions VALUES ('h_e1_again', 'e1#2', NULL, NULL, 'task_e1')")
     store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
     store.db.execute(  # the failure was got out of after the Runtime had taken the session again
         "INSERT INTO evidence_events (session_handle, kind, event_json, created_at) "
@@ -895,6 +909,7 @@ def test_a_later_runs_recall_of_a_published_note_is_read_as_a_recall_of_its_card
             "trigger": "after_failure",
             "node": "gen-post",
             "run_id": RUN,
+            "task_id": "task_e1",
             "stuck_minutes": 0.5,
             "left_minutes": 0.5,
             "after_minutes": None,
@@ -968,6 +983,7 @@ def test_every_push_of_a_card_says_what_the_session_was_in_and_what_came_after(w
             "trigger": "after_failure",
             "node": node,
             "run_id": RUN,
+            "task_id": "task_e1",
             "stuck_minutes": 10.0,
             "left_minutes": 5.0,
             "after_minutes": 10.0,
@@ -978,6 +994,7 @@ def test_every_push_of_a_card_says_what_the_session_was_in_and_what_came_after(w
             "trigger": "session_start",
             "node": node,
             "run_id": RUN,
+            "task_id": "task_p2",
             "stuck_minutes": None,
             "left_minutes": 18.0,
             "after_minutes": None,
@@ -987,6 +1004,7 @@ def test_every_push_of_a_card_says_what_the_session_was_in_and_what_came_after(w
             "trigger": "session_start",
             "node": node,
             "run_id": RUN,
+            "task_id": "task_p1",
             "stuck_minutes": None,
             "left_minutes": None,
             "after_minutes": None,
@@ -996,6 +1014,7 @@ def test_every_push_of_a_card_says_what_the_session_was_in_and_what_came_after(w
             "trigger": "session_start",
             "node": node,
             "run_id": RUN,
+            "task_id": "task_p2",
             "stuck_minutes": None,
             "left_minutes": None,
             "after_minutes": None,
@@ -1621,3 +1640,31 @@ async def test_the_folded_cards_are_served_over_http_and_kept_for_a_minute(tmp_p
         == 2
     )
     await unload(plugin)
+
+
+def test_every_push_names_the_task_its_receipt_is_filed_under(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    # two sessions of the run, the second one's push close after the first: told apart by task, not by the clock
+    console.session("e1", "kernel-bringup")
+    store.session("e1", task="task_first")
+    console.session("e2", "kernel-bringup")
+    store.session("e2")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    store.expose("e2", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:40Z")
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    at = backflow.to_epoch
+    assert [(use["task_id"], use["at"]) for use in card["uses"]] == [
+        ("task_e2", at("2026-12-15T08:05:40Z")),
+        ("task_first", at("2026-12-15T08:05:00Z")),
+    ]
+    # a receipt the Runtime kept before it filed receipts under tasks: its session's task stands in
+    store.db.execute("UPDATE receipts SET task_id = NULL")
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    assert [use["task_id"] for use in card["uses"]] == ["task_e2", "task_first"]
+    # a store with no task at all (a Runtime that does not keep them): the row has none to name
+    store.db.execute("UPDATE sessions SET task_id = NULL")
+    assert [
+        use["task_id"] for use in card_of(disk.read(console, store), CARD_TTK_DEVICE)["uses"]
+    ] == [None, None]

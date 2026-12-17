@@ -167,7 +167,9 @@ const footText = computed(() => {
   if (!current) return ''
   const counters = current.counters
   return [
-    `下发 ${sum(counters.pushed)} 次、未下发 ${sum(counters.withheld)} 次（对照组）`,
+    // 底部数的是运行时写下的回执：扣留是命中之后按抽签没有下发。上方折叠区「未下发的 N 张」数的是卡片，还包括只踩了坑、
+    // 运行时从没拿出来过的——两个数不是一回事，这里不说「未下发」
+    `下发 ${sum(counters.pushed)} 次、命中后未下发 ${sum(counters.withheld)} 次（对照组）`,
     `失败后召回命中 ${counters.after_failure_pushed + counters.after_failure_withheld} 次`,
     `更新于 ${clock(current.built_at)}`,
   ].join(' · ')
@@ -464,7 +466,7 @@ function rowClass(event: BackflowEvent): string {
 
             <div class="ex-meta">
               <span v-if="card.sent_nodes.length">下发节点：{{ card.sent_nodes.join('、') }}</span>
-              <span v-if="withheldSessions(card)">未下发 {{ withheldSessions(card) }} 次（对照组）</span>
+              <span v-if="withheldSessions(card)">命中后未下发 {{ withheldSessions(card) }} 次（对照组）</span>
               <span v-if="card.ledger">{{ LEDGER_LABELS[card.ledger] ?? card.ledger }}</span>
             </div>
           </div>

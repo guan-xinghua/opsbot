@@ -362,6 +362,19 @@ def _has_column(db: sqlite3.Connection, table: str, column: str) -> bool:
     return any(row[1] == column for row in db.execute(f"PRAGMA table_info({table})"))
 
 
+def _task_column(db: sqlite3.Connection, table: str) -> str:
+    """The select list for a table's ``task_id``: the column, or NULL in a store no new Runtime has opened."""
+    return ", task_id" if _has_column(db, table, "task_id") else ", NULL"
+
+
+def _sessions(db: sqlite3.Connection) -> list[tuple[Any, ...]]:
+    """The Runtime's sessions: handle, the console session it is a piece of, when it ended, and its task."""
+    task = _task_column(db, "sessions")
+    return db.execute(
+        f"SELECT session_handle, session_ref, ended_at{task} FROM sessions"
+    ).fetchall()
+
+
 def _results(
     db: sqlite3.Connection, clause: str, params: tuple[Any, ...]
 ) -> list[tuple[str, float | None, Mapping[str, Any]]]:
@@ -386,15 +399,18 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
     which pits followed and how long each lasted, and the notes the run's sessions took."""
     known = run["sessions"]
     handles: dict[str, str] = {}
+    tasks: dict[
+        str, str
+    ] = {}  # Runtime handle → the task it belongs to, as the raw receipts name it
     ended: dict[
         str, float | None
     ] = {}  # by console session: when it ended, None while a part of it is open
-    for handle, ref, ended_at in db.execute(
-        "SELECT session_handle, session_ref, ended_at FROM sessions"
-    ):
+    for handle, ref, ended_at, task in _sessions(db):
         sid = str(ref).split("#")[0]
         if sid in known:
             handles[handle] = sid  # a session the Runtime took again has a handle a piece
+            if task:
+                tasks[handle] = str(task)
             at = to_epoch(ended_at)
             if sid not in ended or at is None:
                 ended[sid] = at
@@ -406,9 +422,10 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
         else "1970-01-01"
     )
     exposures = []
-    for created, kind, handle, record, payload in db.execute(
-        "SELECT created_at, exposure_kind, session_handle, record_ref, payload_json FROM receipts "
-        "WHERE kind = 'view_exposure' AND created_at >= ?",
+    for created, kind, handle, record, payload, task in db.execute(
+        "SELECT created_at, exposure_kind, session_handle, record_ref, payload_json"
+        + _task_column(db, "receipts")
+        + " FROM receipts WHERE kind = 'view_exposure' AND created_at >= ?",
         (day,),
     ):
         if handle not in handles or kind not in ("pushed", "withheld"):
@@ -428,6 +445,9 @@ def read_memory(db: sqlite3.Connection, run: Mapping[str, Any]) -> dict[str, Any
                 "record_ref": str(record),
                 "kind": kind,
                 "trigger": trigger,
+                # the task this exposure is filed under in the raw receipts (``task_context_id``): what a reader of
+                # those pairs it with; the receipt's own, else its session's
+                "task_id": str(task) if task else tasks.get(handle),
             }
         )
     results: dict[str, list[tuple[float | None, Mapping[str, Any]]]] = defaultdict(list)
@@ -1027,7 +1047,9 @@ def _card_uses(
     card: Mapping[str, Any], run_id: str, exposures, sessions, pits, shared: set[str]
 ) -> list[dict]:
     """One row for every time the run pushed the card, newest first: whether the session was in the card's own pit
-    then, how long it stayed in it, and what the card's pits cost after that."""
+    then, how long it stayed in it, and what the card's pits cost after that. Each row names the task the push was
+    filed under (``task_id``): the raw receipts carry the same name as ``task_context_id``, so a reader of those
+    pairs its own records with these rows by task, not by the clock."""
     uses: list[dict[str, Any]] = []
     for item in exposures:
         if item["record_ref"] != card["record_ref"] or item["kind"] != "pushed":
@@ -1049,6 +1071,7 @@ def _card_uses(
                 "trigger": item["trigger"],
                 "node": session["node"],
                 "run_id": run_id,
+                "task_id": item.get("task_id"),
                 "stuck_minutes": _span(own_open["at"], at) if own_open else None,
                 # the pit open at that moment, the card's or another one's: how much of it was still to come
                 "left_minutes": _span(at, open_pit.get("recovered")) if open_pit else None,

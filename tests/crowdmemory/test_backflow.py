@@ -618,6 +618,97 @@ def test_a_delivered_card_whose_pit_showed_is_not_said_to_have_kept_it_away(worl
     assert card["evidence"] == ["已下发的 1 个会话中 1 个出现对应故障"]
 
 
+def test_only_the_pits_the_agent_met_without_the_card_are_its_own_repair_time(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    for sid in ("w1", "e1"):
+        console.session(sid, "kernel-bringup")
+        store.session(sid)
+    store.expose("w1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    # two pits in a session that never got the card: walked from start to end by the agent alone
+    for opened, closed in (("08:10:00", "08:19:00"), ("08:30:00", "08:40:00")):
+        store.result("w1", f"2026-12-15T{opened}Z", ok=False, signature=SIG)
+        store.result("w1", f"2026-12-15T{closed}Z", ok=True)
+    # the same in a session where a recall brought the card in while the pit was open
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.expose(
+        "e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:20:00Z", trigger="after_failure"
+    )
+    store.result("e1", "2026-12-15T08:25:00Z", ok=True)  # the card was there for the last 5 minutes
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    assert card["self_repair"] == {"pits": 2, "minutes": 19}
+    assert card["truncated"] == {"pits": 1, "minutes": 15}
+    # the figures by arm are as they were: the pit a recall answered still reads as met without the card
+    assert card["cost"] == {"pushed": 0, "withheld": 34}
+    assert card["pits"]["withheld"] == [2, 2]
+
+
+def test_every_push_of_a_card_says_what_the_session_was_in_and_what_came_after(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    for sid in ("e1", "p1", "p2"):
+        console.session(sid, "kernel-bringup")
+        store.session(sid)
+    at = backflow.to_epoch
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.expose(
+        "e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:20:00Z", trigger="after_failure"
+    )
+    store.result("e1", "2026-12-15T08:25:00Z", ok=True)
+    store.result("e1", "2026-12-15T08:40:00Z", ok=False, signature=SIG)  # the card did not take
+    store.result("e1", "2026-12-15T08:50:00Z", ok=True)
+    store.expose("p1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")  # nothing failed
+    store.expose("p2", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    store.result("p2", "2026-12-15T08:10:00Z", ok=False, signature=OTHER)  # another card's pit
+    store.expose("p2", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:12:00Z")
+    store.result("p2", "2026-12-15T08:30:00Z", ok=True)
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    node = "kernel-bringup"
+    assert card["uses"] == [
+        {
+            "at": at("2026-12-15T08:20:00Z"),
+            "trigger": "after_failure",
+            "node": node,
+            "run_id": RUN,
+            "stuck_minutes": 10.0,
+            "left_minutes": 5.0,
+            "after_minutes": 10.0,
+        },
+        # in another card's pit: not stuck in this one's, but how long that pit still lasted is told all the same
+        {
+            "at": at("2026-12-15T08:12:00Z"),
+            "trigger": "session_start",
+            "node": node,
+            "run_id": RUN,
+            "stuck_minutes": None,
+            "left_minutes": 18.0,
+            "after_minutes": None,
+        },
+        {
+            "at": at("2026-12-15T08:05:00Z"),
+            "trigger": "session_start",
+            "node": node,
+            "run_id": RUN,
+            "stuck_minutes": None,
+            "left_minutes": None,
+            "after_minutes": None,
+        },
+        {
+            "at": at("2026-12-15T08:05:00Z"),
+            "trigger": "session_start",
+            "node": node,
+            "run_id": RUN,
+            "stuck_minutes": None,
+            "left_minutes": None,
+            "after_minutes": None,
+        },
+    ]
+
+
 def test_the_runs_before_this_one_say_how_often_the_pit_shows_without_the_card(world) -> None:
     console, store, disk = world
     disk.activate("r1")
@@ -1174,6 +1265,38 @@ def test_the_cards_of_every_run_are_folded_into_one_view(tmp_path: Path) -> None
     }
     assert "body" not in card and "history" not in card  # the folded view stays small
     assert view["sources"]["release"] == "r-cards" and view["errors"] == {}
+
+
+def test_the_pushes_and_the_repair_times_of_a_card_are_folded_over_the_runs() -> None:
+    def view(run_id: str, pushes: int, first: float) -> dict:
+        return {
+            "run_id": run_id,
+            "cards": [
+                {
+                    "record_ref": "rr_card",
+                    "title": "card",
+                    "met": 1,
+                    "pits": {"pushed": [0, 0], "withheld": [0, 0]},
+                    "cost": {"pushed": 0, "withheld": 0},
+                    "followed": {"pushed": [0, 0], "withheld": [0, 0]},
+                    "from_start": [0, 0],
+                    "self_repair": {"pits": 1, "minutes": 9},
+                    "truncated": {"pits": pushes, "minutes": 2},
+                    "uses": [
+                        {"at": first + index, "run_id": run_id, "stuck_minutes": 1.5}
+                        for index in range(pushes)
+                    ],
+                }
+            ],
+        }
+
+    folded = backflow.fold_cards([view("run1", 150, 1000.0), view("run2", 100, 900.0)])
+    (card,) = folded["cards"]
+    assert card["self_repair"] == {"pits": 2, "minutes": 18}
+    assert card["truncated"] == {"pits": 250, "minutes": 4}
+    assert len(card["uses"]) == 200  # the latest 200 of 250 pushes, newest first
+    assert [use["at"] for use in card["uses"][:2]] == [1149.0, 1148.0]
+    assert [use["at"] for use in card["uses"][-2:]] == [951.0, 950.0]
 
 
 async def test_the_folded_cards_are_served_over_http_and_kept_for_a_minute(tmp_path: Path) -> None:

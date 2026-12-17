@@ -249,6 +249,13 @@ def _parse(raw: str, *, bare: bool = False) -> Reply:
     )
 
 
+def _stamp(moment: datetime) -> str:
+    """A moment as the envelope writes it, to the second; one without a timezone is read as UTC."""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 class IngressClient:
     """``send`` one event envelope, or ask the Runtime for its status; the endpoint file is re-read per request."""
 
@@ -271,16 +278,25 @@ class IngressClient:
         self.down_until = 0.0
 
     def envelope(
-        self, kind: str, payload: dict[str, Any], *, session_ref: str, native_key: str
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        session_ref: str,
+        native_key: str,
+        occurred_at: datetime | None = None,
     ) -> dict[str, Any]:
-        """The canonical envelope; ``event_id`` = sha256 over it (sans id), a newline and the native key."""
+        """The canonical envelope; ``event_id`` = sha256 over it (sans id), a newline and the native key.
+
+        ``occurred_at`` is when the event happened as the caller saw it. The clock stands in for what the plugin
+        itself raises at that moment (a recall, a session's end) and for anything that carries no time.
+        """
+        moment = occurred_at or (self._now() if self._now is not None else datetime.now(UTC))
         body: dict[str, Any] = {
             "adapter_id": self.adapter_id,
             "session_ref": session_ref,
             "parent_ref": None,
-            "occurred_at": (self._now() if self._now is not None else datetime.now(UTC)).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            ),
+            "occurred_at": _stamp(moment),
             "kind": kind,
             "payload": payload,
         }

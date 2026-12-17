@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -135,6 +136,46 @@ async def test_a_failure_left_for_last_is_reported_and_matched_with_a_card(
     )
     # the binding is kept where the next plugin instance finds it
     assert harness.worker.plugin_metadata["crowdmemory"]["handle"] == "ash_1"
+
+
+async def test_a_result_is_dated_when_it_happened_not_when_the_plugin_sends_it(harness) -> None:
+    """结果的 occurred_at 取它发生的时刻：内核事件的 timestamp、钩子自己记的时刻。留到轮次结尾才冲刷的结果，
+    如果按发出的时刻报，Runtime 会把它算晚几分钟；插件自己引起的事件（要卡、开会话）仍按当前时钟。"""
+    runtime: FakeRuntime = harness.runtime
+    runtime.answer("step.before", recall())
+    happened = datetime(2026, 12, 1, 8, 0, 0, tzinfo=UTC)
+    await harness.bus.emit(
+        Event(
+            id="old",
+            session_id=harness.worker.id,
+            iteration=1,
+            timestamp=happened,  # the kernel stamps its events when they are raised
+            event_type=EventType.TOOL_CALL,
+            data={
+                "tool_use_id": "t1",
+                "name": "bash",
+                "arg": "make",
+                "is_error": True,
+                "error": FAILED_BUILD,
+            },
+        )
+    )
+    await boundary(harness.bus, harness.worker, 1)
+    assert runtime.sent("tool.result")[0]["occurred_at"] == "2026-12-01T08:00:00Z"
+    for kind in ("session.start", "step.before"):
+        sent = datetime.strptime(
+            runtime.sent(kind)[0]["occurred_at"], "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=UTC)
+        assert abs(sent - datetime.now(UTC)) < timedelta(minutes=1)
+    executor = Worker("exec", role="executor", native="ses_root")
+    plugin, _ = wire_plugin(runtime, executor)
+    await plugin.after_tool({**HOOK_CALL, "call_id": "c2", "at": happened.timestamp()})
+    await plugin.after_tool({**HOOK_CALL, "call_id": "c3"})  # a hook that does not say when
+    dated = [item["occurred_at"] for item in runtime.sent("tool.result")[1:]]
+    assert dated[0] == "2026-12-01T08:00:00Z"
+    sent = datetime.strptime(dated[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    assert abs(sent - datetime.now(UTC)) < timedelta(minutes=1)
+    await unload(plugin)
 
 
 async def test_the_recall_reaches_the_worker_verbatim_through_the_loops_template(

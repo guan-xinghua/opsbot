@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,44 @@ def test_event_id_is_the_official_clients_derivation() -> None:
     }
     # the native key is part of the id: the same payload under another key is another event
     assert _envelope(client, "tool:m1:t2")["event_id"] != GOLDEN_EVENT_ID
+
+
+def test_an_event_is_dated_when_it_happened_and_the_id_follows_that_time() -> None:
+    client = _client(Path("/nonexistent/endpoint.json"))
+    happened = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    envelope = client.envelope(
+        "tool.result",
+        PAYLOAD,
+        session_ref="abc123#1",
+        native_key="tool:m1:t1",
+        occurred_at=happened,
+    )
+    assert (
+        envelope["occurred_at"] == "2026-12-01T08:00:00Z"
+    )  # written in UTC whatever zone it came in
+    body = {key: value for key, value in envelope.items() if key != "event_id"}
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert (
+        envelope["event_id"]
+        == "sha256:" + hashlib.sha256(f"{canonical}\ntool:m1:t1".encode()).hexdigest()
+    )  # the same derivation as before, over the body with its own time
+    naive = client.envelope(
+        "tool.result",
+        PAYLOAD,
+        session_ref="abc123#1",
+        native_key="tool:m1:t1",
+        occurred_at=datetime(2026, 12, 1, 8),
+    )
+    assert naive["occurred_at"] == "2026-12-01T08:00:00Z"  # a time without a zone is UTC
+
+
+def test_without_a_time_of_its_own_an_event_is_dated_by_the_clock() -> None:
+    client = IngressClient(Path("/nonexistent/endpoint.json"), "opsbot")
+    envelope = client.envelope(
+        "tool.result", PAYLOAD, session_ref="abc123#1", native_key="tool:m1:t1"
+    )
+    sent = datetime.strptime(envelope["occurred_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    assert abs(sent - datetime.now(UTC)) < timedelta(minutes=1)
 
 
 async def test_send_posts_the_envelope_with_the_token_and_protocol_headers(

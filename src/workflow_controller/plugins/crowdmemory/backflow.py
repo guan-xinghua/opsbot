@@ -65,6 +65,13 @@ def _minutes(start: float | None, end: float | None) -> float:
     return max(0.0, round((end - start) / 60))
 
 
+def _span(start: float | None, end: float | None) -> float | None:
+    """Minutes between two moments, to a tenth, never negative; None when either is missing (an end not reached)."""
+    if start is None or end is None:
+        return None
+    return round(max(0.0, end - start) / 60, 1)
+
+
 def open_read_only(path: Path) -> sqlite3.Connection | None:
     """A read-only connection to a SQLite file; None when it cannot be opened."""
     try:
@@ -327,6 +334,7 @@ def _find_pits(
     for pit in session_pits:
         end = pit.get("recovered") or ended or last_result
         pit["minutes"] = _minutes(pit["at"], end)
+        pit["ended"] = end  # when it was last seen open: recovered, or the end of what was kept
         pit["signatures"] = sorted(pit["signatures"])
     return session_pits
 
@@ -808,7 +816,11 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
     brought it in on the strength of that very pit; one met after the card was delivered (at the session's start, or
     by such a recall) is evidence against it. A failed node attempt is charged to a withheld card only for the card's
     own pit in it — a node fails for many reasons, and every card withheld from that attempt would otherwise share
-    the blame."""
+    the blame.
+
+    ``pits`` and ``cost`` keep to that split by arm; ``self_repair`` and ``truncated`` split the same pits by whether
+    the card was there. A pit the agent was in when the card reached the session may have ended because of the card:
+    it is not time the agent took on its own, and goes to ``truncated``, not to the ``self_repair`` baseline."""
     own = {
         "pushed": [0, 0],
         "withheld": [0, 0],
@@ -822,6 +834,8 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         0,
     ]  # sessions that had the card from their start: [with its pit after that, all of them]
     cost = {"pushed": 0.0, "withheld": 0.0}  # minutes lost to the card's own pit, by arm
+    alone = [0, 0.0]  # the card's own pits in the sessions it never reached: [pits, their minutes]
+    cut = [0, 0.0]  # the same for the pits already open when the card reached a session
     reasons: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     for sid, arms in card["sessions"].items():
@@ -834,6 +848,9 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
             for key, group in (("withheld", met), ("pushed", after))
         }
         judged = bool(card["signatures"]) and bool(met or after)
+        kept = alone if delivered is None else cut
+        kept[0] += len(hits["withheld"])
+        kept[1] += sum(pit["minutes"] for pit in hits["withheld"])
         for key, group in (("withheld", met), ("pushed", after)):
             if card["signatures"] and group:
                 own[key][1] += 1
@@ -889,11 +906,53 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         )
     card["pits"] = own
     card["cost"] = {arm: round(minutes) for arm, minutes in cost.items()}
+    card["self_repair"] = {"pits": alone[0], "minutes": round(alone[1])}
+    card["truncated"] = {"pits": cut[0], "minutes": round(cut[1])}
     card["followed"] = followed
     card["from_start"] = from_start
     card["reasons"] = sorted(reasons, key=lambda reason: -(reason.get("minutes") or 0))
     card["history"] = history
     card["benefit"] = _benefit(card)
+
+
+def _card_uses(
+    card: Mapping[str, Any], run_id: str, exposures, sessions, pits, shared: set[str]
+) -> list[dict]:
+    """One row for every time the run pushed the card, newest first: whether the session was in the card's own pit
+    then, how long it stayed in it, and what the card's pits cost after that."""
+    uses: list[dict[str, Any]] = []
+    for item in exposures:
+        if item["record_ref"] != card["record_ref"] or item["kind"] != "pushed":
+            continue
+        session = sessions[item["session_id"]]
+        session_pits = pits.get(item["session_id"], [])
+        at = item["at"] or 0
+        open_pit = _pit_at(session_pits, at)
+        own_open = open_pit if open_pit and _own_pit(card, open_pit, shared) else None
+        later = [
+            pit
+            for pit in session_pits
+            if (pit["at"] or 0) > at + RECALL_GRACE and _own_pit(card, pit, shared)
+        ]
+        spans = [_span(pit["at"], pit.get("ended")) for pit in later]
+        uses.append(
+            {
+                "at": item["at"],
+                "trigger": item["trigger"],
+                "node": session["node"],
+                "run_id": run_id,
+                "stuck_minutes": _span(own_open["at"], at) if own_open else None,
+                # the pit open at that moment, the card's or another one's: how much of it was still to come
+                "left_minutes": _span(at, open_pit.get("recovered")) if open_pit else None,
+                "after_minutes": (
+                    round(sum(span or 0.0 for span in spans), 1)
+                    if later
+                    else None  # no pit of the card's began after the push
+                ),
+            }
+        )
+    uses.sort(key=lambda use: -(use["at"] or 0))
+    return uses
 
 
 def _against(card: Mapping[str, Any], arm: str) -> int:
@@ -1218,6 +1277,7 @@ def build(
             card["sessions"]
         )  # how many sessions of the run it was shown to or held from
         _judge_card(card, sessions, pits, calls, shared)
+        card["uses"] = _card_uses(card, run["run_id"], exposures, sessions, pits, shared)
         card["earlier"] = _earlier(card, (earlier or {}).get(record_ref) or [], shared)
         card["evidence"] = _evidence(card)
         for key in ("pushed", "withheld", "after_failure"):
@@ -1336,6 +1396,8 @@ def backflow(
 
 CARDS_TTL = 60  # seconds the folded view is kept before it is read again
 
+USES_KEPT = 200  # the most recent pushes of a card the folded view keeps
+
 CARD_KEYS = (
     "record_ref",
     "memory_id",
@@ -1349,6 +1411,9 @@ CARD_KEYS = (
     "cost",
     "followed",
     "from_start",
+    "self_repair",
+    "truncated",
+    "uses",
     "benefits",
     "sent_nodes",
 )
@@ -1357,8 +1422,9 @@ BENEFITS = ("positive", "negative", "mixed", "neutral")
 
 def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """The cards of every run in one view: what each card met, what its own pit cost in the sessions it reached
-    and in those it was held from, and how many runs judged it positive, negative, both or neither. Pure, so it
-    can be tested on views alone."""
+    and in those it was held from, how long the agent took in the pits it met without the card, every push of the
+    card, and how many runs judged it positive, negative, both or neither. Pure, so it can be tested on views
+    alone."""
     cards: dict[str, dict[str, Any]] = {}
     counters: dict[str, Counter] = {key: Counter() for key in ("pushed", "withheld")}
     after_failure: Counter = Counter()
@@ -1399,12 +1465,19 @@ def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                     "cost": {"pushed": 0, "withheld": 0},
                     "followed": {arm: [0, 0] for arm in ("pushed", "withheld")},
                     "from_start": [0, 0],
+                    "self_repair": {"pits": 0, "minutes": 0},
+                    "truncated": {"pits": 0, "minutes": 0},
+                    "uses": [],
                     "benefits": dict.fromkeys(BENEFITS, 0),
                     "sent_nodes": set(),
                 },
             )
             folded["runs"] += 1
             folded["sessions"] += card["met"]
+            for key in ("self_repair", "truncated"):
+                for slot in ("pits", "minutes"):
+                    folded[key][slot] += (card.get(key) or {}).get(slot) or 0
+            folded["uses"].extend(card.get("uses") or [])
             for key in ("pushed", "withheld", "after_failure"):
                 folded[key].update(card.get(key) or {})
             for arm in ("pushed", "withheld"):
@@ -1419,6 +1492,7 @@ def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             folded["sent_nodes"].update(card.get("sent_nodes") or [])
     listed = []
     for folded in cards.values():
+        folded["uses"] = sorted(folded["uses"], key=lambda use: -(use["at"] or 0))[:USES_KEPT]
         item = {
             key: folded[key]
             for key in CARD_KEYS

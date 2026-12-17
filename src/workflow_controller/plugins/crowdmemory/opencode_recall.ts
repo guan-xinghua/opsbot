@@ -126,6 +126,8 @@ export const CrowdMemoryStepRecall = async (_input: any, options?: any) => {
             exit: Number.isInteger(output?.metadata?.exit) ? output.metadata.exit : null,
             output: text.slice(-OUTPUT_CHARS),
             error: output?.error ? String(output?.error).slice(0, 2000) : null,
+            // 这次调用结束的时刻（秒）：请求可能要等插件手里的锁，到达的时刻会晚于调用
+            at: Date.now() / 1000,
           }),
           signal: AbortSignal.timeout(TIMEOUT_MS),
         })

@@ -66,6 +66,7 @@ from .tools import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from datetime import datetime
 
     from workflow_controller.plugin.base import PluginConfig
     from workflow_controller.plugin.context import PluginContext
@@ -688,6 +689,8 @@ class CrowdMemoryPlugin(Plugin):
             iteration=event.iteration,
             fallback_ref=event.id,
             output=state.take_output(call_id),
+            # 内核事件的 timestamp 才是这次调用结束的时刻：它可能要到轮次结尾才冲刷出去
+            at=event.timestamp,
         )
         if observation is not None:
             state.iteration = event.iteration or state.iteration
@@ -963,6 +966,7 @@ class CrowdMemoryPlugin(Plugin):
                             "tool.result",
                             observation.payload(state.root),
                             f"tool:{observation.call_ref}",
+                            occurred_at=observation.at,
                         )
                 return start or {}
         async with state.lock:
@@ -1081,6 +1085,7 @@ class CrowdMemoryPlugin(Plugin):
             "tool.result",
             observation.payload(state.root),
             f"tool:{observation.call_ref}",
+            occurred_at=observation.at,
         )
         if reply is None or not reply.ok:
             # not reported from here, so the kernel's own event for the call carries it at the boundary
@@ -1127,6 +1132,7 @@ class CrowdMemoryPlugin(Plugin):
             "tool.result",
             observation.payload(state.root),
             f"tool:{observation.call_ref}",
+            occurred_at=observation.at,
         )
         if reply is None or not reply.ok:
             if reply is None or reply.outage:
@@ -1179,9 +1185,12 @@ class CrowdMemoryPlugin(Plugin):
         if state.counts["notes_written"] >= MAX_NOTES_PER_SESSION:
             self.totals["notes_skipped"] += 1
             return
-        await self._write_note(state, session, draft)
+        # the note is about the fix this result proved: it is dated like the result, not like its sending
+        await self._write_note(state, session, draft, at=observation.at)
 
-    async def _write_note(self, state: RecallSession, session: Any, draft: NoteDraft) -> None:
+    async def _write_note(
+        self, state: RecallSession, session: Any, draft: NoteDraft, *, at: datetime | None = None
+    ) -> None:
         """Send one note for a pit the worker fixed; the Runtime keeps it as a draft only if its own checks pass."""
         self.totals["notes_attempted"] += 1
         logger.info(
@@ -1191,7 +1200,7 @@ class CrowdMemoryPlugin(Plugin):
             draft.title[:100],
         )
         reply = await self._event(
-            state, session, "note", dict(draft.payload), f"note:{draft.failure_ref}"
+            state, session, "note", dict(draft.payload), f"note:{draft.failure_ref}", occurred_at=at
         )
         if reply is not None and reply.ok:
             state.record_note(draft, reply.result)
@@ -1209,6 +1218,7 @@ class CrowdMemoryPlugin(Plugin):
                 "tool.result",
                 observation.payload(state.root),
                 f"tool:{observation.call_ref}",
+                occurred_at=observation.at,
             )
             if reply is not None and reply.ok:
                 state.mark(observation.call_ref, "sent")
@@ -1383,6 +1393,7 @@ class CrowdMemoryPlugin(Plugin):
                     "tool.result",
                     observation.payload(state.root),
                     f"tool:{observation.call_ref}",
+                    occurred_at=observation.at,
                 )
             if reply is not None and reply.ok:
                 self._accepted(state, observation)
@@ -1433,8 +1444,13 @@ class CrowdMemoryPlugin(Plugin):
         kind: str,
         payload: dict[str, Any],
         native_key: str,
+        *,
+        occurred_at: datetime | None = None,
     ) -> Reply | None:
         """Post one event for the bound Runtime session; None when no session can be bound.
+
+        ``occurred_at`` is when the event happened, when the caller knows it (a tool result the kernel or the hook
+        reported); an event the plugin raises here is dated by the clock.
 
         A refused binding (the Runtime lost or sealed the session) opens another Runtime session and
         retries the event once.
@@ -1442,14 +1458,14 @@ class CrowdMemoryPlugin(Plugin):
         if not await self._bind(state, session):
             return None
         body = dict(payload, session_handle=state.handle)
-        reply = await self._post(state, kind, body, native_key)
+        reply = await self._post(state, kind, body, native_key, occurred_at)
         if reply.code == "session_unbound":
             state.reopen()
             self._forget_binding(session)
             if not await self._bind(state, session):
                 return None
             body["session_handle"] = state.handle
-            reply = await self._post(state, kind, body, native_key)
+            reply = await self._post(state, kind, body, native_key, occurred_at)
         return reply
 
     async def _bind(self, state: RecallSession, session: Any) -> bool:
@@ -1532,15 +1548,24 @@ class CrowdMemoryPlugin(Plugin):
         return Path(cwd) if isinstance(cwd, str) and cwd.strip() else None
 
     async def _post(
-        self, state: RecallSession, kind: str, payload: dict[str, Any], native_key: str
+        self,
+        state: RecallSession,
+        kind: str,
+        payload: dict[str, Any],
+        native_key: str,
+        occurred_at: datetime | None = None,
     ) -> Reply:
-        """One envelope on the wire; a degraded reply is counted and kept for the session view."""
+        """One envelope on the wire, dated ``occurred_at``; a degraded reply is counted and kept for the session view."""
         if self.client is None:
             return Reply(
                 False, code="endpoint_not_configured", message="the plugin has no endpoint"
             )
         envelope = self.client.envelope(
-            kind, payload, session_ref=state.session_ref, native_key=native_key
+            kind,
+            payload,
+            session_ref=state.session_ref,
+            native_key=native_key,
+            occurred_at=occurred_at,
         )
         reply = await self.client.send(envelope)
         self.totals["calls"] += 1

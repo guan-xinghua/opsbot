@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 # memory-agent-ingress/v1 对 tool.result 各字段的长度上限
@@ -129,6 +130,9 @@ class ToolObservation:
     # an edit tool's old and new text: the change a fix was made of; never sent as a tool.result
     edit_old: str | None = None
     edit_new: str | None = None
+    # 这条结果发生的时刻（内核事件的 timestamp，或钩子自己的时钟）：Runtime 按它算坑开了多久，所以报上去的
+    # occurred_at 用它，而不是插件发出信封的时刻——留到轮次结尾才冲刷的结果，两者可以差上几分钟
+    at: datetime | None = None
 
     def payload(self, root: str = "") -> dict[str, Any]:
         """The ``tool.result`` payload fields this observation carries (None-valued ones left out).
@@ -211,10 +215,12 @@ def from_tool_call(
     iteration: int,
     fallback_ref: str,
     output: Any = None,
+    at: datetime | None = None,
 ) -> ToolObservation | None:
     """A main-session ``TOOL_CALL`` (``{tool_use_id, name, arg, is_error, error?}`` plus its ``TOOL_USE.input``).
 
     ``output`` is the matching ``TOOL_RESULT``'s text: it tells a failure the shell's own exit status hid.
+    ``at`` is when the kernel's event says the call finished.
     """
     tool = clip(data.get("name"), TOOL_NAME_CHARS)
     if tool is None:
@@ -250,6 +256,7 @@ def from_tool_call(
             if failed or masked is not None
             else None
         ),
+        at=at,
     )
 
 
@@ -303,7 +310,21 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
             if failed or masked is not None
             else None
         ),
+        at=hook_time(body),
     )
+
+
+def hook_time(body: dict[str, Any]) -> datetime | None:
+    """When the hook itself saw the call finish (seconds since the epoch, as its clock counts them); None when the
+    hook of an older version does not say. The request may wait for the plugin's lock before it is read, so its
+    arrival is later than the call."""
+    value = body.get("at")
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        return datetime.fromtimestamp(value, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 # ---- a failure the shell's own exit status hid ----

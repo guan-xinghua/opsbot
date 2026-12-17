@@ -761,6 +761,39 @@ def test_the_runs_before_this_one_are_also_read_from_other_consoles_event_logs(
     assert alone["sources"]["history_logs"] == 1 and "history" not in alone["errors"]
 
 
+def test_a_console_that_shares_its_settings_skips_its_own_log_among_those_listed(
+    tmp_path: Path,
+) -> None:
+    # consoles that read one settings file all list every console's log; a console must not read its own twice
+    runtime = tmp_path / "runtime"
+    disk = Disk(runtime)
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    (runtime / "crowdmemory").mkdir()
+    store = Store(str(runtime / "crowdmemory" / "local-memory.sqlite3"))
+    here = Console(str(tmp_path / "here.db"))
+    here.run()
+    here.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")
+    there = Console(str(tmp_path / "there.db"))
+    for console, run_id, sid in ((here, "run-1", "z1"), (there, "run0", "a1")):
+        Earlier(console, store, run_id).session(sid, "kernel-bringup")
+        store.result(sid, "2026-12-14T08:12:00Z", ok=False, signature=SIG)  # without the card
+    store.db.commit()
+    every = [tmp_path / "here.db", tmp_path / "there.db", tmp_path / "there.db"]
+    view = backflow.backflow(RUN, here.db, runtime, every, own_log=tmp_path / "here.db")
+    assert card_of(view, CARD_TTK_DEVICE)["earlier"] == {
+        "runs": 2,
+        "with": [0, 0],
+        "without": [2, 2],
+    }
+    assert view["sources"]["history_logs"] == 2 and "history" not in view["errors"]
+    twice = backflow.backflow(RUN, here.db, runtime, every)  # not told which is its own
+    assert card_of(twice, CARD_TTK_DEVICE)["earlier"]["without"] == [3, 3]
+    assert twice["sources"]["history_logs"] == 3
+
+
 def test_a_card_whose_pit_came_in_this_run_is_told_apart_from_one_whose_pit_never_came(
     world,
 ) -> None:

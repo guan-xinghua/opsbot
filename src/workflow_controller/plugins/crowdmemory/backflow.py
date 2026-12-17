@@ -543,13 +543,22 @@ def read_history_elsewhere(
     store: sqlite3.Connection,
     started: float | None,
     wanted: Mapping[str, set[tuple[str, bool]]],
+    own_log: Path | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], int, list[str]]:
     """The same comparison over other consoles' event logs, for consoles that run in parallel on one memory service
-    and so share its store: what they add by record, how many logs were read, and the paths that could not be."""
+    and so share its store: what they add by record, how many logs were read, and the paths that could not be.
+    The console's own log (``own_log``) is skipped when the setting lists it too, and so is a path listed twice: the
+    setting is one file shared by consoles that can keep no setting of their own."""
     added: dict[str, list[dict[str, Any]]] = {}
     read = 0
     unreadable: list[str] = []
+    seen: set[Path] = set()
     for path in logs:
+        if path in seen:
+            continue
+        seen.add(path)
+        if own_log is not None and _same_file(path, own_log):
+            continue
         db = open_read_only(path)
         if db is None:
             unreadable.append(str(path))
@@ -565,6 +574,14 @@ def read_history_elsewhere(
         for record, rows in more.items():
             added.setdefault(record, []).extend(rows)
     return added, read, unreadable
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    """Whether two paths name one file, as far as can be told without opening it."""
+    try:
+        return first.resolve() == second.resolve()
+    except OSError:
+        return False
 
 
 def read_outbox(runtime_root: Path, note_refs: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -1512,10 +1529,12 @@ def backflow(
     console_db: sqlite3.Connection | None,
     runtime_root: Path | None,
     other_logs: Iterable[Path] = (),
+    own_log: Path | None = None,
 ) -> dict[str, Any]:
     """The backflow view of one run, read from the console's event log and the Runtime's files; ``errors`` names what
     could not be read. ``other_logs`` are other consoles' event logs: with several consoles on one memory service,
-    the runs before this one are spread over them. ``error`` alone, with no view, when the run cannot be read at all."""
+    the runs before this one are spread over them; ``own_log`` is this console's own, skipped among them.
+    ``error`` alone, with no view, when the run cannot be read at all."""
     if console_db is None:
         return {"run_id": run_id, "error": "the console's event log is unreadable"}
     run = read_run(console_db, run_id)
@@ -1545,7 +1564,7 @@ def backflow(
                 earlier = read_history(console_db, store, run_id, wanted)
                 history_logs = 1
                 added, read, unreadable = read_history_elsewhere(
-                    other_logs, store, run["started"], wanted
+                    other_logs, store, run["started"], wanted, own_log
                 )
                 history_logs += read
                 for record, rows in added.items():

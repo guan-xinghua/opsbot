@@ -263,8 +263,9 @@ describe('ExperiencePanel', () => {
       after_failure: { pushed: 1 },
       sent_nodes: ['setup-xpu-server'],
       pits: { pushed: ZERO, withheld: [1, 1] },
+      // the session did get the card: the pit it met before that is not told as a session left without the card
       evidence: [
-        '未下发的 1 个会话中 1 个出现对应故障',
+        '已下发的 1 个会话在拿到卡之前已出现对应故障',
         '此前 14 次运行：未下发 25 个会话中 4 个出现对应故障；已下发 1 个会话中 0 个出现',
       ],
       earlier: { runs: 14, with: [0, 1], without: [4, 25] },
@@ -303,15 +304,63 @@ describe('ExperiencePanel', () => {
     const row = wrapper.findAll('.ex-card:not(.ex-card--note)')[1]!
     expect(row.find('.ex-effect').text()).toBe('正向')
     expect(row.find('.ex-line').text()).toBe(
-      '下发至 1 个节点，失败后召回 1 次；未下发的 1 个会话中 1 个出现对应故障',
+      '下发至 1 个节点，失败后召回 1 次；已下发的 1 个会话在拿到卡之前已出现对应故障',
     )
     await row.trigger('click')
     const detail = row.find('.ex-detail').text()
-    expect(detail).toContain('未下发的 1 个会话中 1 个出现对应故障')
+    expect(detail).toContain('已下发的 1 个会话在拿到卡之前已出现对应故障')
+    // the session was not left without the card: no line says it was among those that were
+    expect(detail).not.toContain('未下发的 1 个会话中')
     expect(detail).toContain('此前 14 次运行：未下发 25 个会话中 4 个出现对应故障；已下发 1 个会话中 0 个出现')
     expect(detail).toContain('未下发 1 次（对照组）')
     const cells = row.findAll('.ex-tr:not(.ex-tr--head) span').map((cell) => cell.text())
     expect(cells.slice(0, 3)).toEqual(['setup-xpu-server 第 1 次', '失败后', '是'])
+  })
+
+  it('lists a card that only reached its session by recall among the recalled ones, its pit told as met before the card came', async () => {
+    // the shape of run 210 in the second e2e round: the pit came, the recall brought the card in, the command
+    // recovered. The session got the card, so it is not one of the sessions left without it.
+    const RECALLED_ONLY = card({
+      record_ref: 'rr_problem-recalled-only',
+      title: 'ValueError: unsupported format character',
+      benefit: 'positive',
+      pushed: {},
+      withheld: {},
+      after_failure: { pushed: 1 },
+      sent_nodes: ['gen-post'],
+      pits: { pushed: ZERO, withheld: [1, 1] },
+      cost: { pushed: 0, withheld: 1 },
+      evidence: ['已下发的 1 个会话在拿到卡之前已出现对应故障'],
+      history: [
+        {
+          session_id: 'b579027b177c',
+          node: 'gen-post',
+          verifier: false,
+          attempt: 1,
+          status: 'passed',
+          arm: 'pushed',
+          after_recall: true,
+          at: 1797399791,
+          own_pit: true,
+          followed: null,
+        },
+      ],
+    })
+    globalThis.fetch = vi.fn<typeof fetch>().mockResolvedValue(
+      reply({ ...VIEW, cards: [RECALLED_ONLY], notes: [] }),
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('.ex-summary').text()).toBe('召回经验卡 1 张：正向 1、负面 0、无明显效果 0 尚未产出笔记')
+    // it was sent, so it is not a control card: no fold of cards left unsent (the only fold is the timeline)
+    expect(wrapper.findAll('.ex-fold').map((fold) => fold.text())).toEqual(['时间线'])
+    const row = wrapper.find('.ex-card:not(.ex-card--note)')
+    expect(row.find('.ex-effect').text()).toBe('正向')
+    expect(row.find('.ex-line').text()).toBe(
+      '下发至 1 个节点，失败后召回 1 次；已下发的 1 个会话在拿到卡之前已出现对应故障',
+    )
+    expect(wrapper.text()).not.toContain('未下发的 1 个会话中')
   })
 
   it('lists a card whose pit came in a session it was never offered to, and does not call the run empty', async () => {

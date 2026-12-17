@@ -613,7 +613,9 @@ def test_the_pit_that_brought_a_card_in_counts_for_it(world) -> None:
     assert card["benefit"] == "positive"
     assert card["pits"] == {"pushed": [0, 1], "withheld": [1, 1]}
     assert card["cost"] == {"pushed": 0, "withheld": 0}
-    assert card["evidence"] == ["未下发的 1 个会话中 1 个出现对应故障"]
+    # the session did get the card: its pit is not told as one of the sessions left without it
+    assert card["evidence"] == ["已下发的 1 个会话在拿到卡之前已出现对应故障"]
+    assert card["with_card"] == {"pits": 1, "minutes": 0.1}  # the pit in all, to a tenth
     assert card["after_failure"] == {"pushed": 1} and card["pushed"] == {}
     assert card["history"] == [
         {
@@ -715,9 +717,54 @@ def test_only_the_pits_the_agent_met_without_the_card_are_its_own_repair_time(wo
     card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
     assert card["self_repair"] == {"pits": 2, "minutes": 19.0}
     assert card["truncated"] == {"pits": 1, "minutes": 15.0}
+    # with_card reads a figure where cost.pushed has nothing: the pit was met in a session that had the card
+    assert card["with_card"] == {"pits": 1, "minutes": 15.0}
     # the figures by arm are as they were: the pit a recall answered still reads as met without the card
     assert card["cost"] == {"pushed": 0, "withheld": 34}
     assert card["pits"]["withheld"] == [2, 2]
+
+
+def test_with_card_counts_each_own_pit_of_a_reached_session_once_from_its_beginning(world) -> None:
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    for sid in ("w1", "e1", "p1"):
+        console.session(sid, "kernel-bringup")
+        store.session(sid)
+    store.expose("w1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    store.result("w1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.result(
+        "w1", "2026-12-15T08:20:00Z", ok=True
+    )  # ten minutes on its own: the card never came
+    store.expose("e1", "rr_" + CARD_TTK_DEVICE, "withheld", "2026-12-15T08:05:00Z")
+    store.result("e1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.expose(
+        "e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:20:00Z", trigger="after_failure"
+    )
+    store.result("e1", "2026-12-15T08:25:00Z", ok=True)  # open ten minutes before the card came
+    store.result(
+        "e1", "2026-12-15T08:40:00Z", ok=False, signature=SIG
+    )  # and one with the card there
+    store.result("e1", "2026-12-15T08:50:00Z", ok=True)
+    store.expose("p1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:05:00Z")  # from the start
+    store.result("p1", "2026-12-15T08:10:00Z", ok=False, signature=SIG)
+    store.result("p1", "2026-12-15T08:12:00Z", ok=True)
+    card = card_of(disk.read(console, store), CARD_TTK_DEVICE)
+    assert card["self_repair"] == {"pits": 1, "minutes": 10.0}
+    # the same pit in all, the part before the card arrived included; a pit met from the start is one of them
+    assert card["with_card"] == {"pits": 3, "minutes": 27.0}
+    assert card["truncated"] == {
+        "pits": 1,
+        "minutes": 15.0,
+    }  # the part of it already open at the arrival
+    assert card["from_start"] == [1, 1]
+    assert card["cost"] == {"pushed": 12, "withheld": 25}  # whole minutes, by arm, as before
+    # the session that got the card by recall is not told among those left without it, nor is its time
+    assert card["evidence"] == [
+        "未下发的 1 个会话中 1 个出现对应故障，耗时 10 分钟（上限）",
+        "已下发的 2 个会话中 2 个出现对应故障，耗时 12 分钟",
+        "已下发的 1 个会话在拿到卡之前已出现对应故障",
+    ]
 
 
 def test_a_session_that_fell_into_a_cards_pit_without_a_receipt_of_it_met_the_card(
@@ -1528,6 +1575,7 @@ def test_the_pushes_and_the_repair_times_of_a_card_are_folded_over_the_runs() ->
                     "followed": {"pushed": [0, 0], "withheld": [0, 0]},
                     "from_start": [0, 0],
                     "self_repair": {"pits": 1, "minutes": repair},
+                    "with_card": {"pits": pushes + 1, "minutes": 3.3},
                     "truncated": {"pits": pushes, "minutes": 2.0},
                     "uses": [
                         {"at": first + index, "run_id": run_id, "stuck_minutes": 1.5}
@@ -1540,6 +1588,10 @@ def test_the_pushes_and_the_repair_times_of_a_card_are_folded_over_the_runs() ->
     folded = backflow.fold_cards([view("run1", 150, 1000.0), view("run2", 100, 900.0)])
     (card,) = folded["cards"]
     assert card["self_repair"] == {"pits": 2, "minutes": 18.0}
+    assert card["with_card"] == {
+        "pits": 252,
+        "minutes": 6.6,
+    }  # pits and minutes added as the others are
     assert card["truncated"] == {"pits": 250, "minutes": 4.0}
     # rounded once at the end: the tenths of many runs do not add digits
     tenths = backflow.fold_cards([view(f"run{number}", 0, 0.0, repair=0.1) for number in (1, 2, 3)])

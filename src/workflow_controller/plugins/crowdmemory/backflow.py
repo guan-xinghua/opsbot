@@ -874,15 +874,19 @@ def _follows(
 
 def _split_pits(
     session_pits: list[Mapping[str, Any]], delivered: float | None
-) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """A session's pits in two: those met before the card reached the session (all of them when it never did), and
-    those met after it was delivered."""
-    if delivered is None:
-        return list(session_pits), []
-    return (
-        [pit for pit in session_pits if (pit["at"] or 0) <= delivered + RECALL_GRACE],
-        [pit for pit in session_pits if (pit["at"] or 0) > delivered + RECALL_GRACE],
-    )
+) -> dict[str, list[Mapping[str, Any]]]:
+    """A session's pits by when each began against the card's arrival: ``without`` in a session the card never
+    reached, ``open`` already open when the card reached the session (begun up to RECALL_GRACE after it counts as
+    such: the card had no time to keep it away), ``after`` once the card was there."""
+    groups: dict[str, list[Mapping[str, Any]]] = {"without": [], "open": [], "after": []}
+    for pit in session_pits:
+        if delivered is None:
+            groups["without"].append(pit)
+        elif (pit["at"] or 0) <= delivered + RECALL_GRACE:
+            groups["open"].append(pit)
+        else:
+            groups["after"].append(pit)
+    return groups
 
 
 def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -> None:
@@ -895,9 +899,12 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
     own pit in it — a node fails for many reasons, and every card withheld from that attempt would otherwise share
     the blame.
 
-    ``pits`` and ``cost`` keep to that split by arm; ``self_repair`` and ``truncated`` split the same pits by whether
-    the card was there. A pit the agent was in when the card reached the session may have ended because of the card:
-    it is not time the agent took on its own, and goes to ``truncated``, not to the ``self_repair`` baseline.
+    The card's own pits are put in three groups once, by where the card was when each began, and every reading is
+    made of those groups. ``pits`` and ``cost`` keep to them by arm: pits met without the card against pits met
+    with it. ``self_repair`` is the pits of the sessions the card never reached. ``with_card`` is every pit met in a
+    session the card reached — those already open when it arrived (``truncated``, which is that part of it) and
+    those that began afterwards. A pit open when the card arrived may have ended because of the card: its time
+    is in ``with_card``, not in the ``self_repair`` baseline.
 
     A session the card was never offered (no receipt of it: it fell into the card's pit and the card was not there
     to be shown or held) is read on the side that had no card, like a session the card was withheld from. It is
@@ -915,27 +922,34 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
         0,
     ]  # sessions that had the card from their start: [with its pit after that, all of them]
     cost = {"pushed": 0.0, "withheld": 0.0}  # minutes lost to the card's own pit, by arm
-    alone = [0, 0.0]  # the card's own pits in the sessions it never reached: [pits, their minutes]
-    cut = [0, 0.0]  # the same for the pits already open when the card reached a session
+    cost_without = 0.0  # the part of cost["withheld"] met in sessions the card never reached
+    # the card's own pits by the group ``_split_pits`` puts each in: [pits, their minutes from beginning to end]
+    tally = {key: [0, 0.0] for key in ("without", "open", "after")}
+    reached_open = 0  # sessions the card reached while its own pit was open
     reasons: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     for sid, arms in card["sessions"].items():
         session = sessions[sid]
         arm = "pushed" if "pushed" in arms else "withheld"
         delivered = card["pushed_at"].get(sid)
-        met, after = _split_pits(pits.get(sid, []), delivered)
+        parts = _split_pits(pits.get(sid, []), delivered)
         hits = {
             key: [pit for pit in group if _own_pit(card, pit, shared)]
-            for key, group in (("withheld", met), ("pushed", after))
+            for key, group in parts.items()
         }
+        met, after = parts["without"] + parts["open"], parts["after"]
+        without = (
+            hits["without"] + hits["open"]
+        )  # met while the card was not there, whether or not it came later
         judged = bool(card["signatures"]) and bool(met or after)
-        kept = alone if delivered is None else cut
-        kept[0] += len(hits["withheld"])
-        kept[1] += sum(pit["minutes"] for pit in hits["withheld"])
+        for key, group in hits.items():
+            tally[key][0] += len(group)
+            tally[key][1] += sum(pit["minutes"] for pit in group)
+        reached_open += bool(hits["open"])
         for key, group in (("withheld", met), ("pushed", after)):
             if card["signatures"] and group:
                 own[key][1] += 1
-                own[key][0] += bool(hits[key])
+                own[key][0] += bool(without if key == "withheld" else hits["after"])
         verdict = _follows(card, session, calls.get(sid, []))
         if judged or verdict is not None:
             history.append(
@@ -949,7 +963,7 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
                     # the card reached this session only after a failure in it brought it in
                     "after_recall": arm == "pushed" and card["recall_at"].get(sid) == delivered,
                     "at": card["shown_at"].get(sid),
-                    "own_pit": bool(hits["withheld"] or hits["pushed"]) if judged else None,
+                    "own_pit": bool(without or hits["after"]) if judged else None,
                     "followed": None if verdict is None else verdict == "followed",
                 }
             )
@@ -958,21 +972,23 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
             followed[arm][0] += verdict == "followed"
         if delivered is not None and card["recall_at"].get(sid) != delivered:
             from_start[1] += 1
-            from_start[0] += bool(hits["pushed"])
-        if hits["pushed"]:
-            cost["pushed"] += sum(pit["minutes"] for pit in hits["pushed"])
-        if not hits["withheld"]:
+            from_start[0] += bool(hits["after"])
+        if hits["after"]:
+            cost["pushed"] += sum(pit["minutes"] for pit in hits["after"])
+        if not without:
             continue
-        first, last = hits["withheld"][0], hits["withheld"][-1]
+        first, last = without[0], without[-1]
         failed = not session["verifier"] and session["attempt_status"] == "failed"
         # the attempt ended still in the card's pit: nothing after the pit got the node through
         stuck = failed and session["attempt_ended"] is not None and last.get("recovered") is None
         minutes = (
             _tenths(last["at"], session["attempt_ended"])
             if stuck
-            else sum(pit["minutes"] for pit in hits["withheld"])
+            else sum(pit["minutes"] for pit in without)
         )
         cost["withheld"] += minutes
+        if delivered is None:
+            cost_without += minutes
         reasons.append(
             {
                 "kind": "pit_without",
@@ -988,8 +1004,18 @@ def _judge_card(card: dict[str, Any], sessions, pits, calls, shared: set[str]) -
     card["pits"] = own
     card["cost"] = {arm: round(minutes) for arm, minutes in cost.items()}
     # to a tenth: the pits of a run often last seconds, and whole minutes would read them all as nothing
-    card["self_repair"] = {"pits": alone[0], "minutes": round(alone[1], 1)}
-    card["truncated"] = {"pits": cut[0], "minutes": round(cut[1], 1)}
+    card["self_repair"] = {"pits": tally["without"][0], "minutes": round(tally["without"][1], 1)}
+    card["truncated"] = {"pits": tally["open"][0], "minutes": round(tally["open"][1], 1)}
+    # with_card charges every pit from its beginning, the part spent before the card arrived included: next to
+    # self_repair it says how long one such pit costs a session in all when the card is there. A card that only
+    # reaches a session after it has fallen into the pit is this way of recalling too: to leave the time before
+    # it arrived out would flatter the card.
+    card["with_card"] = {
+        "pits": tally["open"][0] + tally["after"][0],
+        "minutes": round(tally["open"][1] + tally["after"][1], 1),
+    }
+    card["reached_open"] = reached_open
+    card["cost_without"] = round(cost_without)  # whole minutes, as cost
     card["followed"] = followed
     card["from_start"] = from_start
     card["reasons"] = sorted(reasons, key=lambda reason: -(reason.get("minutes") or 0))
@@ -1072,14 +1098,24 @@ def _evidence(card: Mapping[str, Any]) -> list[str]:
     """What there is to say about one card in this run, most telling first, in the words a reader of the page
     knows (a card is delivered to the agent, or held back as the control)."""
     own, followed, cost = card["pits"], card["followed"], card["cost"]
+    # pits met before the card reached the session are kept under "withheld", whether it never reached it or a
+    # recall brought it in later; the page tells the two apart, the second being sessions that did get the card
+    reached = card["reached_open"]
+    never = [own["withheld"][slot] - reached for slot in (0, 1)]
     lines = []
-    for arm, name in (("withheld", "未下发的"), ("pushed", "已下发的")):
-        if own[arm][0]:
-            lost = f"，耗时 {_duration(cost[arm])}" if cost[arm] else ""
-            lines.append(
-                f"{name} {own[arm][1]} 个会话中 {own[arm][0]} 个出现对应故障{lost}"
-                + ("（上限）" if arm == "withheld" and lost else "")
-            )
+    if never[0]:
+        lost = f"，耗时 {_duration(card['cost_without'])}" if card["cost_without"] else ""
+        lines.append(
+            f"未下发的 {never[1]} 个会话中 {never[0]} 个出现对应故障{lost}"
+            + ("（上限）" if lost else "")
+        )
+    if own["pushed"][0]:
+        lost = f"，耗时 {_duration(cost['pushed'])}" if cost["pushed"] else ""
+        lines.append(
+            f"已下发的 {own['pushed'][1]} 个会话中 {own['pushed'][0]} 个出现对应故障{lost}"
+        )
+    if reached:
+        lines.append(f"已下发的 {reached} 个会话在拿到卡之前已出现对应故障")
     started = card["from_start"]
     if started[1] and card["signatures"] and not started[0]:
         # delivered from the session's start, and its pit did not show: what there is to say when a card kept its pit away
@@ -1439,6 +1475,8 @@ def build(
     for card in cards.values():
         card.pop("signatures")
         card.pop("reasons")
+        for key in ("reached_open", "cost_without"):  # what the page's lines were made of
+            card.pop(key)
     # the node attempts the verifier refused, newest first; the ones stopped before it judged are not refused
     refused = sorted(
         (
@@ -1563,6 +1601,7 @@ CARD_KEYS = (
     "followed",
     "from_start",
     "self_repair",
+    "with_card",
     "truncated",
     "uses",
     "benefits",
@@ -1574,7 +1613,7 @@ BENEFITS = ("positive", "negative", "mixed", "neutral")
 def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """The cards of every run in one view: what each card met (the sessions it was shown to, held from, or in which
     its own pit came), what its own pit cost in the sessions it reached and in those it was held from, how long the
-    agent took in the pits it met without the card, every push of the card, and how many runs judged it positive,
+    agent took in the pits it met without the card and in those it met with it, every push of the card, and how many runs judged it positive,
     negative, both or neither. Pure, so it can be tested on views alone."""
     cards: dict[str, dict[str, Any]] = {}
     counters: dict[str, Counter] = {key: Counter() for key in ("pushed", "withheld")}
@@ -1617,6 +1656,7 @@ def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
                     "followed": {arm: [0, 0] for arm in ("pushed", "withheld")},
                     "from_start": [0, 0],
                     "self_repair": {"pits": 0, "minutes": 0},
+                    "with_card": {"pits": 0, "minutes": 0},
                     "truncated": {"pits": 0, "minutes": 0},
                     "uses": [],
                     "benefits": dict.fromkeys(BENEFITS, 0),
@@ -1625,7 +1665,7 @@ def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             )
             folded["runs"] += 1
             folded["sessions"] += card["met"]
-            for key in ("self_repair", "truncated"):
+            for key in ("self_repair", "with_card", "truncated"):
                 for slot in ("pits", "minutes"):
                     folded[key][slot] += (card.get(key) or {}).get(slot) or 0
             folded["uses"].extend(card.get("uses") or [])
@@ -1644,7 +1684,7 @@ def fold_cards(views: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     listed = []
     for folded in cards.values():
         # rounded once at the end: the tenths of many runs add up to more digits than there are
-        for key in ("self_repair", "truncated"):
+        for key in ("self_repair", "with_card", "truncated"):
             folded[key]["minutes"] = round(folded[key]["minutes"], 1)
         folded["uses"] = sorted(folded["uses"], key=lambda use: -(use["at"] or 0))[:USES_KEPT]
         item = {

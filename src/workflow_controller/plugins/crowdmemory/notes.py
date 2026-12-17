@@ -35,6 +35,7 @@ from .tools import (
     TOOL_TIMEOUT_EXIT,
     WRITE_TOOLS,
     ToolObservation,
+    is_shell,
 )
 
 TITLE_CHARS = 160
@@ -49,6 +50,8 @@ MAX_PITS = 64
 MAX_EDITS = 6
 # 一条笔记最多列出这么多条失败之后执行的命令（列最早的那几条）
 MAX_FIX_COMMANDS = 6
+# 一个坑记下失败之后这么多条记录（带动作的命令、文件改动），再多就丢最早的
+MAX_AFTER = 400
 # 命令型修法的正文最多这么长
 FIX_COMMAND_CHARS = 2000
 
@@ -150,6 +153,8 @@ PRINT_PROGRAMS = frozenset({"echo", "printf"})
 INSPECTOR_PROGRAMS = frozenset(
     {
         "nm",
+        "ldd",
+        "comm",
         "objdump",
         "readelf",
         "md5sum",
@@ -224,27 +229,55 @@ def is_read_only(command: str | None, tool_name: str | None = None) -> bool:
     return all(_reads_only(words) for words in _segments(command) if _program(words) != "cd")
 
 
+_GIT_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
+
+
+def _without_option_values(words: list[str]) -> list[str]:
+    """``words`` without the values of the ``git`` options that take one."""
+    rest: list[str] = []
+    skip_next = False
+    for word in words:
+        if skip_next:
+            skip_next = False
+        else:
+            skip_next = word in _GIT_WITH_VALUE
+            rest.append(word)
+    return rest
+
+
 def _reads_only(words: list[str]) -> bool:
     """One segment that only looks by the Runtime's rule: a read-only program (``git`` with a read-only subcommand too)."""
     program = _program(words)
     if program == "git":
-        subcommand = next((word for word in words[1:] if not word.startswith("-")), "")
+        # ``-C <dir>`` and the like take the directory as their value: it is not the subcommand
+        subcommand = next(
+            (word for word in _without_option_values(words[1:]) if not word.startswith("-")), ""
+        )
         return subcommand in READ_ONLY_GIT
+    if program == "env":
+        # ``env`` on its own only prints; with a command behind it (``env -u NAME python3 …``) that command runs
+        rest = [word for word in words[1:] if not word.startswith("-") and "=" not in word]
+        return not rest
     return program in READ_ONLY_PROGRAMS
 
 
-def _only_looks(words: list[str]) -> bool:
+def only_looks(words: list[str]) -> bool:
     """One segment that cannot change anything: read-only, a print, an inspector, ``sed`` without its in-place option,
     or ``awk`` in a form that neither runs a command nor writes a file."""
     program = _program(words)
     if program == "sed":
         return not any(SED_IN_PLACE.fullmatch(word) for word in words[1:])
     if program == "awk":
-        return _awk_only_looks(words)
+        return _awkonly_looks(words)
+    if program == "sleep":
+        return True
+    if program == "xargs":
+        # ``… | xargs sha256sum``: the inspector runs once per line of what came before
+        return only_looks([word for word in words[1:] if not word.startswith("-")])
     return _reads_only(words) or program in PRINT_PROGRAMS or program in INSPECTOR_PROGRAMS
 
 
-def _awk_only_looks(words: list[str]) -> bool:
+def _awkonly_looks(words: list[str]) -> bool:
     """``awk`` in its plain form — its options, the program on the command line, then files — whose program has no
     ``system``, ``getline``, pipe or redirection in it. Any other form (the program in a file, an option not known
     here) is not read as looking."""
@@ -350,6 +383,10 @@ def _substituted(command: str) -> tuple[str, list[str]] | None:
     return None if quote else ("".join(text), inner)
 
 
+# ``ec=$?``: only saves the status for the echo that prints it
+_SAVED_STATUS = re.compile(r"(?:[A-Za-z_]\w*=)?\$\?")
+
+
 def _looks_only(command: str) -> bool:
     """Every command in ``command`` only looks, and so does every command inside its ``$(...)``."""
     replaced = _substituted(command)
@@ -359,7 +396,9 @@ def _looks_only(command: str) -> bool:
         segments = _segments_of(replaced[0])
     except ValueError:
         return False
-    if not segments or not all(_only_looks(words) for words in segments if _program(words) != "cd"):
+    # ``ec=$?`` only saves the status for the echo that prints it
+    segments = [words for words in segments if not _SAVED_STATUS.fullmatch("".join(words))]
+    if not segments or not all(only_looks(words) for words in segments if _program(words) != "cd"):
         return False
     return all(_looks_only(inside) for inside in replaced[1])
 
@@ -385,13 +424,27 @@ def is_only_looking(command: str | None, exit_code: int | None) -> bool:
 
 
 def is_probe(command: str | None, exit_code: int | None = None) -> bool:
-    """A failure that is not a pit: by the Runtime's rule, a read-only command or a status the agent printed itself;
-    by the plugin's own rule, a sweep that only looked (``is_only_looking``). A command the shell tool killed for
-    running too long is always a pit: whatever it was, it took longer than the worker could wait; so is a failure the
-    command's own output stated behind a zero exit code."""
-    if exit_code in (TOOL_TIMEOUT_EXIT, OUTPUT_FAILURE_EXIT):
+    """A failure that is not a pit: a read-only command, or a sweep that only looked (``is_only_looking``).
+
+    A status the agent printed itself (``is_printed``) used to make a failure a probe as well, to match the
+    Runtime's rule for fix notes. Most real failures come like that — the worker sends the output to a log and
+    prints ``EXIT=$?`` — so they are pits now; only the fix note for them waits (``NoteTaker.feed``)."""
+    if exit_code == OUTPUT_FAILURE_EXIT:
+        # a failure the command's own output stated behind a zero exit code: a pit whatever the command was
         return False
-    return is_printed(command) or is_read_only(command) or is_only_looking(command, exit_code)
+    if exit_code == TOOL_TIMEOUT_EXIT:
+        # killed for running too long: a pit when something ran, a probe when it only looked (a search over the
+        # whole disk)
+        return is_read_only(command) or bool(command and _looks_only(command))
+    if exit_code in LOOKUP_EXIT_CODES and _looked_then_printed(command):
+        # ``ls dir; echo "rc=$?"``: what ran only looked, the status only says the lookup found nothing
+        return True
+    return is_read_only(command) or is_only_looking(command, exit_code)
+
+
+def _looked_then_printed(command: str | None) -> bool:
+    """Nothing in ``command`` could have gone wrong but a lookup (``is_only_looking``'s rule)."""
+    return bool(command) and _looks_only(command)
 
 
 def step_key(command: str) -> str:
@@ -404,15 +457,43 @@ def step_key(command: str) -> str:
 
 @dataclass
 class Pit:
-    """A real command that failed and has not passed again yet."""
+    """A real command that failed and has not passed again yet.
+
+    ``after`` is what the worker did since the failure, in order: every command that runs something (passed or
+    failed) and every file change. The closing judgement (``closing.py``) reads it to tell whether the worker
+    got the thing done another way.
+    """
 
     failure: ToolObservation
-    # successful file changes since the failure
-    writes: list[ToolObservation] = field(default_factory=list)
-    # the first successful real commands since the failure
-    commands: list[ToolObservation] = field(default_factory=list)
-    # how many successful real commands ran since the failure
-    command_count: int = 0
+    after: list[ToolObservation] = field(default_factory=list)
+
+    def passed_commands(self) -> list[ToolObservation]:
+        """The real commands since the failure that passed."""
+        return [
+            item
+            for item in self.after
+            if is_shell(item.tool) and item.ok and not is_probe(item.command)
+        ]
+
+    @property
+    def writes(self) -> list[ToolObservation]:
+        """The successful file changes since the failure."""
+        return [item for item in self.after if item.tool in WRITE_TOOLS]
+
+    @property
+    def commands(self) -> list[ToolObservation]:
+        """The first successful real commands since the failure, as far as a note lists them."""
+        return self.passed_commands()[:MAX_FIX_COMMANDS]
+
+    @property
+    def command_count(self) -> int:
+        """How many successful real commands ran since the failure."""
+        return len(self.passed_commands())
+
+    def note(self, item: ToolObservation) -> None:
+        """Remember one thing the worker did after the failure; the oldest go when the pit is full."""
+        self.after.append(item)
+        del self.after[:-MAX_AFTER]
 
 
 @dataclass(frozen=True)
@@ -443,26 +524,35 @@ class NoteTaker:
         if observation.tool in WRITE_TOOLS:
             if observation.ok and observation.path:
                 for pit in self.pits.values():
-                    pit.writes.append(observation)
-                    del pit.writes[:-MAX_EDITS]
+                    pit.note(observation)
             return None
         if observation.tool not in SHELL_TOOLS or not observation.command:
             return None
         key = step_key(observation.command)
         if not observation.ok:
             if observation.error_tail and not is_probe(observation.command, observation.exit_code):
+                # a real command failing again is something the worker tried since its other pits opened
+                for pit in self.pits.values():
+                    if pit.failure.call_ref != observation.call_ref:
+                        pit.note(observation)
                 if key not in self.pits and len(self.pits) >= MAX_PITS:
                     del self.pits[next(iter(self.pits))]
                 # the same step failing again: whatever was changed before it did not fix it
                 self.pits[key] = Pit(failure=observation)
             return None
         pit = self.pits.pop(key, None)
-        if not is_probe(observation.command):
-            # what the worker ran besides looking around may be what fixed another pit that is still open
+        if pit is not None and pit.failure.cause == "printed" and (pit.writes or pit.commands):
+            # the same step passed again, but the Runtime's rule does not let a failure the agent printed itself
+            # carry a fix note: the pit stays open, the passing rerun is one more thing done since the failure, and
+            # the closing judgement writes the card (advice, with the rerun as its proof)
+            pit.note(observation)
+            self.pits[key] = pit
+        if not is_only_looking(observation.command, None) and not is_read_only(observation.command):
+            # what the worker ran besides looking around may be what fixed another pit that is still open — also
+            # when the command ends by printing a status, which the fix notes leave out but a closing judgement
+            # can cite
             for other in self.pits.values():
-                other.command_count += 1
-                if len(other.commands) < MAX_FIX_COMMANDS:
-                    other.commands.append(observation)
+                other.note(observation)
         if pit is None or not (pit.writes or pit.commands):
             # nothing happened before the rerun passed, or the worker only looked around: not a fix
             return None
@@ -641,6 +731,7 @@ def note_draft(pit: Pit, rerun: ToolObservation, *, where: str = "", root: str =
 
 
 __all__ = [
+    "MAX_AFTER",
     "MAX_EDITS",
     "MAX_FIX_COMMANDS",
     "MAX_PITS",
@@ -652,6 +743,7 @@ __all__ = [
     "is_probe",
     "is_read_only",
     "note_draft",
+    "only_looks",
     "step_key",
     "topic_key",
 ]

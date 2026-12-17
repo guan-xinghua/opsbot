@@ -20,15 +20,19 @@ node_start_notes_file: ""
 # path 可以列几个候选（形如“path: [npu_arch, arch]”），按顺序取第一个读得到的。
 # 记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。
 dimension_sources: ""
-# 节点收尾的总结：worker 换了做法绕过去的坑（没有原样重跑通过，成不了修法卡）让模型写成建议卡（类型 pitfall，不带修法），
-# 每个节点最多 3 条。模型只写叙述；类型、主题键、证据引用由插件确定，做法里没有证据中出现过的命令或文件的那条会丢掉。
-# write_notes 为 false 时不做。
+# 节点收尾的关坑判断：worker 换了做法绕过去的坑（没有原样重跑通过，成不了修法卡）后来解决了没有。规则先找候选、
+# 模型判断、程序核对模型引用的证据；按结论写成建议卡（类型 pitfall，不带修法），每个节点最多 3 条。
+# 卡上的做法和验证都从记录里截取。write_notes 为 false 时不做。
 write_summary: false
-# 总结用的模型：OpenAI 兼容的 chat/completions 地址和模型名。地址留空则不做节点总结。
+# 判断用的模型：OpenAI 兼容的 chat/completions 地址和模型名。地址留空则用 summary_provider 指定的模型服务；都没有则不做关坑判断。
 summary_endpoint: ""
 summary_model: ""
 # 模型的令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）：每次调用现读，令牌不进设置和日志。留空则不带令牌。
 summary_token_file: ""
+
+# 直接沿用 worker 用的 opencode 模型服务：填 opencode 配置里 provider 的名字（如 cannbot）。地址、令牌和请求头都从那里读
+# （{env:名字} 按环境变量替换），不用再填 summary_endpoint 和 summary_token_file，令牌也不用另存成文件。
+summary_provider: ""
 # 运行页“经验回流”里“此前 N 次运行”的对照，默认只读这个控制台自己以前的运行。几个控制台并行跑、共用同一个记忆服务时，
 # 把它们的事件库路径写在这里（console/.workflow-controller/events.db，每行一个，或用逗号隔开），对照会把它们都算上；
 # 几个控制台共用一份设置时把它们全列上即可，自己的那份会自动跳过。只读；读不了的会在页面上说明。

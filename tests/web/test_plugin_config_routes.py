@@ -215,17 +215,11 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
             "文件是模型写的、字段名不固定时，path 可以列几个候选，按顺序取第一个读得到的。"
             "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
         ),
-        "write_summary": (
-            "节点收尾时让模型把“换了做法绕过去、没有原样重跑通过”的坑总结成建议卡（类型 pitfall，不带修法），"
-            "每个节点最多 3 条，写成之前就留给记忆服务的候选。只对干活的会话生效，write_notes 为 false 时不做。"
-            "模型只写叙述；类型、主题键、证据引用由插件确定，做法里没有证据中出现过的命令或文件的那条会丢掉。"
-        ),
-        "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则不做节点总结。",
+        "write_summary": "节点收尾时判断仍然开着的坑（换了做法绕过去、没有原样重跑通过）后来解决了没有：规则先找候选，模型判断，程序核对模型引用的证据。按结论写成建议卡（类型 pitfall，不带修法），每个节点最多 3 条。只对干活的会话生效，write_notes 为 false 时不做。",
+        "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则用 summary_provider 指定的模型服务的地址；都没有则不做节点总结。",
         "summary_model": "节点总结用的模型名。",
-        "summary_token_file": (
-            "节点总结用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。"
-            "留空则不带令牌；令牌不进设置、不进日志。"
-        ),
+        "summary_token_file": "关坑判断用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。留空则用 summary_provider 指定的模型服务的令牌；都没有则不带令牌。令牌不进设置、不进日志。",
+        "summary_provider": "关坑判断直接沿用 worker 用的 opencode 模型服务：填 opencode 配置里 provider 的名字（如 cannbot）。地址、令牌和请求头都从那里读，不用再填 summary_endpoint 和 summary_token_file。",
         "history_event_logs": (
             "运行页“经验回流”里“此前 N 次运行”的对照，默认只读这个控制台自己以前的运行。几个控制台并行跑、"
             "共用同一个记忆服务时，把它们的事件库路径写在这里（console/.workflow-controller/events.db，"

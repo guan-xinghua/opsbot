@@ -84,20 +84,24 @@ def _edit(call_ref: str, path: str = "src/a.cpp", old: str | None = None, new: s
         "ls -la build",
         "grep -rn tilt src | head -20",
         "git status",
+        "git -C repo diff --stat",
         "cd /data1/x && ls",
         "wc -l a.cpp",
     ],
-    ids=["ls", "grep-pipe", "git-status", "cd-ls", "wc"],
+    ids=["ls", "grep-pipe", "git-status", "git-dir-option", "cd-ls", "wc"],
 )
 def test_commands_that_only_look_are_probes(command: str) -> None:
     assert is_probe(command)
     assert is_read_only(command)
 
 
-def test_a_status_the_agent_prints_itself_is_a_probe_whatever_ran_before() -> None:
+def test_a_status_the_agent_prints_itself_is_a_pit_when_something_ran_before() -> None:
+    # the worker sends the output to a log and prints the status itself: the failure is the step's
     assert is_printed('cmake --build . > build.log 2>&1; ec=$?; echo "exit=$ec"')
-    assert is_probe('cmake --build . > build.log 2>&1; ec=$?; echo "exit=$ec"')
+    assert not is_probe('cmake --build . > build.log 2>&1; ec=$?; echo "exit=$ec"', 1)
+    # what ran before only looked: still a probe
     assert is_printed("test -f out && echo yes")
+    assert is_probe('ls /no/such/dir; ec=$?; echo "exit=$ec"', 2)
     assert not is_printed("make 2>&1 | tail -20")
 
 
@@ -118,7 +122,7 @@ def test_an_environment_assignment_in_front_does_not_hide_what_runs() -> None:
         # the Runtime's rule is deliberately simple: an echo in the middle, or git with a path option,
         # makes a command a real step; the plugin judges exactly as the Runtime will
         "cat a/b.md; echo ---; find . -name '*.cpp'",
-        "git -C repo diff --stat",
+        "git -C repo push origin main",
     ],
     ids=[
         "make",
@@ -189,11 +193,12 @@ def test_a_sweep_in_a_loop_or_with_awk_and_a_substitution_is_still_only_looking(
     assert is_probe("cd w; { ls -la; echo ---; tr a-z A-Z < names.txt; }", 2)
 
 
-def test_a_command_the_tool_killed_for_running_too_long_is_always_a_pit() -> None:
-    # whatever it was — a lookup, a launch that ends by printing a pid — it took longer than the worker could wait
+def test_a_command_that_ran_something_and_was_killed_for_running_too_long_is_a_pit() -> None:
+    # a build, a launch that ends by printing a pid: it took longer than the worker could wait
     launch = 'cd ttk && nohup bash run_l1.sh > run.nohup 2>&1 & echo "PID=$!"'
     assert not is_probe("python3 -m ttk kernel -i cases.csv", OUTPUT_FAILURE_EXIT)
-    for command in ("find / -name aclnn_xlogy.h", launch):
+    assert is_probe("find / -name aclnn_xlogy.h", TOOL_TIMEOUT_EXIT)
+    for command in ("make -j8", launch):
         assert not is_probe(command, TOOL_TIMEOUT_EXIT)
         taker = NoteTaker(where=WHERE)
         taker.feed(_failed("killed", command, TOOL_TIMEOUT_EXIT, KILLED_OUTPUT))

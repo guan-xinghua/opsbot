@@ -28,6 +28,8 @@ PATH_CHARS = 1024
 TOOL_NAME_CHARS = 128
 # 一处编辑的新旧文本各留这么多字符：够看出改了什么，不至于把整份文件塞进笔记
 EDIT_CHARS = 4000
+# 一条命令的输出末尾留这么多字符，成功的命令也留：关坑判断把它给模型看，并拿它核对模型引用的证据
+OUTPUT_TAIL_CHARS = 3000
 
 # 执行命令的工具：opencode 1.19 里叫 bash，2.0 里叫 shell；命令的失败、被掩盖的退出码都只对它们判
 SHELL_TOOLS = frozenset({"bash", "shell"})
@@ -54,6 +56,13 @@ _TOOL_TIMEOUT = re.compile(
     r"<shell_metadata>\s*shell tool terminated command after exceeding timeout[^\n]*\s*</shell_metadata>\s*$",
     re.IGNORECASE,
 )
+
+
+def output_text(output: Any) -> str | None:
+    """A tool result's text: a string as it is, a list of content parts joined on their ``text``."""
+    if isinstance(output, list):
+        output = "\n".join(str(part.get("text") or "") for part in output if isinstance(part, dict))
+    return output if isinstance(output, str) else None
 
 
 def tool_killed(output: Any) -> bool:
@@ -133,6 +142,15 @@ class ToolObservation:
     # 这条结果发生的时刻（内核事件的 timestamp，或钩子自己的时钟）：Runtime 按它算坑开了多久，所以报上去的
     # occurred_at 用它，而不是插件发出信封的时刻——留到轮次结尾才冲刷的结果，两者可以差上几分钟
     at: datetime | None = None
+    # the end of a command's output, successful ones too: what the closing judgement shows the model and checks
+    # its evidence against; never sent to the Runtime
+    output_tail: str | None = None
+    # how a failure was told apart (only for a failed command): ``exit`` is the exit status, the tool's error or the
+    # shell tool's kill; ``printed`` is a non-zero status the command printed itself; ``output`` is a failure the
+    # exit status hid, seen in the output (``failures.py``). Never sent to the Runtime.
+    cause: str = "exit"
+    # for ``output``, what in the output showed the failure
+    cause_reason: str | None = None
 
     def payload(self, root: str = "") -> dict[str, Any]:
         """The ``tool.result`` payload fields this observation carries (None-valued ones left out).
@@ -257,6 +275,11 @@ def from_tool_call(
             else None
         ),
         at=at,
+        output_tail=clip(output_text(output), OUTPUT_TAIL_CHARS, tail=True)
+        if is_shell(tool)
+        else None,
+        # a failure the output stated (``output_failure``) is seen in the output, like the ones ``failures.py`` finds
+        cause="output" if stated is not None else "exit",
     )
 
 
@@ -311,6 +334,15 @@ def from_hook_call(body: dict[str, Any], *, iteration: int) -> ToolObservation |
             else None
         ),
         at=hook_time(body),
+        output_tail=clip(output_text(output), OUTPUT_TAIL_CHARS, tail=True)
+        if is_shell(tool)
+        else None,
+        # ``printed`` is failures.PRINTED: the status came from the command's own last line, not the shell
+        cause="output"
+        if stated is not None
+        else "printed"
+        if masked not in (None, TOOL_TIMEOUT_EXIT)
+        else "exit",
     )
 
 
@@ -460,6 +492,11 @@ def from_normalized_messages(
                         if failed or masked is not None
                         else None
                     ),
+                    output_tail=clip(
+                        output_text(message.get("content")), OUTPUT_TAIL_CHARS, tail=True
+                    )
+                    if is_shell(tool)
+                    else None,
                 )
             )
     return observations

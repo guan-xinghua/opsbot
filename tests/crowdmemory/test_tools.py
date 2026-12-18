@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import pytest
 
+from workflow_controller.plugins.crowdmemory.failures import observe
 from workflow_controller.plugins.crowdmemory.tools import (
     DOER_TOOLS,
     OUTPUT_FAILURE_EXIT,
+    OUTPUT_TAIL_CHARS,
     TOOL_TIMEOUT_EXIT,
     ToolObservation,
     from_hook_call,
@@ -535,3 +537,162 @@ def test_an_edits_old_and_new_text_are_found_whatever_the_runtime_calls_them() -
         "call_ref": "m1:t2",
         "path": "b.cpp",
     }
+
+
+def test_the_end_of_a_command_s_output_is_kept_whether_it_passed_or_failed() -> None:
+    body = {
+        "call_id": "call_1",
+        "tool": "bash",
+        "args": {"command": "bash run_tests.sh"},
+        "output": "line\n" * 2000 + "All tests passed",
+    }
+
+    passed = from_hook_call(dict(body, exit=0), iteration=1)
+    failed = from_hook_call(dict(body, exit=3), iteration=1)
+
+    assert passed is not None and failed is not None
+    assert passed.output_tail is not None and passed.output_tail.endswith("All tests passed")
+    assert len(passed.output_tail) <= OUTPUT_TAIL_CHARS
+    assert failed.output_tail == passed.output_tail and failed.error_tail is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "reason"),
+    [
+        (
+            "bash build.sh > build.log 2>&1; tail -5 build.log",
+            "foo.cpp:3: error: no match for operator=\nmake: *** Error 2",
+            "输出里有编译或链接报错",
+        ),
+        (
+            "python3 -m pytest tests -q 2>&1 | tail -3",
+            "FAILED tests/test_a.py::test_x - assert 1 == 2\n1 failed, 40 passed",
+            "输出里有测试失败",
+        ),
+        (
+            "timeout 600 python3 run.py; echo done",
+            "Traceback (most recent call last):\n  File x\nRuntimeError: bad\nEXIT=0",
+            "输出里有异常调用栈",
+        ),
+        (
+            "./bin/op_tests --gtest_filter=Foo.* || true",
+            "[  FAILED  ] 2 tests, listed below",
+            "输出里有测试失败",
+        ),
+    ],
+)
+def test_a_failure_the_exit_status_hid_is_seen_in_the_output(
+    command: str, output: str, reason: str
+) -> None:
+    """退出码是 0，输出里却有明确的失败迹象：算失败。"""
+    body = {
+        "call_id": "c",
+        "tool": "bash",
+        "args": {"command": command},
+        "exit": 0,
+        "output": output,
+    }
+    seen = observe(body, iteration=1)
+    assert (
+        seen is not None and not seen.ok and seen.cause == "output" and seen.cause_reason == reason
+    )
+    assert seen.exit_code == 0 and seen.error_tail == output
+
+
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("grep -rn 'error:' src | head", "src/a.cpp:3: error: no match\n"),
+        ("cat build.log; echo done", "make: *** Error 2\nfoo.cpp:3: error: x\n"),
+        (
+            "python3 -c \"import csv; print(open('build.log').read())\"",
+            "foo.cpp:3: error: no match\n",
+        ),
+        (
+            "bash build.sh > build.log 2>&1; ec=$?; echo EXIT=$ec; tail -5 build.log",
+            "EXIT=0\nfoo.cpp:3: error: no match\n",
+        ),
+        ("python3 -m pytest tests -q", "40 passed in 1.2s\n"),
+    ],
+)
+def test_output_that_only_repeats_or_has_no_failure_is_not_a_failure(
+    command: str, output: str
+) -> None:
+    body = {
+        "call_id": "c",
+        "tool": "bash",
+        "args": {"command": command},
+        "exit": 0,
+        "output": output,
+    }
+    seen = observe(body, iteration=1)
+    assert seen is not None and seen.ok and seen.cause_reason is None
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "ok", "cause"),
+    [
+        # the status was captured and printed on a line of its own, not the last one
+        ('bash run.sh > log 2>&1; echo "EXIT=$?"; tail -3 log', "EXIT=1\nok\n", False, "printed"),
+        ('bash run.sh | tail -3; echo "RC=${PIPESTATUS[0]}"', "done\nRC=2\n", False, "printed"),
+        (
+            'bash run.sh > log 2>&1; ec=$?; echo "BUILD_STATUS=$ec"',
+            "BUILD_STATUS=1\n",
+            False,
+            "printed",
+        ),
+        # every status the command printed is 0: the step passed whatever the log says
+        (
+            'bash build.sh > log 2>&1; ec=$?; echo "EXIT=$ec"; tail -3 log',
+            "EXIT=0\na.cpp: error: x\n",
+            True,
+            None,
+        ),
+        # a loop that ends on a passing attempt
+        ('for f in *.csv; do check "$f"; echo "rc=$?"; done', "rc=1\nrc=0\n", True, None),
+        # a negative-case suite that failed as it was meant to
+        (
+            "bash run_negatives.sh 2>&1 | tail -3",
+            "| 14 | 0 | 14 | 0 | 0.00% (0/14) |\n",
+            True,
+            "expected",
+        ),
+        (
+            'python3 run.py --cases negative_names.txt > neg.log 2>&1; echo "EXIT=$?"',
+            "EXIT=1\n",
+            True,
+            "expected",
+        ),
+        # an import written on the spot that found a module missing
+        (
+            'python3 -c "import torch, torch_npu"',
+            "Traceback (most recent call last):\nModuleNotFoundError: No module named 'torch_npu'\n",
+            False,
+            "output",
+        ),
+        # asking for usage
+        (
+            "python3 tool.py --help 2>&1 | head -20",
+            "usage: tool.py [-h]\ntool.py: error: unrecognized arguments\n",
+            True,
+            None,
+        ),
+        # a read-only command behind an option with a value
+        ("git -C . status 2>&1 | head -5", "fatal: not a git repository\n", True, None),
+    ],
+)
+def test_a_status_the_command_printed_anywhere_and_the_other_new_rules(
+    command: str, output: str, ok: bool, cause: str | None
+) -> None:
+    """命令存在变量里再打印的退出码，不管在哪一行都算；都是 0 就以它为准；负向用例的预期失败、问用法不算失败。"""
+    body = {
+        "call_id": "c",
+        "tool": "bash",
+        "args": {"command": command},
+        "exit": 0,
+        "output": output,
+    }
+    seen = observe(body, iteration=1)
+    assert seen is not None and seen.ok is ok
+    if not ok or cause == "expected":
+        assert seen.cause == cause

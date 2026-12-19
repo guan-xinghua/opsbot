@@ -686,7 +686,7 @@ def test_output_that_only_repeats_or_has_no_failure_is_not_a_failure(
             True,
             "expected",
         ),
-        # the exit status 1 of a comparison: nothing found, or a difference — not a failure
+        # the exit status 1 of a comparison: nothing found, or a difference — not a failure, whatever the label
         (
             'cmp a.so b.so; echo "cmp_exit=$?"; md5sum a.so b.so',
             "a.so b.so differ: byte 12\ncmp_exit=1\n",
@@ -694,6 +694,28 @@ def test_output_that_only_repeats_or_has_no_failure_is_not_a_failure(
             None,
         ),
         ('grep -c foo INDEX.md; echo "grep_rc=$?"', "0\ngrep_rc=1\n", True, None),
+        (
+            'grep -qF "{OP}" a.cpp; echo "placeholder=$?"; echo "rc=$?"',
+            "placeholder=1\nrc=0\n",
+            True,
+            None,
+        ),
+        ('test -s out.csv; echo "nonempty=$?"', "nonempty=1\n", True, None),
+        ('diff -u a.csv b.csv > d.txt; rc=$?; echo "exit=$rc"', "exit=1\n", True, None),
+        (
+            'find op -print0 | xargs -0 grep -niE "add_example" 2>/dev/null; echo "rc=$?"',
+            "rc=123\n",
+            True,
+            None,
+        ),
+        # the same labels for a command that is no comparison, or a comparison's own error
+        ('bash build.sh > /tmp/b.log 2>&1; echo "rc=$?"', "rc=1\n", False, "printed"),
+        (
+            'grep -RniE "add_example" op/; echo "grep_rc=$?"',
+            "grep: op/x.so: No such file or directory\ngrep_rc=2\n",
+            False,
+            "printed",
+        ),
         # asking whether a module is there
         (
             'python3 -c "import ttk, sys; print(ttk.__file__)" 2>&1 | tail -3',

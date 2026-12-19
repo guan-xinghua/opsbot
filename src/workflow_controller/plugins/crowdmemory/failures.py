@@ -94,8 +94,10 @@ _NEGATIVE = re.compile(
     r"negative_names|_neg(?:ates|atives)?(?![A-Za-z])|NEG=|\$N(?:EG)?\d?\b|--neg|\bnegative\b",
     re.IGNORECASE,
 )
-# 比对类程序的退出码 1：没搜到、有差别，不是失败
-_COMPARES = re.compile(r"grep|diff|cmp", re.IGNORECASE)
+# 比对类程序的退出码 1：没搜到、有差别、条件不成立，不是失败；``xargs`` 把它汇总成 123
+_COMPARISONS = frozenset({"grep", "egrep", "fgrep", "diff", "cmp", "test", "[", "[["})
+# 打印状态那一句开头可能带的 shell 字样
+_LEADING_WORDS = frozenset({"!", "then", "do", "else", "{"})
 # 只了解现状的程序
 _STATE_PROGRAMS = frozenset({"ps", "npu-smi", "top", "free", "uptime", "lsmod"})
 # ``-c`` 后面引号里的代码
@@ -110,8 +112,12 @@ _IMPORTS = re.compile(r"\b(?:import|from)\s+([\w.]+(?:\s*,\s*[\w.]+)*)")
 
 # ``X=$?``、``RC=${PIPESTATUS[0]}``：命令把退出码存进这些名字，再打印出来
 _CAPTURED = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*\$(?:\?|\{PIPESTATUS\[\d+\]\})")
-# 打印语句里的 ``LABEL=$name``
-_LABELLED = re.compile(r"([A-Za-z_][\w.\-]*)[ \t]*[:=][ \t]*\$\{?([A-Za-z_]\w*)")
+# 单独成一句的 ``rc=$?``
+_CAPTURED_ALONE = re.compile(
+    r"(^|[;\n]|&&|\|\||\bthen\s+|\bdo\s+)\s*([A-Za-z_]\w*)\s*=\s*\$\?", re.MULTILINE
+)
+# 打印语句里的 ``LABEL=$name``、``LABEL=$?``
+_LABELLED = re.compile(r"([A-Za-z_][\w.\-]*)[ \t]*[:=][ \t]*\$\{?([A-Za-z_?]\w*)")
 # 输出里一行自己打印的状态：``EXIT=1``、``rc: 0``、``build status=3``
 _STATUS_LINE = re.compile(
     r"^\s*[\(\[]?(?P<label>[A-Za-z_][\w.\-\[\]]{0,60}?)[ \t]*[:=][ \t]*(?P<code>-?\d{1,4})[\)\]]?\s*$",
@@ -150,7 +156,7 @@ def _without_a_comparison_s_1(
     observation: ToolObservation, command: str, text: str
 ) -> ToolObservation:
     """``observation`` of a command that printed a status saying it failed, made a pass when the only status that was
-    not 0 belongs to a comparison (``cmp_exit=1``, ``diff_rc=1``): 1 there means a difference or nothing found."""
+    not 0 is a comparison's (``grep -q x f; echo "found=$?"``): 1 there means nothing found or a difference."""
     if observation.ok or observation.cause != PRINTED:
         return observation
     statuses = printed_statuses(command, text)
@@ -160,7 +166,7 @@ def _without_a_comparison_s_1(
             (match.group("label") if match else "").strip() or "exit": observation.exit_code
         }
     failing = {
-        name: code for name, code in statuses.items() if not _is_a_comparison_s_1(name, code)
+        name: code for name, code in statuses.items() if (name, code) not in comparisons(command)
     }
     if failed_status(failing) is not None:
         return observation
@@ -175,10 +181,11 @@ def _hidden_failure(observation: ToolObservation, command: str, text: str) -> To
     if not observation.ok:
         return observation
     # a comparison's 1 is not a failure; when the command printed statuses and none of the others failed, it passed
+    compared = comparisons(command)
     statuses = {
         name: code
         for name, code in printed_statuses(command, text).items()
-        if not _is_a_comparison_s_1(name, code)
+        if (name, code) not in compared
     }
     code = failed_status(statuses)
     if code is not None:
@@ -319,9 +326,42 @@ def printed_statuses(command: str, output: str) -> dict[str, int]:
     return last
 
 
-def _is_a_comparison_s_1(name: str, code: int) -> bool:
-    """Whether a printed status is the 1 of a comparison (``grep_rc=1``): nothing found, or a difference."""
-    return code == 1 and bool(_COMPARES.search(name))
+def comparisons(command: str) -> set[tuple[str, int]]:
+    """The printed statuses (label, code) that report the exit status of a comparison: ``found`` in
+    ``grep -q x f; echo "found=$?"``, ``exit`` in ``diff a b; rc=$?; echo "exit=$rc"``. The label need not say
+    which program ran: the command printed right after does."""
+    captured: dict[str, list[str]] = {}
+    result: set[tuple[str, int]] = set()
+    previous: list[str] = []
+    # a capture on its own (``diff a b; rc=$?; echo "exit=$rc"``) would be read as the front of the next command
+    command = _CAPTURED_ALONE.sub(
+        lambda match: f'{match.group(1)}echo "{match.group(2)}=$?"', command
+    )
+    for words in simple_commands(command):
+        words = [word for word in words if not _REDIRECTION.match(word)]
+        while words and words[0] in _LEADING_WORDS:
+            words = words[1:]
+        if not words:
+            continue
+        if program(words) in _PRINTS or _ASSIGNMENT.fullmatch(words[0]):
+            text = " ".join(words)
+            for label, source in _LABELLED.findall(text):
+                ran = previous if source == "?" else captured.get(source)
+                if source == "?":
+                    captured[label] = previous
+                if ran and _runs_comparison(ran):
+                    # the code is grep's 1, or 123 when ``xargs`` reports it
+                    result |= {(label, 1), (label, 123)}
+            for name in _CAPTURED.findall(text):
+                captured[name] = previous
+        else:
+            previous = words
+    return result
+
+
+def _runs_comparison(words: list[str]) -> bool:
+    """Whether ``words`` is a comparison (``grep -q x f``, ``test -s f``, ``find … | xargs grep …``)."""
+    return program(words) in _COMPARISONS
 
 
 def failed_status(statuses: dict[str, int]) -> int | None:

@@ -364,7 +364,8 @@ def hook_time(body: dict[str, Any]) -> datetime | None:
 _MASK_WINDOW = 1024
 _MARKER_LINE_CHARS = 256
 # ``[exit code: 1]``、``status=2``，或 agent 自己起的标签：``kernel exit=1``；标签也常与状态词连写：``KERNEL_EXIT=1``、``build.status=2``
-_MARKER = re.compile(
+# the status the output's last line states; failures.py reads its label too
+_LAST_STATUS = re.compile(
     r"^[\s([]*"
     r"(?P<label>[^\r\n]{0,80}?[ \t:=>\-_.])?"
     r"(?:exit(?:[ _-]?(?:code|status))?|rc|return[ _-]?code|status)"
@@ -372,6 +373,7 @@ _MARKER = re.compile(
     r"[ \t]*[\])]?\s*$",
     re.IGNORECASE,
 )
+
 _STATUS_WORD = re.compile(r"^(?:echo|printf)(?![A-Za-z0-9_-])")
 _CAPTURED = re.compile(r"(?:^|[;&|\n\s])([A-Za-z_][A-Za-z0-9_]*)=\$\?(?:$|[;&|\n\s])")
 
@@ -429,7 +431,7 @@ def masked_exit(command: str | None, output: Any) -> int | None:
     line = _last_line(output)
     if line is None or len(line) > _MARKER_LINE_CHARS:
         return None
-    match = _MARKER.match(line)
+    match = _LAST_STATUS.match(line)
     if match is None:
         return None
     code = int(match.group("code"))

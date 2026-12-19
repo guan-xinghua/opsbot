@@ -55,7 +55,7 @@ from .bridge import (
 )
 from .client import EndpointError, IngressClient, Reply, load_endpoint
 from .closing import SOLVED, resolution_note, resolve_pits
-from .failures import observe
+from .failures import EXPECTED, observe
 from .notes import NoteDraft, NoteTaker, is_probe
 from .router import build_router
 from .summary import SummaryClient, open_pits
@@ -818,6 +818,7 @@ class CrowdMemoryPlugin(Plugin):
         )
         if observation is not None:
             state.iteration = event.iteration or state.iteration
+            self._count_failure(observation)
             state.observe(observation)
 
     async def _on_subagent_stop(self, event: Event) -> None:
@@ -1073,6 +1074,7 @@ class CrowdMemoryPlugin(Plugin):
         observation = observe(body, iteration=state.iteration or 1)
         if observation is None:
             return {}
+        self._count_failure(observation)
         if state.reviewer:
             # A node's verifier re-runs the node's commands in the same environment, so it opens with the same cards;
             # what it observes is a check that did not pass, not a pit to recall a card for or to take a note of.
@@ -1104,6 +1106,20 @@ class CrowdMemoryPlugin(Plugin):
                     await self._report_success_at_step(state, session, observation)
                 answer = {}
             return _with_start(start, answer)
+
+    def _count_failure(self, observation: ToolObservation) -> None:
+        """Count a failure by how it was found: the exit status, a status the command printed, or a sign in its
+        output — the last also by which sign. A negative-case suite meant to fail is counted on its own."""
+        if observation.ok and observation.cause != EXPECTED:
+            return
+        key = (
+            "failures_expected"
+            if observation.cause == EXPECTED
+            else f"failures_{observation.cause}"
+        )
+        self.totals[key] += 1
+        if observation.cause_reason:
+            self.totals[f"failure_sign_{observation.cause_reason}"] += 1
 
     def _fixed_note(self, state: RecallSession, session: Any) -> str | None:
         """The configured fixed note of a graph node's session, once per Runtime session; None when the node gets none."""
@@ -1402,12 +1418,17 @@ class CrowdMemoryPlugin(Plugin):
         began = time.monotonic()
         verdicts = await asyncio.to_thread(resolve_pits, client, pits)
         took = time.monotonic() - began
-        self.totals.update(f"pits_{verdict.verdict}" for verdict in verdicts)
+        # counted by verdict, and again with why: the share of each reason can then be read off the status
+        self.totals.update(
+            key
+            for verdict in verdicts
+            for key in (f"pits_{verdict.verdict}", f"pits_{verdict.verdict}_{verdict.why}")
+        )
         logger.info(
             "crowdmemory: pits of %s resolved in %.0fs: %s",
             session.id[:12],
             took,
-            dict(Counter(f"{v.verdict} ({v.basis})" for v in verdicts)) or "{}",
+            dict(Counter(f"{v.verdict}/{v.basis}/{v.why}" for v in verdicts)),
         )
         where, root = self._note_where(session), state.root
         cards = [

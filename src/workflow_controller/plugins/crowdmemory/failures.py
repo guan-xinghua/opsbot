@@ -6,8 +6,11 @@
 不管打印在哪一行，也按打印出来的算。
 
 不算的几种：只读或只在打印的命令（``grep``、``cat``、``echo``）里出现报错字样，只是在复述；当场写的分析脚本
-（只有 ``python3 -c``、``python3 -`` 的命令）常把日志里的报错原样打印出来，除非缺的模块就是它自己导入的；
-命令自己打印的退出码都是 0，以它为准；问工具用法（``--help``）时打印的用法说明；负向用例按预期失败。
+（只有 ``python3 -c``、``python3 -`` 的命令）常把日志里的报错原样打印出来，除非缺的模块就是它自己导入的，
+只是 ``import`` 试试某个模块在不在的除外；命令里查看类程序读不到某个文件时自己打印的那一行（``grep: …: No such
+file``），只要查看类程序在这条命令里确实是查看；整条命令只是了解现状（``ps``、``npu-smi``、看日志）时，输出里的
+失败迹象是以前留下的；比对类程序（``grep``、``diff``、``cmp``）的退出码 1 只表示没搜到或有差别；命令自己打印的
+退出码都是 0，以它为准；问工具用法（``--help``）时打印的用法说明；负向用例按预期失败。
 """
 
 from __future__ import annotations
@@ -17,10 +20,12 @@ from dataclasses import replace
 from typing import Any
 
 from .commands import is_inline_program, program, simple_commands, strip_heredoc
-from .notes import is_read_only, only_looks
+from .notes import _reads_only, is_read_only, only_looks
 from .tools import (
+    _LAST_STATUS,
     ERROR_TAIL_CHARS,
     ToolObservation,
+    _last_line,
     clip,
     from_hook_call,
     is_shell,
@@ -86,7 +91,18 @@ _TRACEBACK = re.compile(r"^Traceback \(most recent call last\):", re.MULTILINE)
 
 # 负向用例：命令里的字样
 _NEGATIVE = re.compile(
-    r"negative_names|_neg(?:ates|atives)?\b|NEG=|\$N(?:EG)?\d?\b|--neg|\bnegative\b", re.IGNORECASE
+    r"negative_names|_neg(?:ates|atives)?(?![A-Za-z])|NEG=|\$N(?:EG)?\d?\b|--neg|\bnegative\b",
+    re.IGNORECASE,
+)
+# 比对类程序的退出码 1：没搜到、有差别，不是失败
+_COMPARES = re.compile(r"grep|diff|cmp", re.IGNORECASE)
+# 只了解现状的程序
+_STATE_PROGRAMS = frozenset({"ps", "npu-smi", "top", "free", "uptime", "lsmod"})
+# ``-c`` 后面引号里的代码
+_INLINE_CODE = re.compile(r"-c\s*(?:'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\")", re.DOTALL)
+# 一条语句只是导入，或只是打印导入进来的东西
+_IMPORT_PROBE = re.compile(
+    r"(?:import|from\s+[\w.]+\s+import)\b[\w., *]*|print\([\w., ()'\"\[\]]*\)"
 )
 _NO_MODULE = re.compile(r"No module named ['\"]([\w.]+)['\"]")
 # ``import a, b as c``、``from a.b import c``：导入的模块名
@@ -123,10 +139,34 @@ def observe(body: dict[str, Any], *, iteration: int) -> ToolObservation | None:
         if not is_shell(observation.tool)
         else _hidden_failure(observation, command, text)
     )
+    seen = _without_a_comparison_s_1(seen, command, text)
     if not seen.ok and expected_failure(command, text, by_status=seen.cause in (EXIT, PRINTED)):
         # a negative-case suite that failed as it was meant to: nothing to record
         return replace(seen, ok=True, cause=EXPECTED, cause_reason=None, error_tail=None)
     return seen
+
+
+def _without_a_comparison_s_1(
+    observation: ToolObservation, command: str, text: str
+) -> ToolObservation:
+    """``observation`` of a command that printed a status saying it failed, made a pass when the only status that was
+    not 0 belongs to a comparison (``cmp_exit=1``, ``diff_rc=1``): 1 there means a difference or nothing found."""
+    if observation.ok or observation.cause != PRINTED:
+        return observation
+    statuses = printed_statuses(command, text)
+    if not statuses:
+        match = _LAST_STATUS.match(_last_line(text) or "")
+        statuses = {
+            (match.group("label") if match else "").strip() or "exit": observation.exit_code
+        }
+    failing = {
+        name: code for name, code in statuses.items() if not _is_a_comparison_s_1(name, code)
+    }
+    if failed_status(failing) is not None:
+        return observation
+    return replace(
+        observation, ok=True, exit_code=None, error_tail=None, cause="exit", cause_reason=None
+    )
 
 
 def _hidden_failure(observation: ToolObservation, command: str, text: str) -> ToolObservation:
@@ -134,7 +174,12 @@ def _hidden_failure(observation: ToolObservation, command: str, text: str) -> To
     shows a failure the exit status hid."""
     if not observation.ok:
         return observation
-    statuses = printed_statuses(command, text)
+    # a comparison's 1 is not a failure; when the command printed statuses and none of the others failed, it passed
+    statuses = {
+        name: code
+        for name, code in printed_statuses(command, text).items()
+        if not _is_a_comparison_s_1(name, code)
+    }
     code = failed_status(statuses)
     if code is not None:
         return replace(
@@ -168,6 +213,17 @@ def hidden_failure(command: str, output: Any, statuses: dict[str, int] | None = 
     acting = [
         words for words in simple_commands(_without_substitutions(command)) if _is_action(words)
     ]
+    if all(is_inline_program(" ".join(words)) for words in acting) and _probes_imports(command):
+        # ``python3 -c "import ttk"``: whether the module is there is what the command asked
+        return None
+    if all(program(words) in _STATE_PROGRAMS for words in acting):
+        # ``ps``, ``npu-smi``, the tail of a log: what the output shows of failures happened earlier
+        return None
+    looking = {
+        program(words)
+        for words in simple_commands(command)
+        if only_looks(words) or _reads_only(words)
+    }
     if all(is_inline_program(" ".join(words)) for words in acting):
         # a script written on the spot may only be repeating what a log says — unless a module it imports itself
         # is missing: then the script is the one that failed
@@ -187,9 +243,34 @@ def hidden_failure(command: str, output: Any, statuses: dict[str, int] | None = 
         ("输出里有工具报出的错误", _TOOL_ERRORS, False),
         ("输出里有异常调用栈", _TRACEBACK, False),
     ):
-        if (not needs_build or builders) and pattern.search(text):
+        if (not needs_build or builders) and _shown(pattern, text, looking):
             return reason
     return None
+
+
+def _shown(pattern: re.Pattern[str], text: str, looking: set[str]) -> bool:
+    """Whether a line of ``text`` shows ``pattern``, not counting what a viewing program of the same command printed
+    about a file it could not read (``grep: …: No such file or directory``)."""
+    if not looking:
+        return bool(pattern.search(text))
+    printed_by_looking = re.compile(r"^(?:" + "|".join(re.escape(name) for name in looking) + r"):")
+    return any(
+        pattern.search(line) for line in text.splitlines() if not printed_by_looking.search(line)
+    )
+
+
+def _probes_imports(command: str) -> bool:
+    """Whether every inline program of ``command`` does nothing but import modules and print what it imported."""
+    codes = [single or double for single, double in _INLINE_CODE.findall(strip_heredoc(command))]
+    if not codes:
+        return False
+    for code in codes:
+        statements = [part.strip() for part in re.split(r"[\n;]+", code) if part.strip()]
+        if not statements or not all(
+            _IMPORT_PROBE.fullmatch(statement) for statement in statements
+        ):
+            return False
+    return True
 
 
 def acts(command: str) -> bool:
@@ -236,6 +317,11 @@ def printed_statuses(command: str, output: str) -> dict[str, int]:
             if match.group("label") in names:
                 last[match.group("label")] = int(match.group("code"))
     return last
+
+
+def _is_a_comparison_s_1(name: str, code: int) -> bool:
+    """Whether a printed status is the 1 of a comparison (``grep_rc=1``): nothing found, or a difference."""
+    return code == 1 and bool(_COMPARES.search(name))
 
 
 def failed_status(statuses: dict[str, int]) -> int | None:

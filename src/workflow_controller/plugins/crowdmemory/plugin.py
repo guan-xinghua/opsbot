@@ -57,6 +57,7 @@ from .client import EndpointError, IngressClient, Reply, load_endpoint
 from .closing import SOLVED, resolution_note, resolve_pits
 from .failures import EXPECTED, observe
 from .notes import NoteDraft, NoteTaker, is_probe
+from .review import FailureReviewer
 from .router import build_router
 from .summary import SummaryClient, open_pits
 from .tools import (
@@ -140,6 +141,7 @@ class BridgeSettings:
     summary_token_file: Path | None
     history_event_logs: tuple[Path, ...]
     summary_provider: str
+    review_failures: bool
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
@@ -159,6 +161,7 @@ class BridgeSettings:
             summary_token_file=_absolute(str(extra.get("summary_token_file") or "")),
             history_event_logs=_paths(extra.get("history_event_logs")),
             summary_provider=str(extra.get("summary_provider") or "").strip()[:64],
+            review_failures=_flag(extra.get("review_failures"), default=False),
         )
 
 
@@ -350,7 +353,7 @@ def _summary_ready(settings: BridgeSettings) -> tuple[bool, str]:
     if settings.summary_provider and provider is None:
         return (
             False,
-            f"write_summary 已开，但在 opencode 配置里找不到模型服务 {settings.summary_provider}",
+            f"要用模型判断，但在 opencode 配置里找不到模型服务 {settings.summary_provider}",
         )
     missing = [
         name
@@ -361,10 +364,10 @@ def _summary_ready(settings: BridgeSettings) -> tuple[bool, str]:
         if not value
     ]
     if missing:
-        return False, "write_summary 已开，但没填 " + " 和 ".join(missing)
+        return False, "要用模型判断，但没填 " + " 和 ".join(missing)
     if settings.summary_token_file is not None and read_token(settings.summary_token_file) is None:
         return False, f"令牌文件读不到或是空的：{settings.summary_token_file}"
-    return True, f"节点收尾时总结，模型 {settings.summary_model}"
+    return True, f"模型 {settings.summary_model}"
 
 
 def _absolute(value: str) -> Path | None:
@@ -559,8 +562,15 @@ class CrowdMemoryPlugin(Plugin):
                 "模型判断，程序核对模型引用的证据。按结论写成建议卡（类型 pitfall，不带修法），每个节点最多 3 条。"
                 "只对干活的会话生效，write_notes 为 false 时不做。"
             ),
-            "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则用 summary_provider 指定的模型服务的地址；都没有则不做节点总结。",
-            "summary_model": "节点总结用的模型名。",
+            "review_failures": (
+                "默认关闭。打开后，找失败时把模型判断打开：规则认出的每一条失败都问模型是不是需要助手处理的问题（例如命令运行就是为了看它"
+                "会不会报错，报错正是它要的答案）。模型两次都说不需要处理、并且引用的输出原文核对无误，才不算失败；"
+                "模型没有回答或说法不一的仍算失败。每条失败问两次，worker 要等模型回答（最多 45 秒）。"
+                "只查看的命令（例如 ls、grep）报的错不问模型，照旧算坑。模型的地址、名字、令牌与关坑判断共用。"
+                "在四个算子的 348 条记录上试过：去掉了 38 条误判中的 12 条，同时也去掉了 231 条真失败中的 5 条，每条失败多等 4 秒左右。"
+            ),
+            "summary_endpoint": "模型判断用的模型地址（OpenAI 兼容的 chat/completions）。留空则用 summary_provider 指定的模型服务的地址；都没有则不做模型判断。",
+            "summary_model": "模型判断用的模型名。",
             "history_event_logs": (
                 "运行页“经验回流”里“此前 N 次运行”的对照，默认只读这个控制台自己以前的运行。几个控制台并行跑、"
                 "共用同一个记忆服务时，把它们的事件库路径写在这里（console/.workflow-controller/events.db，"
@@ -629,6 +639,13 @@ class CrowdMemoryPlugin(Plugin):
                     if note is not None
                     else f"文件读不到、是空的或超过 {MAX_FIXED_NOTE_CHARS} 字符：{settings.node_start_notes_file}",
                 )
+            )
+        if settings.review_failures and any(
+            (summary_endpoint(settings), settings.summary_model, settings.summary_provider)
+        ):
+            ready, text = _summary_ready(settings)
+            lines.append(
+                ("找失败的模型判断", ready, text if ready else "找失败的模型判断用不了：" + text)
             )
         if settings.write_summary:
             ready, text = _summary_ready(settings)
@@ -1074,6 +1091,8 @@ class CrowdMemoryPlugin(Plugin):
         observation = observe(body, iteration=state.iteration or 1)
         if observation is None:
             return {}
+        if not observation.ok:
+            observation = await self._review_failure(observation, body.get("output"))
         self._count_failure(observation)
         if state.reviewer:
             # A node's verifier re-runs the node's commands in the same environment, so it opens with the same cards;
@@ -1106,6 +1125,21 @@ class CrowdMemoryPlugin(Plugin):
                     await self._report_success_at_step(state, session, observation)
                 answer = {}
             return _with_start(start, answer)
+
+    async def _review_failure(self, observation: ToolObservation, output: Any) -> ToolObservation:
+        """A failure the rule found with the model's judgement of whether it is a problem the agent has to deal with
+        (``review.py``): the same failure when the model is off or not configured."""
+        if not self.settings.review_failures:
+            return observation
+        client = self._summary_client()
+        if client is None:
+            return observation
+        reviewed, review = await asyncio.to_thread(
+            FailureReviewer(client).review, observation, output
+        )
+        if review is not None:
+            self.totals[f"failure_review_{review.kind}"] += 1
+        return reviewed
 
     def _count_failure(self, observation: ToolObservation) -> None:
         """Count a failure by how it was found: the exit status, a status the command printed, or a sign in its
@@ -1386,7 +1420,7 @@ class CrowdMemoryPlugin(Plugin):
         """The model the closing judgement asks; None when it is off or not configured. The token is read each time
         (from its file, or from the opencode provider's config) and never leaves this process."""
         settings = self.settings
-        if not settings.write_summary:
+        if not (settings.write_summary or settings.review_failures):
             return None
         token = summary_token(settings)
         if token is None:
@@ -1408,7 +1442,7 @@ class CrowdMemoryPlugin(Plugin):
         """At the node's end: decide for each pit still open whether the worker got the thing done another way,
         then write the card the verdict calls for — how it was got round, or that it was not (type pitfall, no
         fix: the failing command itself never passed again). Solved pits are written first."""
-        client = self._summary_client()
+        client = self._summary_client() if self.settings.write_summary else None
         if client is None or not state.notes_enabled or state.taker is None:
             return
         pits = open_pits(state.taker)

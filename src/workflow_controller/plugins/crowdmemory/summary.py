@@ -88,14 +88,23 @@ class SummaryClient:
             raise ValueError(f"没有设置 {ENV_ENDPOINT} 和 {ENV_MODEL}")
         return cls(endpoint, model, os.environ.get(ENV_TOKEN, ""))
 
-    def complete(self, messages: list[dict[str, str]]) -> str:
-        """模型对 ``messages`` 的回答；注入了 ``transport`` 时，是它对请求体的回答。"""
+    def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        timeout: float | None = None,
+        temperature: float | None = None,
+    ) -> str:
+        """模型对 ``messages`` 的回答，最多等 ``timeout`` 秒（不给就是 ``self.timeout``）；``temperature`` 是这次
+        回答的随机程度（不给就用服务的默认值）；注入了 ``transport`` 时，是它对请求体的回答。"""
         body = {"model": self.model, "messages": messages}
+        if temperature is not None:
+            body["temperature"] = temperature
         if self._transport is not None:
             return self._transport(body)
-        return self._post(body)
+        return self._post(body, timeout or self.timeout)
 
-    def _post(self, body: dict[str, Any]) -> str:
+    def _post(self, body: dict[str, Any], timeout: float) -> str:
         """发一次 chat/completions 请求，返回第一个选项的正文；服务器的回答不是这个形状就抛异常。"""
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self._token:
@@ -112,7 +121,7 @@ class SummaryClient:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             answer = json.loads(response.read())
         choices = answer.get("choices") if isinstance(answer, dict) else None
         message = choices[0].get("message") if isinstance(choices, list) and choices else None

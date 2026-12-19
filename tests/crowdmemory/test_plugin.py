@@ -348,7 +348,7 @@ async def test_the_closing_judgement_can_use_the_workers_opencode_provider(
     settings = plugin_module.BridgeSettings.from_extra(fields)
 
     line = _line(await CrowdMemoryPlugin.check_config(fields), "关坑判断")
-    assert (line["ok"], line["text"]) == (True, "节点收尾时总结，模型 small")
+    assert (line["ok"], line["text"]) == (True, "模型 small")
     assert plugin_module.summary_endpoint(settings) == "https://gateway.invalid/v1"
     assert plugin_module.summary_token(settings) == "k3y-from-env"
     assert plugin_module.summary_headers(settings) == {"x-api-vkey": "v-k3y", "x-harness": ""}
@@ -364,7 +364,7 @@ async def test_the_closing_judgement_can_use_the_workers_opencode_provider(
     )
     assert (missing["ok"], missing["text"]) == (
         False,
-        "write_summary 已开，但在 opencode 配置里找不到模型服务 nope",
+        "要用模型判断，但在 opencode 配置里找不到模型服务 nope",
     )
 
 
@@ -1622,6 +1622,52 @@ async def test_a_hook_failure_the_runtime_refused_is_left_to_the_kernels_event(
     ]
 
 
+async def test_a_hook_failure_the_model_twice_calls_the_answer_is_not_reported(
+    runtime: FakeRuntime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requests: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        CrowdMemoryPlugin,
+        "_summary_client",
+        _client_answering(
+            requests,
+            json.dumps(
+                {
+                    "kind": "answer",
+                    "quote": "Usage: bash build.sh [OPTIONS]",
+                    "reason": "故意不带参数运行",
+                }
+            ),
+        ),
+    )
+    worker = Worker("s1", native="ses_root")
+    plugin, _ = wire_plugin(runtime, worker, review_failures=True)
+    output = "[ERROR] --soc parameter is required\nUsage: bash build.sh [OPTIONS]\nEXIT=1\n"
+
+    # run without its argument on purpose: the model said twice that this is the answer, so no pit and no card
+    assert (
+        await plugin.after_tool(
+            _hook_failure("bash build.sh > /tmp/b.log 2>&1; echo EXIT=$?", output, exit=0)
+        )
+        == {}
+    )
+    assert runtime.sent("tool.result") == [] and plugin.totals["recall_asked"] == 0
+    assert plugin.totals["failure_review_answer"] == 1 and plugin.totals["failures_expected"] == 1
+
+    # a lookup that found nothing is not put to the model: it stays a pit, held to the end of the session
+    assert (
+        await plugin.after_tool(
+            _hook_failure(
+                "ls missing-dir",
+                "ls: cannot access 'missing-dir': No such file or directory",
+                "call_2",
+            )
+        )
+        == {}
+    )
+    assert len(requests) == 2 and plugin.totals["hook_probes"] == 1
+
+
 class _Request:
     """What the hook server hands a route: a JSON body, or one that is not JSON."""
 
@@ -2253,9 +2299,11 @@ async def test_a_success_before_the_first_failure_is_not_sent_and_not_kept(
 
 # ---- node closing: whether each pit still open was got round, judged by a model and checked against the record ----
 
+# the closing judgement only: the review of failures at the hook (``review.py``) has its own tests
 SUMMARY_SETTINGS = {
     "write_notes": True,
     "write_summary": True,
+    "review_failures": False,
     "summary_endpoint": "http://model.invalid/v1/chat/completions",
     "summary_model": "small",
 }
@@ -2513,7 +2561,7 @@ async def test_the_check_says_when_node_summaries_cannot_run(
     line = _line(on, "关坑判断")
     assert (line["ok"], line["text"]) == (
         False,
-        "write_summary 已开，但没填 summary_endpoint 和 summary_model",
+        "要用模型判断，但没填 summary_endpoint 和 summary_model",
     )
     token = tmp_path / "model.token"
     token.write_text("secret-token\n", encoding="utf-8")
@@ -2527,4 +2575,4 @@ async def test_the_check_says_when_node_summaries_cannot_run(
         }
     )
     line = _line(ready, "关坑判断")
-    assert (line["ok"], line["text"]) == (True, "节点收尾时总结，模型 small")
+    assert (line["ok"], line["text"]) == (True, "模型 small")

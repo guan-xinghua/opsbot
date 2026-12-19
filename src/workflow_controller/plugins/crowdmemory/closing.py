@@ -67,6 +67,16 @@ BY_MODEL = "model"  # 模型从整个会话里找到的证据
 BY_RULE = "rule"  # 只有规则找到的命令，模型不可用，没有核对
 NO_BASIS = "none"  # 失败之后没有任何动作，或者什么证据都没有
 
+# why a verdict is what it is: counted in the plugin's status, so that the share of each can be read off
+NO_STEPS = "no_steps"  # 失败之后没有任何记录
+MODEL_SILENT = "model_silent"  # 模型没有回答
+MODEL_UNSURE = "model_unsure"  # 模型说后面的记录不足以判断
+MODEL_UNSOLVED = "model_unsolved"  # 模型两次都说没解决
+MODEL_DISAGREE = "model_disagree"  # 模型两次说法不一
+EVIDENCE_REJECTED = "evidence_rejected"  # 模型说解决了，但它引用的证据核对不过
+EVIDENCE_CHECKED = "evidence_checked"  # 模型引用的证据核对通过
+PROBE = "probe"  # 模型判断这次失败只是在探测环境
+
 # ---- what the model is shown ----
 
 # 失败之后最多列出这么多条记录：紧跟着的 HEAD 条，其余的均匀取样补齐
@@ -179,7 +189,9 @@ class Verdict:
     quote: str | None = None
     # the model's one line on what was done
     how: str = ""
-    # why the verdict is what it is, for the log
+    # why the verdict is what it is, one of the constants above
+    why: str = ""
+    # the same in words, for the log
     reason: str = ""
 
 
@@ -434,7 +446,7 @@ class Closer:
         steps = timeline(pit)
         missing = frozenset(_missing_modules(pit.failure))
         if not steps:
-            return Verdict(UNCONFIRMED, NO_BASIS, reason="失败之后没有任何记录")
+            return Verdict(UNCONFIRMED, NO_BASIS, why=NO_STEPS, reason="失败之后没有任何记录")
         candidate = rule_candidate(pit)
         step = next((item for item in steps if item.observation is candidate), None)
         if step is not None:
@@ -448,21 +460,28 @@ class Closer:
                         candidate,
                         answer.quote,
                         answer.how,
-                        "规则找到的命令，模型核对通过",
+                        why=EVIDENCE_CHECKED,
+                        reason="规则找到的命令，模型核对通过",
                     )
         first = self._ask(_context(pit, steps), steps, claim="solved")
         if first is None:
             if candidate is not None:
                 return Verdict(
-                    SOLVED, BY_RULE, candidate, reason="模型没有回答，只有规则找到的命令"
+                    SOLVED,
+                    BY_RULE,
+                    candidate,
+                    why=MODEL_SILENT,
+                    reason="模型没有回答，只有规则找到的命令",
                 )
-            return Verdict(UNCONFIRMED, NO_BASIS, reason="模型没有回答")
+            return Verdict(UNCONFIRMED, NO_BASIS, why=MODEL_SILENT, reason="模型没有回答")
         if first.claim == "not_needed":
-            return Verdict(NOT_NEEDED, BY_MODEL, reason="模型判断这次失败只是在探测环境")
+            return Verdict(NOT_NEEDED, BY_MODEL, why=PROBE, reason="模型判断这次失败只是在探测环境")
         if first.claim == "yes" and (solved := self._solved(first, missing)) is not None:
             return solved
         if first.claim == "unsure":
-            return Verdict(UNCONFIRMED, BY_MODEL, reason="模型说后面的记录不足以判断")
+            return Verdict(
+                UNCONFIRMED, BY_MODEL, why=MODEL_UNSURE, reason="模型说后面的记录不足以判断"
+            )
         # 说没解决：再问一次，两次一致才算数。说解决了但证据核对不过：把不过的原因告诉模型，让它重新指一次
         problem = check_evidence(first.step, first.quote, missing_modules=missing)
         prompt = (
@@ -474,19 +493,27 @@ class Closer:
         if again is not None and (solved := self._solved(again, missing)) is not None:
             return replace(solved, reason=f"第一次引用的记录{problem}，重新引用后核对通过")
         if first.claim == "no" and again is not None and again.claim == "no":
-            return Verdict(UNSOLVED, BY_MODEL, reason="模型两次都说没解决")
+            return Verdict(UNSOLVED, BY_MODEL, why=MODEL_UNSOLVED, reason="模型两次都说没解决")
         if first.claim == "yes":
-            return Verdict(UNCONFIRMED, BY_MODEL, reason=f"模型说解决了，但{problem}")
+            return Verdict(
+                UNCONFIRMED, BY_MODEL, why=EVIDENCE_REJECTED, reason=f"模型说解决了，但{problem}"
+            )
         if again is None:
-            return Verdict(UNCONFIRMED, BY_MODEL, reason="模型第一次说没解决，第二次没有回答")
+            return Verdict(
+                UNCONFIRMED, BY_MODEL, why=MODEL_SILENT, reason="模型第一次说没解决，第二次没有回答"
+            )
         if again.claim == "yes":
             return Verdict(
                 UNCONFIRMED,
                 BY_MODEL,
+                why=EVIDENCE_REJECTED,
                 reason=f"模型第二次说解决了，但{check_evidence(again.step, again.quote, missing_modules=missing)}",
             )
         return Verdict(
-            UNCONFIRMED, BY_MODEL, reason=f"模型两次说法不一（{first.claim}、{again.claim}）"
+            UNCONFIRMED,
+            BY_MODEL,
+            why=MODEL_DISAGREE,
+            reason=f"模型两次说法不一（{first.claim}、{again.claim}）",
         )
 
     def _solved(self, answer: _Answer, missing: frozenset[str]) -> Verdict | None:
@@ -503,7 +530,8 @@ class Closer:
             proof,
             answer.quote,
             answer.how,
-            "模型从整个会话里找到的证据，核对通过",
+            why=EVIDENCE_CHECKED,
+            reason="模型从整个会话里找到的证据，核对通过",
         )
 
     def _ask(
@@ -617,6 +645,49 @@ def _learned(pit: Pit, verdict: Verdict, root: str) -> str:
     return "\n".join(lines)[:SEGMENT_CHARS]
 
 
+# 一条命令里可能换过的词：选项、路径、变量赋值
+_CHANGED_WORD = re.compile(
+    r"--?[A-Za-z][\w.-]*(?:=[^\s]+)?|[A-Za-z_][\w]*=[^\s]+|(?:\$\{?\w+\}?)?[./][\w./${}-]+"
+)
+HOW_FROM_RECORD_CHARS = 90
+
+
+def _from_record(pit: Pit, proof: ToolObservation | None, root: str) -> str:
+    """How the worker got round the pit, as the record shows it: the files it changed before the step that proves
+    the fix, else what that step's command has that the failed one had not."""
+    changed = list(
+        dict.fromkeys(
+            unroot(item.path or "", root).rsplit("/", 1)[-1]
+            for item in _actions(pit, proof)
+            if item.tool in {"edit", "write"} and item.path
+        )
+    )
+    if changed:
+        return (f"修改 {'、'.join(changed[:2])} 后做成")[:HOW_FROM_RECORD_CHARS]
+    return _change(pit.failure.command, proof.command if proof is not None else None)
+
+
+def _change(failed: str | None, succeeded: str | None) -> str:
+    """In a few words, what ``succeeded`` has that ``failed`` had not: up to two of the options or paths that
+    differ, a path by its last two folders. ``换了做法后做成`` when neither command says."""
+    old = set((failed or "").split())
+    changed = list(
+        dict.fromkeys(
+            word
+            for word in (succeeded or "").split()
+            if word not in old and _CHANGED_WORD.fullmatch(word)
+        )
+    )
+    if not changed:
+        return "换了做法后做成"
+    short = [
+        "…/" + word.rsplit("/", 2)[-2] + "/" + word.rsplit("/", 1)[-1] if "/" in word else word
+        for word in changed
+    ]
+    lead = "加上 " if all(word.startswith("-") for word in changed) else "改用 "
+    return (lead + "、".join(short[:2]) + " 后做成")[:HOW_FROM_RECORD_CHARS]
+
+
 def resolution_note(pit: Pit, verdict: Verdict, *, where: str, root: str) -> SummaryNote | None:
     """The card for an open pit once its verdict is in: how it was got round when it was, and that it was not
     when it was not. The text is cut from the record; the model's one line names the way only when it names
@@ -633,11 +704,10 @@ def resolution_note(pit: Pit, verdict: Verdict, *, where: str, root: str) -> Sum
     if how and (not any(word in how for word in anchors) or CAUSAL_WORDS.search(how)):
         how = ""
     if solved:
-        title = (
-            f"{diagnosis[: TITLE_CHARS - len(how) - 3]} → {how}"
-            if how
-            else f"{diagnosis[: TITLE_CHARS - 10]} → 换了做法后做成"
-        )
+        # the model's line names the way only when it names something the worker really did; otherwise the
+        # record does: what the command that succeeded has that the failed one had not
+        how = how or _from_record(pit, verdict.proof, root)
+        title = f"{diagnosis[: TITLE_CHARS - len(how) - 3]} → {how}"
         why = "同一会话里没有原样重跑这条命令，换了做法之后同一件事做成了。"
     else:
         title = f"{diagnosis[: TITLE_CHARS - 8]} → 未确认解决"
@@ -674,9 +744,17 @@ __all__ = [
     "BY_RULE",
     "BY_RULE_AND_MODEL",
     "CONTEXT_PROMPT",
+    "EVIDENCE_CHECKED",
+    "EVIDENCE_REJECTED",
     "MAX_STEPS",
+    "MODEL_DISAGREE",
+    "MODEL_SILENT",
+    "MODEL_UNSOLVED",
+    "MODEL_UNSURE",
     "NOT_NEEDED",
+    "NO_STEPS",
     "PAIR_PROMPT",
+    "PROBE",
     "SOLVED",
     "SYSTEM_PROMPT",
     "UNCONFIRMED",

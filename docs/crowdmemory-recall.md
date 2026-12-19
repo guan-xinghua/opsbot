@@ -309,6 +309,7 @@ write_summary: false    # 节点收尾时判断仍然开着的坑后来解决了
 summary_endpoint: ""    # 判断用的模型地址（OpenAI 兼容的 chat/completions）；留空则不判断
 summary_model: ""       # 判断用的模型名
 summary_token_file: "" # 模型的令牌文件（绝对路径，0600）；留空则不带令牌
+review_failures: false # 找失败时问模型（默认关闭）：规则认出的失败是不是需要处理的问题；见第 7 节
 history_event_logs: "" # 运行页“此前 N 次运行”的对照要读的别的控制台的事件库（console/.workflow-controller/events.db）；每行一个或用逗号隔开
 ```
 
@@ -329,6 +330,8 @@ npu_arch: {file: npu-arch.json, path: [npu_arch, arch]}  # 标量：跑测试的
 - **字段名不固定时列候选**：`path` 可以写成一个列表，按顺序取第一个读得到的，写成字符串就是只有一个候选。这些文件是模型写的，同一个值在不同运行里叫过不同的名字：`npu-arch.json` 里一次是 `npu_arch`，一次是 `arch`。值是数字时按文本报。
 - **前提**：记忆服务的 profile 必须声明这些维度名（我们是 `cannbot-opdev`），否则 `session.start` 会被判 `schema_invalid`，这个会话没有召回。所以顺序是先让 Runtime 换 profile，再在插件里填这一项。
 - **连带的影响**：会话里写的笔记继承会话的维度值。单一来源的卡经中心门禁后会带上“只推给这些值”的范围（`scope_limit`），所以在一个报了三个维度的会话里代写出的卡，默认只对同一个算子、同一组范式、同一代 NPU 适用。手工写的卡要给多大范围，就在写卡的那个会话里只报哪几项。
+
+`review_failures` 默认关闭。打开后要填了模型的地址和名字（`summary_endpoint`、`summary_model`，或 `summary_provider`）才起作用，否则照旧只由规则判断。规则认出的每一条失败都会问模型两次“这个结果是不是助手接下来需要处理的问题”：有的命令运行就是为了看它在某种情形下会不会报错、被拒绝，或者只是为了确认现状，报错正是它要的答案。模型两次都说不需要处理、并且各自引用的输出原文都能在输出里找到，才不算失败；模型没有回答、说法不一、引用核对不过，都仍算失败。只查看的命令（`ls`、`grep` 等）报的错不问模型，照旧算坑。问模型期间 worker 要等待（两次同时问，最多 45 秒）。状态里的 `failure_review_problem`、`failure_review_answer`、`failure_review_unsure`、`failure_review_unconfirmed`、`failure_review_silent` 是五类结果的次数。在四个算子的 348 条记录上用 `deepseek-v4-flash` 试过：规则认出的 279 条失败里，模型去掉了 38 条误判中的 12 条，同时也去掉了 231 条真失败中的 5 条；每条失败多等 4 秒左右（九成在 14 秒内）。所以默认不打开。
 
 `write_summary` 默认关闭。打开后要填 `summary_endpoint` 和 `summary_model`；每个仍然开着的坑问模型一到四次（每次最多等 120 秒，一个节点里四个坑同时问）；模型要令牌的话，把令牌写进一个只属于本用户的文件（权限 0600，一行），路径填在 `summary_token_file`：每次调用现读，令牌不进设置和日志。`write_notes` 为 false 时不判断。设置页的“测试连接”会报出缺了哪一项。
 

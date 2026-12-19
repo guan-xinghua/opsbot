@@ -6,13 +6,19 @@ import json
 from dataclasses import replace
 from typing import Any
 
+import pytest
+
 from workflow_controller.plugins.crowdmemory.closing import (
     ATTEMPTS,
     BY_MODEL,
     BY_RULE,
     BY_RULE_AND_MODEL,
+    EVIDENCE_REJECTED,
     HEAD_STEPS,
     MAX_STEPS,
+    MODEL_SILENT,
+    MODEL_UNSOLVED,
+    MODEL_UNSURE,
     NO_BASIS,
     NOT_NEEDED,
     SOLVED,
@@ -21,6 +27,7 @@ from workflow_controller.plugins.crowdmemory.closing import (
     UNSOLVED,
     Closer,
     Verdict,
+    _change,
     _Step,
     check_evidence,
     resolution_note,
@@ -310,6 +317,24 @@ def test_an_inline_script_proves_a_missing_module_and_nothing_else() -> None:
     assert check_evidence(step, "PASS 100%", missing_modules=frozenset({"csv"})) is None
 
 
+def test_every_verdict_says_why_so_that_the_reasons_can_be_counted() -> None:
+    """每个结论都带一个固定的原因代号：没能确认是因为模型没回答、说拿不准、两次说法不一，还是证据核对不过。"""
+    silent = _resolve(_client([], fail=True))
+    unsure = _resolve(_client([]))
+    disagreeing = _resolve(_client([{"solved": "no"}, {"solved": "yes", "where": "+99"}]))
+    unproven = _resolve(
+        _client([{"solved": "yes", "where": "+2", "evidence_quote": "undefined reference"}])
+    )
+
+    assert [(v.verdict, v.why) for v in (silent, unsure, disagreeing, unproven)] == [
+        (SOLVED, MODEL_SILENT),
+        (UNCONFIRMED, MODEL_UNSURE),
+        (UNCONFIRMED, EVIDENCE_REJECTED),
+        (UNCONFIRMED, EVIDENCE_REJECTED),
+    ]
+    assert _resolve(_client([{"solved": "no"}, {"solved": "no"}])).why == MODEL_UNSOLVED
+
+
 def test_without_a_model_the_rule_s_own_finding_stands() -> None:
     verdict = _resolve(_client([], fail=True))
     taker = NoteTaker(where=WHERE, root=ROOT)
@@ -338,7 +363,8 @@ def test_solved_card_shows_the_actions_and_the_step_that_proves_them() -> None:
 
     assert (verdict.verdict, verdict.basis) == (SOLVED, BY_RULE_AND_MODEL)
     assert note is not None and note.payload["type"] == "pitfall" and "fix" not in note.payload
-    assert note.title.endswith("→ 换了做法后做成")
+    # the model named no way: the record does — the file changed before the build that passed
+    assert note.title.endswith("→ 修改 a.cpp 后做成")
     learned = note.payload["content"]["learned"]
     assert "做法：" in learned and "- 修改 src/a.cpp" in learned and "验证：" in learned
     assert "bash op/build.sh" in learned and "Build finished" in learned
@@ -382,8 +408,43 @@ def test_the_model_s_line_is_used_only_when_it_names_something_the_worker_did() 
     # the edit made ``foo`` a function: that is what the model may name. A compiler upgrade was never done, and
     # nothing here proves anything
     assert judged("补上 foo 的定义") == "undefined reference to `foo' → 补上 foo 的定义"
-    assert judged("升级了编译器") == "undefined reference to `foo' → 换了做法后做成"
-    assert judged("补上 foo 的定义证明了问题") == "undefined reference to `foo' → 换了做法后做成"
+    assert judged("升级了编译器") == "undefined reference to `foo' → 修改 a.cpp 后做成"
+    assert judged("补上 foo 的定义证明了问题") == "undefined reference to `foo' → 修改 a.cpp 后做成"
+
+
+@pytest.mark.parametrize(
+    ("failed", "succeeded", "how"),
+    [
+        ("bash build.sh", "bash build.sh --soc=ascend950", "加上 --soc=ascend950 后做成"),
+        (
+            "sed -n 1p $C/pkg_inc/a/b/op_tiling_context_builder.h",
+            "sed -n 1p $C/x86_64-linux/include/exe_graph/runtime/op_tiling_context_builder.h",
+            "改用 …/runtime/op_tiling_context_builder.h 后做成",
+        ),
+        ("python3 -m ttk geir -i cases.csv", "python3 -m ttk geir -i cases.csv", "换了做法后做成"),
+        ("bash build.sh", None, "换了做法后做成"),
+    ],
+)
+def test_the_way_is_read_off_the_two_commands_when_no_file_was_changed(
+    failed: str, succeeded: str, how: str
+) -> None:
+    """没有改文件时，标题说出做成的那条命令比失败的那条多了或换了什么；两条一样就仍只说换了做法。"""
+    assert _change(failed, succeeded) == how
+
+
+def test_no_file_changed_names_the_option_the_later_command_added() -> None:
+    taker = NoteTaker(where=WHERE, root=ROOT)
+    taker.feed(
+        _bash("f", "cd /work/op && bash build.sh", ok=False, error="--soc parameter is required")
+    )
+    taker.feed(
+        _bash("c", "cd /work/op && bash build.sh --soc=ascend950", ok=True, output="Build finished")
+    )
+    verdict = Closer(_client([], fail=True)).resolve(next(iter(taker.pits.values())))
+    note = resolution_note(next(iter(taker.pits.values())), verdict, where=WHERE, root=ROOT)
+
+    assert note is not None and note.title.endswith("→ 加上 --soc=ascend950 后做成")
+    assert verdict.why == MODEL_SILENT
 
 
 def test_a_long_record_keeps_its_numbers_and_its_head() -> None:

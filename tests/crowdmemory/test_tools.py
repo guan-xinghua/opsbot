@@ -679,6 +679,73 @@ def test_output_that_only_repeats_or_has_no_failure_is_not_a_failure(
         ),
         # a read-only command behind an option with a value
         ("git -C . status 2>&1 | head -5", "fatal: not a git repository\n", True, None),
+        # a negative case named in the command, in a form like ``l2_neg_rank3``
+        (
+            'python3 -m ttk geir -i l2.csv -t l2_neg_rank3 > log 2>&1; echo "rc=$?"',
+            "rc=1\n[FAILED] l2_neg_rank3\n",
+            True,
+            "expected",
+        ),
+        # the exit status 1 of a comparison: nothing found, or a difference — not a failure, whatever the label
+        (
+            'cmp a.so b.so; echo "cmp_exit=$?"; md5sum a.so b.so',
+            "a.so b.so differ: byte 12\ncmp_exit=1\n",
+            True,
+            None,
+        ),
+        ('grep -c foo INDEX.md; echo "grep_rc=$?"', "0\ngrep_rc=1\n", True, None),
+        (
+            'grep -qF "{OP}" a.cpp; echo "placeholder=$?"; echo "rc=$?"',
+            "placeholder=1\nrc=0\n",
+            True,
+            None,
+        ),
+        ('test -s out.csv; echo "nonempty=$?"', "nonempty=1\n", True, None),
+        ('diff -u a.csv b.csv > d.txt; rc=$?; echo "exit=$rc"', "exit=1\n", True, None),
+        (
+            'find op -print0 | xargs -0 grep -niE "add_example" 2>/dev/null; echo "rc=$?"',
+            "rc=123\n",
+            True,
+            None,
+        ),
+        # a status line without a name (``[exit: 1]``) after a command that prints its exit status
+        ('bash build.sh > /tmp/b.log 2>&1; echo "EXIT=$?"', "[exit: 1]\n", False, "printed"),
+        # the same labels for a command that is no comparison, or a comparison's own error
+        ('bash build.sh > /tmp/b.log 2>&1; echo "rc=$?"', "rc=1\n", False, "printed"),
+        (
+            'grep -RniE "add_example" op/; echo "grep_rc=$?"',
+            "grep: op/x.so: No such file or directory\ngrep_rc=2\n",
+            False,
+            "printed",
+        ),
+        # asking whether a module is there
+        (
+            'python3 -c "import ttk, sys; print(ttk.__file__)" 2>&1 | tail -3',
+            "ModuleNotFoundError: No module named 'ttk'\n",
+            True,
+            None,
+        ),
+        # what a viewing program of the same command could not read, while its checks passed
+        (
+            "set -e; test -d op/op_host && echo SKELETON_OK; grep -R add_example op/ 2>&1 | head -3",
+            "SKELETON_OK\ngrep: op/build/op_host/liboptiling.so: No such file or directory\n",
+            True,
+            None,
+        ),
+        # a look at the state of the machine and of an old log
+        (
+            "ps -ef | grep ttk | head -5; tail -3 run.log",
+            "  123 tt +test_x\n[  FAILED  ] test_y\n",
+            True,
+            None,
+        ),
+        # the same viewing program's complaint is a failure when it was told to change the file
+        (
+            "sed -i s/a/b/ missing.txt; echo done",
+            "sed: can't read missing.txt: No such file or directory\ndone\n",
+            False,
+            "output",
+        ),
     ],
 )
 def test_a_status_the_command_printed_anywhere_and_the_other_new_rules(

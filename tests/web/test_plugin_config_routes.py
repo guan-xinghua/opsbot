@@ -216,8 +216,9 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
             "记忆服务的 profile 必须声明这些维度，否则会话开始会被拒。留空则不报。"
         ),
         "write_summary": "节点收尾时判断仍然开着的坑（换了做法绕过去、没有原样重跑通过）后来解决了没有：规则先找候选，模型判断，程序核对模型引用的证据。按结论写成建议卡（类型 pitfall，不带修法），每个节点最多 3 条。只对干活的会话生效，write_notes 为 false 时不做。",
-        "summary_endpoint": "节点总结用的模型地址（OpenAI 兼容的 chat/completions）。留空则用 summary_provider 指定的模型服务的地址；都没有则不做节点总结。",
-        "summary_model": "节点总结用的模型名。",
+        "review_failures": "默认关闭。打开后，找失败时把模型判断打开：规则认出的每一条失败都问模型是不是需要助手处理的问题（例如命令运行就是为了看它会不会报错，报错正是它要的答案）。模型两次都说不需要处理、并且引用的输出原文核对无误，才不算失败；模型没有回答或说法不一的仍算失败。每条失败问两次，worker 要等模型回答（最多 45 秒）。只查看的命令（例如 ls、grep）报的错不问模型，照旧算坑。模型的地址、名字、令牌与关坑判断共用。在四个算子的 348 条记录上试过：去掉了 38 条误判中的 12 条，同时也去掉了 231 条真失败中的 5 条，每条失败多等 4 秒左右。",
+        "summary_endpoint": "模型判断用的模型地址（OpenAI 兼容的 chat/completions）。留空则用 summary_provider 指定的模型服务的地址；都没有则不做模型判断。",
+        "summary_model": "模型判断用的模型名。",
         "summary_token_file": "关坑判断用的模型令牌文件（绝对路径，只属于本用户、权限 0600，一行令牌）。留空则用 summary_provider 指定的模型服务的令牌；都没有则不带令牌。令牌不进设置、不进日志。",
         "summary_provider": "关坑判断直接沿用 worker 用的 opencode 模型服务：填 opencode 配置里 provider 的名字（如 cannbot）。地址、令牌和请求头都从那里读，不用再填 summary_endpoint 和 summary_token_file。",
         "history_event_logs": (

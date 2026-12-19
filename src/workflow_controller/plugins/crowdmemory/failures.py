@@ -163,7 +163,7 @@ def _without_a_comparison_s_1(
     if not statuses:
         match = _LAST_STATUS.match(_last_line(text) or "")
         statuses = {
-            (match.group("label") if match else "").strip() or "exit": observation.exit_code
+            ((match.group("label") or "") if match else "").strip() or "exit": observation.exit_code
         }
     failing = {
         name: code for name, code in statuses.items() if (name, code) not in comparisons(command)

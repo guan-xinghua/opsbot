@@ -708,6 +708,8 @@ def test_output_that_only_repeats_or_has_no_failure_is_not_a_failure(
             True,
             None,
         ),
+        # a status line without a name (``[exit: 1]``) after a command that prints its exit status
+        ('bash build.sh > /tmp/b.log 2>&1; echo "EXIT=$?"', "[exit: 1]\n", False, "printed"),
         # the same labels for a command that is no comparison, or a comparison's own error
         ('bash build.sh > /tmp/b.log 2>&1; echo "rc=$?"', "rc=1\n", False, "printed"),
         (

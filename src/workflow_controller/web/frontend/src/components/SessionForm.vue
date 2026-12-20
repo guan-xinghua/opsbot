@@ -47,6 +47,8 @@ const props = defineProps<{
   projectConfigLoaded?: boolean
   // 禁用的 runtime 值（如重放表单禁用 claude_sdk——它不是可重放的来源 runtime）。
   disabledRuntimes?: string[]
+  // 隐藏订阅 Worker：axcor agent-traceback 暂不支持 Codex 源会话重放，重放表单不可选订阅。
+  disableSubscriptions?: boolean
 }>()
 
 const { authState } = useSSE()
@@ -84,12 +86,14 @@ function quotaUnavailable(p: any) {
 
 // Provider 显示名优先取自定义名，旧后端/异常数据回落模型名。
 function providerDisplayName(p: any) {
-  return (p.custom_name || '').trim() || p.model || '(无模型)'
+  const name = (p.custom_name || '').trim() || p.model || '(无模型)'
+  return p.type === 'chatgpt_subscription' ? `${name}（ChatGPT 订阅）` : name
 }
 
 const workerModelOptions = computed(() =>
   allProviders.value.filter((p: any) => {
     const validation = p.worker_validation || {}
+    if (props.disableSubscriptions && p.type === 'chatgpt_subscription') return false
     return !quotaUnavailable(p) && validation.status === 'valid'
   }).map((p: any) => {
     const mismatch = !!form.value.runtime && p.runtime !== form.value.runtime
@@ -105,7 +109,7 @@ const workerModelOptions = computed(() =>
 const reviewerModelOptions = computed(() =>
   allProviders.value.filter((p: any) => {
     const validation = p.reviewer_validation || {}
-    return !quotaUnavailable(p) && validation.status === 'valid'
+    return p.type !== 'chatgpt_subscription' && !quotaUnavailable(p) && validation.status === 'valid'
   }).map((p: any) => ({
     // Reviewer 池跨 runtime 并列，自定义名前带框架名区分归属。
     label: `${runtimeLabels[p.runtime] ?? p.runtime}：${providerDisplayName(p)}`,
@@ -176,6 +180,12 @@ function getSelectedProviderIndex(which: 'session' | 'reviewer'): number | undef
   return value ? Number(value) : undefined
 }
 
+// 订阅绑定直接调用 Codex CLI。
+const selectedSubscription = computed(() =>
+  allProviders.value.some((p: any) =>
+    String(p.index) === form.value.sessionModel && p.type === 'chatgpt_subscription'),
+)
+
 function selectUsableModels() {
   const worker = workerModelOptions.value.find((o: any) => o.value === form.value.sessionModel && !o.disabled)
   if (!worker) {
@@ -220,6 +230,7 @@ watch(authReady, (ready) => {
 defineExpose({
   getSelectedModelName,
   getSelectedProviderIndex,
+  selectedSubscription,
   authReady,
 })
 </script>
@@ -234,7 +245,7 @@ defineExpose({
         />
       </n-form-item>
       <n-form-item
-        v-if="form.runtime != null && ['claude_cli', 'opencode', 'codex_cli'].includes(form.runtime)"
+        v-if="!selectedSubscription && form.runtime != null && ['claude_cli', 'opencode', 'codex_cli'].includes(form.runtime)"
         label="通过 cpx 捕获"
         :show-feedback="false"
         style="flex:0 0 auto"
@@ -252,6 +263,9 @@ defineExpose({
         />
       </n-form-item>
     </n-flex>
+    <p v-if="selectedSubscription && form.reviewerEnabled && !form.reviewerModel" style="font-size:11px;margin:0 0 4px">
+      请在高级设置中为 Reviewer 选择 API 供应商，或关闭 Reviewer。
+    </p>
     <p v-if="form.runtime === 'opencode'" style="font-size:11px;color:var(--workflow-controller-text-muted, #94a3b8);margin:0 0 4px">
       OpenCode 需要带 provider 前缀，如 cannbot/glm-5.2、cannbot/deepseek-v4-pro。裸模型名会走 opencode 默认 provider。
     </p>

@@ -166,6 +166,17 @@ def _open_browser_later(url: str, delay: float) -> None:
     threading.Timer(delay, lambda: webbrowser.open(url)).start()
 
 
+def _configure_cpx_insight_base(backend_port: int) -> None:
+    """让托管 cpx 的自动导入和开页走 Workflow Controller 的同源 Insight 反代。"""
+    configured = (
+        os.environ.get("CONTEXT_CPX_INSIGHT_BASE")
+        or os.environ.get("CANNBOT_CPX_INSIGHT_BASE")
+        or f"http://127.0.0.1:{backend_port}/insight"
+    )
+    os.environ["CONTEXT_CPX_INSIGHT_BASE"] = configured
+    os.environ["CANNBOT_CPX_INSIGHT_BASE"] = configured
+
+
 def _start_vite_dev_server(frontend_dir: Path, backend_port: int, host: str, no_open: bool) -> Any:
     """dev 模式起 Vite dev server；npm/前端缺失时告警并返回 None。"""
     import shutil
@@ -434,6 +445,7 @@ def run_web_command(
         )
 
     backend_port = port
+    _configure_cpx_insight_base(backend_port)
     if dev:
         _require_free_port(ctx, port, host)
 

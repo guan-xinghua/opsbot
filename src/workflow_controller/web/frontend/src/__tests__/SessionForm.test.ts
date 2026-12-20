@@ -143,6 +143,52 @@ describe('SessionForm evaluator hint', () => {
     mockAuthState.value.providers = []
   })
 
+  it('excludes subscription providers from worker options when disabled', async () => {
+    mockAuthState.value.providers = [
+      {
+        index: 0,
+        model: 'gpt-5.3-codex',
+        type: 'chatgpt_subscription',
+        runtime: 'codex_cli',
+        status: 'active',
+        worker_validation: { status: 'valid' },
+        reviewer_validation: { status: 'invalid', error: 'protocol mismatch' },
+      },
+      {
+        index: 1,
+        model: 'worker-only',
+        runtime: 'codex_cli',
+        status: 'active',
+        worker_validation: { status: 'valid' },
+        reviewer_validation: { status: 'invalid', error: 'protocol mismatch' },
+      },
+    ]
+    const SessionForm = (await import('../components/SessionForm.vue')).default
+    const form = reactive<TestSessionForm>({
+      runtime: 'codex_cli',
+      cliWrapper: '',
+      prompt: '',
+      sessionModel: '0',
+      reviewerModel: '',
+      reviewerEnabled: false,
+      reviewerThinkingMode: 'omitted',
+      reviewerThinkingBudget: 2048,
+      reviewerMaxTokens: 2048,
+      evaluator: null,
+    })
+    const wrapper = mount(SessionForm, {
+      props: { modelValue: form, projectConfigLoaded: true, disableSubscriptions: true },
+    })
+    await flushPromises()
+
+    const workerOptions = wrapper.findAllComponents(NSelect)[1].props('options') as any[]
+    expect(workerOptions).toEqual([
+      { label: 'worker-only', value: '1', disabled: false },
+    ])
+    wrapper.unmount()
+    mockAuthState.value.providers = []
+  })
+
   it('prefixes reviewer model options with the provider runtime label', async () => {
     mockAuthState.value.providers = [
       {

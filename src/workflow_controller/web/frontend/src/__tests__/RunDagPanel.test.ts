@@ -14,7 +14,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { ref } from 'vue'
+import { reactive } from 'vue'
 import RunDagPanel from '../plugins/graph/ui/RunDagPanel.vue'
 
 // 读修复终态门：run 账面终态后驱动运行时已摘除，reconcile_projection 必 503——
@@ -25,6 +25,7 @@ import RunDagPanel from '../plugins/graph/ui/RunDagPanel.vue'
 const mockDriverOp = vi.fn().mockResolvedValue(null)
 const mockFetchEvents = vi.fn()
 const mockPush = vi.fn().mockResolvedValue(undefined)
+const mockAuthState = vi.hoisted(() => ({ value: { providers: [] as any[] } }))
 
 vi.mock('../composables/useRuns', () => ({
   useRuns: () => ({
@@ -34,7 +35,7 @@ vi.mock('../composables/useRuns', () => ({
 }))
 
 vi.mock('../composables/useSSE', () => ({
-  useSSE: () => ({ authState: ref({ providers: [] }) }),
+  useSSE: () => ({ authState: reactive(mockAuthState) }),
 }))
 
 vi.mock('../composables/useAuth', () => ({
@@ -87,6 +88,7 @@ function mountPanel(props: Record<string, unknown>) {
 beforeEach(() => {
   vi.clearAllMocks()
   mockFetchEvents.mockResolvedValue(null)
+  mockAuthState.value.providers = []
 })
 
 describe('RunDagPanel — 读修复终态门', () => {
@@ -115,6 +117,51 @@ describe('RunDagPanel — 读修复终态门', () => {
     })
     await flushPromises()
     expect(mockDriverOp).not.toHaveBeenCalled()
+  })
+})
+
+describe('RunDagPanel — 运行期模型切换选项', () => {
+  it('标注订阅条目并禁用跨 runtime 的订阅', async () => {
+    mockAuthState.value.providers = [
+      { index: 0, model: 'claude-model', runtime: 'claude_cli', status: 'active' },
+      { index: 1, model: 'gpt-5-codex', type: 'chatgpt_subscription', runtime: 'codex_cli', status: 'active' },
+    ]
+    mockFetchEvents.mockResolvedValue(null)
+    const wrapper = mountPanel({
+      projection: { ...PROJECTION, provider_index: 0 },
+    })
+    await flushPromises()
+
+    const options = (wrapper.vm as any).$.setupState.modelOptions as any[]
+    // 订阅条目带「ChatGPT 订阅」标注，且与 claude_cli 运行不兼容时禁用
+    expect(options).toContainEqual({ label: 'claude-model ✓', value: '0', disabled: false })
+    expect(options).toContainEqual({
+      label: 'gpt-5-codex（ChatGPT 订阅）（绑定 codex_cli） ✓',
+      value: '1',
+      disabled: true,
+    })
+    wrapper.unmount()
+    mockAuthState.value.providers = []
+  })
+
+  it('订阅运行中订阅条目保持可用且带标注', async () => {
+    mockAuthState.value.providers = [
+      { index: 0, model: 'gpt-5-codex', type: 'chatgpt_subscription', runtime: 'codex_cli', status: 'active' },
+    ]
+    mockFetchEvents.mockResolvedValue(null)
+    const wrapper = mountPanel({
+      projection: { ...PROJECTION, provider_index: 0 },
+    })
+    await flushPromises()
+
+    const options = (wrapper.vm as any).$.setupState.modelOptions as any[]
+    expect(options).toContainEqual({
+      label: 'gpt-5-codex（ChatGPT 订阅） ✓',
+      value: '0',
+      disabled: false,
+    })
+    wrapper.unmount()
+    mockAuthState.value.providers = []
   })
 })
 

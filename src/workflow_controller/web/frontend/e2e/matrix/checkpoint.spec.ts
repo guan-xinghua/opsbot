@@ -155,7 +155,13 @@ test('MX-09 会话删除清理链：fork_root 真删且 recent_dirs 不保留隔
   const forkRow = page.locator('.project-session-row').filter({ hasText: 'replay-' })
   await expect(forkRow).toBeVisible({ timeout: 15_000 })
   await forkRow.locator('.history-delete').click()
+  // 侧栏行由 SSE 快照驱动，会话移出会话池即消失，早于清理完成；以 DELETE 返回为同步点。
+  const deleted = page.waitForResponse(
+    res => res.request().method() === 'DELETE'
+      && new URL(res.url()).pathname === `/api/v1/sessions/${forkId}`,
+    { timeout: 15_000 })
   await page.getByRole('dialog').getByRole('button', { name: '确认删除' }).click()
+  expect((await deleted).ok()).toBe(true)
   await expect(forkRow).toHaveCount(0, { timeout: 15_000 })
 
   // 清理在 DELETE 返回前由插件拦截器同步完成；recent_dirs 只保留 origin 项目，

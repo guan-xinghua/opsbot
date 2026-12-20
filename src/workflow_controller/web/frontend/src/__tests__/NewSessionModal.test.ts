@@ -102,6 +102,37 @@ describe('NewSessionModal project defaults', () => {
     wrapper.unmount()
   })
 
+  it('starts a subscription Worker without the project cpx wrapper', async () => {
+    mockGraphEnabled.value = false
+    mockStart.mockClear()
+    mockAuthState.value = {
+      providers: [{
+        index: 0,
+        type: 'chatgpt_subscription',
+        runtime: 'codex_cli',
+        model: 'gpt-5.3-codex',
+        status: 'active',
+        is_active: true,
+        worker_validation: { status: 'valid' },
+      }],
+    }
+    const { wrapper } = await mountModal({
+      runtime: 'codex_cli', cli_wrapper: 'cpx', reviewer: { enabled: false },
+    })
+    expect(wrapper.text()).not.toContain('通过 cpx 捕获')
+    const startButton = wrapper.findAllComponents(NButton).find(button =>
+      button.text().includes('启动会话'))!
+    await startButton.trigger('click')
+    await flushPromises()
+
+    expect(mockStart).toHaveBeenCalledWith('/proj', undefined, 'codex_cli', expect.objectContaining({
+      model: 'gpt-5.3-codex',
+      provider_index: 0,
+      cli_wrapper: '',
+    }))
+    wrapper.unmount()
+  })
+
   it('loads thinking defaults and sends them with a normal session', async () => {
     mockGraphEnabled.value = false
     mockStart.mockClear()

@@ -32,6 +32,8 @@ def _prepare_web_cli(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     monkeypatch.setenv("WORKFLOW_CONTROLLER_INSIGHT_PORT", "")
     monkeypatch.setenv("WORKFLOW_CONTROLLER_LOG_LEVEL", "INFO")
     monkeypatch.delenv("CANNBOT_NO_BROWSER", raising=False)
+    monkeypatch.setenv("CONTEXT_CPX_INSIGHT_BASE", "")
+    monkeypatch.setenv("CANNBOT_CPX_INSIGHT_BASE", "")
     monkeypatch.setattr(
         "workflow_controller.web.cli._WorkflowControllerServer.run",
         lambda self, sockets=None: None,
@@ -111,8 +113,47 @@ def test_cmd_web_starts_local_insight_command(
     assert env["NODE_PATH"] == str(package_dir.parent)
 
 
+def test_cmd_web_configures_cpx_insight_proxy_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证托管 cpx 的 Insight 地址默认指向 Web Controller 同源反代。"""
+    _prepare_web_cli(monkeypatch)
+
+    from workflow_controller.__main__ import cli
+
+    result = CliRunner().invoke(cli, ["web", "--no-open", "--port", "21879"])
+
+    assert result.exit_code == 0, result.output
+    expected = "http://127.0.0.1:21879/insight"
+    assert os.environ["CONTEXT_CPX_INSIGHT_BASE"] == expected
+    assert os.environ["CANNBOT_CPX_INSIGHT_BASE"] == expected
+
+
+@pytest.mark.parametrize(
+    "override_key",
+    ["CONTEXT_CPX_INSIGHT_BASE", "CANNBOT_CPX_INSIGHT_BASE"],
+)
+def test_cmd_web_preserves_explicit_cpx_insight_base(
+    monkeypatch: pytest.MonkeyPatch, override_key: str
+) -> None:
+    """验证用户显式配置的 cpx Insight 地址优先生效并同步新旧变量。"""
+    _prepare_web_cli(monkeypatch)
+    explicit = "http://127.0.0.1:21999/insight"
+    monkeypatch.setenv(override_key, explicit)
+
+    from workflow_controller.__main__ import cli
+
+    result = CliRunner().invoke(cli, ["web", "--no-open", "--port", "21880"])
+
+    assert result.exit_code == 0, result.output
+    assert os.environ["CONTEXT_CPX_INSIGHT_BASE"] == explicit
+    assert os.environ["CANNBOT_CPX_INSIGHT_BASE"] == explicit
+
+
 def test_cmd_web_writes_workflow_controller_log(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CONTEXT_CPX_INSIGHT_BASE", "")
+    monkeypatch.setenv("CANNBOT_CPX_INSIGHT_BASE", "")
     # Don't actually serve — just let cmd_web reach past setup. cmd_web drives
     # uvicorn.Server.run directly (not uvicorn.run), so stub the Server.run
     # bound method on our _WorkflowControllerServer subclass.

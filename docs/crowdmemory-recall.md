@@ -293,7 +293,7 @@ CrowdMemory 的设计里笔记由 agent 自己写（阶段边界 Runtime 提醒�
 
 包内默认 `config.yaml`，用户覆盖住在 `<用户配置根>/plugins/crowdmemory/config.yaml`（浅合并，可在设置页的插件区启停）：
 
-设置页里每个配置项下方的说明由插件的 `config_hints()` 提供，经控制台的插件配置接口（`GET /api/v1/plugins/{name}/config` 的 `hints`）带到页面；插件列表里的显示名“经验召回”和用途说明在 `web/frontend/src/components/SettingsModal.vue` 的内置插件表里。新增配置项时要同步加说明，有测试盯着两者一致。
+设置页里每个配置项下方的说明由插件的 `config_hints()` 提供，经控制台自有的接口 `GET /api/v1/plugins/{name}/settings`（返回 `hints` 和 `checkable`；配置值本身仍由内核的 `GET /api/v1/plugins/{name}/config` 给，页面各取一次）带到页面；插件列表里的显示名“经验召回”和用途说明在 `web/frontend/src/components/SettingsModal.vue` 的内置插件表里。新增配置项时要同步加说明，有测试盯着两者一致。
 
 设置页的“测试连接”用表单里当前的值（不必先保存）检查配置：地址文件是否找到且可信、能否连上记忆服务、令牌是否被接受、卡库是否已同步、待上传的数量，逐项显示结果，并给出加载步级召回钩子要写进 `.opencode/opencode.json` 的那一行。接口是控制台通用的（`POST /api/v1/plugins/{name}/check`），插件实现 `check_config(fields)` 即可在设置页得到这个按钮；检查不会保存任何值。
 

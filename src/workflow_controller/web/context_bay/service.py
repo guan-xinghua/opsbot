@@ -34,6 +34,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from workflow_controller.api.session_api import WorkflowSessionOperationError
+from workflow_controller.driver.factory import resolve_runtime
 from workflow_controller.transcript import TranscriptSource, resolve_transcript_source
 from workflow_controller.web.context_bay.config import (
     SECTION_NAME,
@@ -474,7 +475,14 @@ class ContextBayConsoleService:
                 "error": "Session has no session id (not an opencode/claude/codex session)",
                 "ok": False,
             }
-        runtime = self._api.session.effective_runtime(session_id)
+        # context runtime 是会话记录值，仍须经 resolve_runtime（环境变量优先），
+        # 否则 WORKFLOW_CONTROLLER_DRIVER 与 create_driver 的实际分支不一致。
+        context_runtime = context.get("runtime")
+        runtime = (
+            resolve_runtime(context_runtime)
+            if context_runtime
+            else self._api.session.effective_runtime(session_id)
+        )
         if runtime == "codex_cli" and verb == "上传":
             return {"error": f"runtime '{runtime}' 暂不支持 {verb}", "ok": False}
         cwd = context["cwd"] if default_cwd is None else (context["cwd"] or default_cwd)
@@ -491,6 +499,7 @@ class ContextBayConsoleService:
                 cwd=cwd,
                 env=context.get("env_overrides"),
                 scan_user_homes=scan_user_homes,
+                codex_subscription_home=context.get("codex_subscription_home"),
             )
         except ValueError as e:
             return {"error": str(e), "ok": False}

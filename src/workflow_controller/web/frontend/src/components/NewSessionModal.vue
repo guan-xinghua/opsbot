@@ -163,8 +163,9 @@ async function startWorkflowRun(yamlPath: string, vars: Record<string, string>) 
   const reviewerProviderIndex = sessionFormRef.value?.getSelectedProviderIndex('reviewer')
 
   const params: Record<string, unknown> = { variables: JSON.stringify(vars) }
-  if (f.runtime) params.runtime = f.runtime
-  const cliWrapper = effectiveCliWrapper(f.runtime, f.cliWrapper)
+  const subscription = sessionFormRef.value?.selectedSubscription
+  if (subscription || f.runtime) params.runtime = subscription ? 'codex_cli' : f.runtime
+  const cliWrapper = subscription ? '' : effectiveCliWrapper(f.runtime, f.cliWrapper)
   if (cliWrapper !== undefined) params.cli_wrapper = cliWrapper
   if (sessionModelName) params.model = sessionModelName
   if (providerIndex !== undefined && providerIndex !== null) params.provider_index = providerIndex
@@ -213,11 +214,11 @@ async function doStart() {
         router.push(`/run/${runId}`)
       }
     } else {
-      // 普通 session
+      const subscription = sessionFormRef.value?.selectedSubscription
       const result = await start(
         projectDir.value,
         f.prompt || undefined,
-        f.runtime || undefined,
+        subscription ? 'codex_cli' : f.runtime || undefined,
         {
           model: sessionModelName,
           reviewer_model: f.reviewerEnabled ? reviewerModelName : undefined,
@@ -231,7 +232,7 @@ async function doStart() {
           reviewer_task_goal: f.reviewerEnabled ? (f.reviewerTaskGoal || undefined) : undefined,
           provider_index: providerIndex,
           reviewer_provider_index: f.reviewerEnabled ? reviewerProviderIndex : undefined,
-          cli_wrapper: effectiveCliWrapper(f.runtime, f.cliWrapper),
+          cli_wrapper: subscription ? '' : effectiveCliWrapper(f.runtime, f.cliWrapper),
         },
       )
       if (result?.error) { toast.error(result.error); return }

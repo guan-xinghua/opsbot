@@ -7,10 +7,12 @@ import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -36,6 +38,7 @@ from workflow_controller.plugins.crowdmemory.plugin import (
     CrowdMemoryPlugin,
     hook_config_line,
     node_tags,
+    parse_notes_by_tag,
 )
 from workflow_controller.plugins.crowdmemory.router import build_router
 from workflow_controller.plugins.crowdmemory.summary import SummaryClient
@@ -67,7 +70,6 @@ from tests.crowdmemory.conftest import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from tests.crowdmemory.conftest import FakeRuntime
 
@@ -1320,6 +1322,81 @@ async def test_a_verifier_gets_the_fixed_note_and_a_session_outside_the_graph_ge
     assert await plugin.after_tool(call) == {}
     await unload(plugin)
     assert runtime.requests == []
+
+
+async def test_a_node_reads_the_fixed_note_listed_for_its_tag_and_other_nodes_the_common_one(
+    runtime: FakeRuntime, tmp_path: Path
+) -> None:
+    # the way to run a suite belongs to the nodes that run suites; a node with no entry keeps the common note
+    runs = tmp_path / "runs.md"
+    runs.write_text("RUN SUITES IN THE BACKGROUND", encoding="utf-8")
+    plugin, _ = wire_plugin(
+        runtime,
+        _node_executor("graph:kernel-impl:branch-2-run-100pct"),
+        node_start_notes_file=_notes_file(tmp_path),
+        node_start_notes_by_tag={
+            "run-100pct": str(runs),
+            "blackbox-gen": str(tmp_path / "missing.md"),
+        },
+    )
+    answer = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    assert answer == {
+        "inject": {"text": fixed_note("RUN SUITES IN THE BACKGROUND"), "record_refs": []}
+    }
+    await unload(plugin)
+
+    plugin, _ = wire_plugin(
+        runtime,
+        _node_executor("graph:write-design-kernel"),
+        node_start_notes_file=_notes_file(tmp_path),
+        node_start_notes_by_tag={"run-100pct": str(runs)},
+    )
+    answer = await plugin.after_tool(_hook_success("call_1", tool="bash", args={"command": "ls"}))
+    assert answer == {"inject": {"text": fixed_note(FIXED_TEXT), "record_refs": []}}
+    await unload(plugin)
+
+
+async def test_the_fixed_note_of_a_tag_is_inserted_with_no_memory_service(
+    tmp_path: Path,
+) -> None:
+    # a fixed note is a fact of the machine: it needs no Runtime, so a console can give it with no endpoint at all
+    runs = tmp_path / "runs.md"
+    runs.write_text("RUN SUITES IN THE BACKGROUND", encoding="utf-8")
+    plugin, _ = wire_plugin(
+        SimpleNamespace(endpoint="", requests=[]),
+        _node_executor("graph:blackbox-run-l1-100pct"),
+        node_start_notes_by_tag={"blackbox-run-l1-100pct": str(runs)},
+    )
+
+    call = _hook_success("call_1", tool="bash", args={"command": "ls"})
+    answer = await plugin.after_tool(call)
+    # and once per node, as with a Runtime
+    assert await plugin.after_tool({**call, "call_id": "call_2"}) == {}
+
+    assert answer == {
+        "inject": {"text": fixed_note("RUN SUITES IN THE BACKGROUND"), "record_refs": []}
+    }
+    assert plugin.totals["node_start_notes_injected"] == 1
+    await unload(plugin)
+
+
+async def test_the_notes_by_tag_setting_takes_a_mapping_or_its_text_and_leaves_the_rest_out() -> (
+    None
+):
+    # the settings form holds a mapping; a YAML or JSON text means the same
+    expected = {
+        "run-100pct": Path("/notes/runs.md").resolve(),
+        "geir-run-100pct": Path("/notes/geir.md").resolve(),
+    }
+    mapping = {"run-100pct": "/notes/runs.md", "geir-run-100pct": "/notes/geir.md"}
+    assert parse_notes_by_tag(mapping) == expected
+    assert parse_notes_by_tag(yaml.safe_dump(mapping)) == expected
+    assert parse_notes_by_tag(json.dumps(mapping)) == expected
+    assert parse_notes_by_tag({}) == {}
+    assert parse_notes_by_tag("") == {}
+    assert parse_notes_by_tag({"run-100pct": "", " ": "/notes/runs.md", 3: None}) == {}
+    assert parse_notes_by_tag("a mapping: [that: is broken") == {}
+    assert parse_notes_by_tag(["run-100pct"]) == {}
 
 
 async def test_a_fixed_note_that_cannot_be_read_is_complained_about_once_and_nothing_is_inserted(

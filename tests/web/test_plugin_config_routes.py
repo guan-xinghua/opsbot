@@ -208,6 +208,12 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
             "把文件里的文字固定插入一次，不经过记忆服务、不会被试验扣留、不占卡片名额。"
             "用来放这台机器上的固定信息，例如工作流点名的技能在哪些目录。留空则不插入；inject 为 false 时也不插入。"
         ),
+        "node_start_notes_by_tag": (
+            "按节点给的固定提示：写成“节点标签: 文件路径”，YAML 或 JSON。节点的标签是子图名和去掉分支号的节点名"
+            "（kernel-impl:branch-1-run-20pct 的标签是 kernel-impl 和 run-20pct）。节点的标签在这里出现时，"
+            "读对应的文件，代替上面的 node_start_notes_file；没出现的节点仍读 node_start_notes_file。"
+            "适合把一类节点的做法只发给这类节点。"
+        ),
         "dimension_sources": (
             "任务维度：从运行目录（graph 运行的工作目录）的文件里读出这次任务的维度值（哪个算子、哪些范式、"
             "哪代 NPU），在会话开始时报给记忆服务；写了适用范围的卡只在维度值对得上时才推。填 YAML，每项"

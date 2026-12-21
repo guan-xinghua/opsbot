@@ -755,6 +755,22 @@ def test_a_recall_of_a_card_without_a_signature_of_its_own_is_not_said_to_help(w
     ]
 
 
+def test_a_recall_after_a_failure_whose_record_is_not_there_yet_is_told_and_breaks_nothing(world) -> None:
+    """失败后下发的回执到了，坑的记录却还没到（或这个会话里读不到）：时间线照常给出这次召回，页面不报错。"""
+    console, store, disk = world
+    disk.activate("r1")
+    disk.card("r1", CARD_TTK_DEVICE, "card", signatures=[SIG])
+    console.session("e1", "kernel-bringup")
+    store.session("e1")
+    store.expose(
+        "e1", "rr_" + CARD_TTK_DEVICE, "pushed", "2026-12-15T08:10:01Z", trigger="after_failure"
+    )
+    view = disk.read(console, store)
+    assert [
+        (event["benefit"], event["recovered_in"], event["command"]) for event in events_of(view, "recall")
+    ] == [("neutral", None, None)]
+
+
 def test_a_delivered_card_whose_pit_showed_is_not_said_to_have_kept_it_away(world) -> None:
     console, store, disk = world
     disk.activate("r1")

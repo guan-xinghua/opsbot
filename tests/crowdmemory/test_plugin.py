@@ -985,6 +985,23 @@ async def test_a_failure_the_hook_reports_is_forwarded_at_once_and_answered_with
     ) == (1, 1, 0)
 
 
+async def test_cards_that_matched_and_were_held_back_are_not_counted_as_a_miss(runtime: FakeRuntime) -> None:
+    """The Runtime's ``recall`` block tells a withheld match from no match; the two are counted apart (Q8)."""
+    runtime.answer(
+        "step.before", (200, {"ok": True, "result": {"recall": {"outcome": "withheld", "trigger": "after_failure", "pushed": 0, "withheld": 1}}})
+    )
+    executor = Worker("exec", role="executor", native="ses_root")
+    plugin, _ = wire_plugin(runtime, executor)
+
+    assert await plugin.after_tool(dict(HOOK_CALL)) == {}
+    assert (
+        plugin.totals["recall_asked"],
+        plugin.totals["recall_hit"],
+        plugin.totals["recall_withheld"],
+        plugin.totals["recall_miss"],
+    ) == (1, 0, 1, 0)
+
+
 async def test_the_kernels_own_event_of_a_call_the_hook_reported_is_not_reported_again(
     runtime: FakeRuntime,
 ) -> None:

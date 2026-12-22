@@ -907,7 +907,7 @@ class CrowdMemoryPlugin(Plugin):
                 "crowdmemory: recall for %s after iteration %d (%s)",
                 event.session_id[:12],
                 iteration,
-                ", ".join(refs) or "no record",
+                self._card_labels(inject),
             )
             # The loop renders feedback through a Jinja template that HTML-escapes it (autoescape is on for a
             # string template), which would rewrite every ``&&``, ``2>&1`` and quote in a card's commands.
@@ -1214,7 +1214,7 @@ class CrowdMemoryPlugin(Plugin):
         step = state.next_step()
         self.totals["node_start_asked"] += 1
         state.counts["node_start_asked"] += 1
-        inject = await self._recall_before_step(
+        inject, _recall = await self._recall_before_step(
             state, session, step, query_text=" ".join(f"`{tag}`" for tag in tags)
         )
         if inject is None:
@@ -1234,7 +1234,7 @@ class CrowdMemoryPlugin(Plugin):
         logger.info(
             "crowdmemory: node-start recall for %s (%s)%s%s",
             session.id[:12],
-            ", ".join(refs) or "no record",
+            self._card_labels(inject),
             " [verifier]" if state.reviewer else "",
             " + fixed note" if note is not None else "",
         )
@@ -1282,7 +1282,7 @@ class CrowdMemoryPlugin(Plugin):
             "crowdmemory: step recall for %s at step %d (%s)",
             session.id[:12],
             step,
-            ", ".join(refs) or "no record",
+            self._card_labels(inject),
         )
         return {"inject": {"text": step_recall(str(inject["text"])), "record_refs": refs}}
 
@@ -1501,19 +1501,31 @@ class CrowdMemoryPlugin(Plugin):
 
     # ---- sequencing ----
 
+    @staticmethod
+    def _card_labels(inject: dict[str, Any]) -> str:
+        """``<ref> <title>`` for every injected card, for the log line that says which cards went in."""
+        hits = inject.get("hits") if isinstance(inject.get("hits"), list) else []
+        labels = [f"{str(hit.get('record_ref') or '?')[:20]} {str(hit.get('title') or '')[:60]}" for hit in hits
+                  if isinstance(hit, dict)]
+        return "; ".join(labels) or "no record"
+
     async def _recall_before_step(
         self, state: RecallSession, session: Any, step: int, *, query_text: str | None = None
     ) -> dict[str, Any] | None:
-        """Ask the Runtime for what matches now; None when it pushes nothing. With ``query_text`` the Runtime matches
-        the node's tags instead of the failure that is waiting."""
+        """Ask the Runtime for what matches now: the injection (None when it pushes nothing) and the Runtime's
+        account of that push (``outcome``, ``pushed``, ``withheld``; empty when the Runtime does not send one).
+        With ``query_text`` the Runtime matches the node's tags instead of the failure that is waiting."""
         payload: dict[str, Any] = {"step": step}
         if query_text is not None:
             payload["query_text"] = query_text
         reply = await self._event(state, session, "step.before", payload, f"step:{step}")
         inject = reply.result.get("inject") if reply is not None and reply.ok else None
         if not isinstance(inject, dict) or not str(inject.get("text") or "").strip():
-            return None
-        return inject
+            inject = None
+        # the Runtime's own account of the push: cards that matched and were held back are not a miss
+        recall = reply.result.get("recall") if reply is not None and reply.ok else None
+        recall = recall if isinstance(recall, dict) else {}
+        return inject, recall
 
     async def _settle(self, state: RecallSession, session: Any) -> bool:
         """Hand the Runtime what it has not seen yet; False when it was not reached."""
@@ -1579,12 +1591,16 @@ class CrowdMemoryPlugin(Plugin):
     async def _ask_for_card(
         self, state: RecallSession, session: Any, step: int, failure: str
     ) -> dict[str, Any] | None:
-        """Ask the Runtime for what matches a failure; None when it pushes nothing (asked / hit / missed counted)."""
+        """Ask the Runtime for what matches a failure; None when it pushes nothing.
+
+        Counted as ``recall_hit`` (a card was injected), ``recall_withheld`` (cards matched and every one was held
+        back for the trial's control group) or ``recall_miss`` (nothing matched)."""
         self.totals["recall_asked"] += 1
         state.counts["recall_asked"] += 1
         state.remember_asked(failure)
-        inject = await self._recall_before_step(state, session, step)
-        verdict = "recall_hit" if inject is not None else "recall_miss"
+        inject, recall = await self._recall_before_step(state, session, step)
+        held = int(recall.get("withheld") or 0)
+        verdict = "recall_hit" if inject is not None else "recall_withheld" if held else "recall_miss"
         self.totals[verdict] += 1
         state.counts[verdict] += 1
         return inject

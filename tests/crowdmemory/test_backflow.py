@@ -755,7 +755,9 @@ def test_a_recall_of_a_card_without_a_signature_of_its_own_is_not_said_to_help(w
     ]
 
 
-def test_a_recall_after_a_failure_whose_record_is_not_there_yet_is_told_and_breaks_nothing(world) -> None:
+def test_a_recall_after_a_failure_whose_record_is_not_there_yet_is_told_and_breaks_nothing(
+    world,
+) -> None:
     """失败后下发的回执到了，坑的记录却还没到（或这个会话里读不到）：时间线照常给出这次召回，页面不报错。"""
     console, store, disk = world
     disk.activate("r1")
@@ -767,7 +769,8 @@ def test_a_recall_after_a_failure_whose_record_is_not_there_yet_is_told_and_brea
     )
     view = disk.read(console, store)
     assert [
-        (event["benefit"], event["recovered_in"], event["command"]) for event in events_of(view, "recall")
+        (event["benefit"], event["recovered_in"], event["command"])
+        for event in events_of(view, "recall")
     ] == [("neutral", None, None)]
 
 

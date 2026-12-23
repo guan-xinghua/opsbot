@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import datetime
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +75,26 @@ def prepare(ctx: click.Context) -> None:
         click.echo(f"{lane_spec.lane}：控制台{'已就绪' if ready else '没有就绪'}")
 
 
+@exam.command("snapshot")
+@click.pass_context
+def snapshot(ctx: click.Context) -> None:
+    """把来源目录拍成一张新的起始状态快照；之后的运行都从这张快照出发。"""
+    spec = _spec(ctx)
+    state = build_starting_state(spec.starting_state)
+    previous = state.version if state.has_snapshot else None
+    taken = state.take()
+    size = taken.byte_size / 1024 / 1024
+    click.echo(
+        f"已拍快照：起始状态版本 {taken.version}，{taken.file_count} 个文件，约 {size:.1f} MB"
+    )
+    if previous == taken.version:
+        click.echo("内容和上一张相同，节点表里已有的行还能用")
+    elif previous is None:
+        click.echo("这是第一张快照")
+    else:
+        click.echo(f"内容和上一张（{previous}）不同：节点表里用旧起始状态的行不再用来出结论")
+
+
 @exam.command("launch")
 @click.option(
     "--condition",
@@ -107,13 +126,16 @@ def launch(
             raise click.UsageError("带考卡的运行需要 --card-file 和 --card-name")
         card = Card(card_name, card_file.read_text(encoding="utf-8"))
     ledger = Ledger(spec.ledger)
-    launcher = ExamLauncher(spec, build_starting_state(spec.starting_state))
+    state = build_starting_state(spec.starting_state)
+    if not state.has_snapshot:
+        raise click.UsageError("起始状态还没有快照：先运行 workflow-controller-exam snapshot")
+    launcher = ExamLauncher(spec, state)
     for condition in chosen:
         taken = ledger.taken_numbers(spec.lanes[condition].lane)
         for _ in range(runs):
             result = launcher.launch(condition, card, taken)
             taken.add(result.number)
-            ledger.upsert([_launched_row(spec, result)])
+            ledger.upsert([_launched_row(spec, state.version, result)])
             click.echo(
                 f"{result.condition.label} 第 {result.number} 次：运行 {result.run_id or '（控制台没有返回编号）'}，"
                 f"目录 {result.work_dir}"
@@ -123,8 +145,13 @@ def launch(
 @exam.command("status")
 @click.pass_context
 def status(ctx: click.Context) -> None:
-    """看三条线上的运行各自跑到哪了。"""
+    """看三条线上的运行各自跑到哪了，以及现在用的是哪一版起始状态。"""
     spec = _spec(ctx)
+    state = build_starting_state(spec.starting_state)
+    if state.has_snapshot:
+        click.echo(f"起始状态：{state.version}")
+    else:
+        click.echo("起始状态：还没有快照")
     for lane_spec in spec.lanes.values():
         try:
             runs = LaneConsole(spec, lane_spec).list_runs()
@@ -146,9 +173,11 @@ def record(ctx: click.Context) -> None:
     spec = _spec(ctx)
     ledger = Ledger(spec.ledger)
     known = {run.run_id: run for run in ledger.load()}
+    state = build_starting_state(spec.starting_state)
+    state_version = state.version if state.has_snapshot else ""
     found: list[ExamRun] = []
     for lane_spec in spec.lanes.values():
-        found += RunReader(spec, lane_spec).read(known)
+        found += RunReader(spec, lane_spec, state_version).read(known)
     added, updated = ledger.upsert(found)
     click.echo(f"新记 {len(added)} 次，更新 {len(updated)} 次，表里共 {len(ledger.load())} 次")
     click.echo(to_markdown(spec.node, ledger.load(), spec.display_utc_offset_hours), nl=False)
@@ -171,8 +200,6 @@ def prune(ctx: click.Context, yes: bool) -> None:
         click.echo("这只是清单；确认后加 --yes 才删除")
         return
     for target in targets:
-        # 复制来的有些子目录没有写权限，先放开再删
-        subprocess.run(["chmod", "-R", "u+w", str(target)], check=False, capture_output=True)
         shutil.rmtree(target)
 
 
@@ -210,7 +237,8 @@ def verdict(
 ) -> None:
     """按六条标准给一张卡出结论；只用和现在的起始状态、模型一致的行。"""
     spec = _spec(ctx)
-    runs = current_runs(Ledger(spec.ledger).load(), spec.state_version, spec.run.model)
+    state = build_starting_state(spec.starting_state)
+    runs = current_runs(Ledger(spec.ledger).load(), state.version, spec.run.model)
     result = judge(
         runs,
         card,
@@ -224,14 +252,14 @@ def verdict(
         out.write_text(text, encoding="utf-8")
 
 
-def _launched_row(spec: ExamSpec, launch: Launch) -> ExamRun:
-    """发起时先在节点表里记下的那一行：这次运行是什么情况、用的哪张卡。"""
+def _launched_row(spec: ExamSpec, state_version: str, launch: Launch) -> ExamRun:
+    """发起时先在节点表里记下的那一行：这次运行是什么情况、用的哪张卡、从哪一版起始状态出发。"""
     return ExamRun(
         run_id=launch.run_id,
         lane=launch.lane,
         condition=launch.condition,
         card=launch.card,
-        state_version=spec.state_version,
+        state_version=state_version,
         model=spec.run.model,
         started_at=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
         finished_at=None,

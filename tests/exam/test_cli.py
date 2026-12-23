@@ -41,7 +41,8 @@ CARD_NAME = "不要扫整个运行目录"
 class FakeState:
     """假的起始状态：只把目录建出来。"""
 
-    version = "copy:fake"
+    has_snapshot = True
+    version = "snapshot:fake"
 
     def prepare(self, target) -> None:
         target.mkdir(parents=True)
@@ -85,7 +86,7 @@ def test_launch_starts_each_condition_with_its_own_card_and_a_fresh_state(
         (Condition.CARD, CARD_NAME, "run2", "launched"),
         (Condition.IRRELEVANT_CARD, "无关卡:irrelevant", "run3", "launched"),
     ]
-    assert {run.state_version for run in rows} == {spec.state_version}
+    assert {run.state_version for run in rows} == {FakeState.version}
     assert {run.model for run in rows} == {"model-a"}
     for body, condition in zip(console, list(Condition), strict=True):
         work = body["work_dir"]
@@ -168,7 +169,7 @@ def test_verdict_needs_the_runs_and_the_manual_checks(spec_file, console, tmp_pa
     before = CliRunner().invoke(cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT])
     assert "运行次数不够" in before.output
 
-    state_version = load_spec(spec_file).state_version
+    state_version = FakeState.version
     Ledger(spec_file.parent / "ledger/gen-golden.jsonl").upsert(
         [replace(run, state_version=state_version) for run in full_table()]
     )

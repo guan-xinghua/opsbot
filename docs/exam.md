@@ -40,7 +40,7 @@
 |---|---|
 | 考场定义、固定提示的拼法、插件配置、单节点工作流、发起运行、读记录、节点表、六条标准、命令行 | 本仓库 `src/workflow_controller/exam/` |
 | 建考场线（控制台设置、模型供应商设置）、控制台进程的启停、算子环境 | 运行环境里的脚本。考场命令通过考场定义里 `console` 一栏给的命令去调用它们 |
-| 起始状态 | 现在是从一个跑完的运行目录复制；以后改成快照，只需要换 `starting_state` 的实现 |
+| 起始状态 | 本仓库 `starting_state.py`：把来源目录拍成快照（存的方式用内核的快照引擎），每次运行从快照里取出一份 |
 
 考场线必须先由运行环境建好（线目录下要有 `settings/plugins/crowdmemory/config.yaml`），考场命令才会往里面写提示。
 
@@ -64,8 +64,9 @@ pits:
   - name: 扫整个运行目录
     pattern: "UnicodeDecodeError: 'utf-8' codec can't decode byte"
 starting_state:
-  source: /srv/lanes/exp-e/runs/op-develop-erf-exp-e_1
-  exclude: [.opencode, .workflow, __pycache__, /golden.py]
+  source: /srv/lanes/exp-e/runs/op-develop-erf-exp-e_1   # 从哪里拍
+  snapshot_dir: /srv/exam-snapshots/gen-golden             # 快照放在哪里
+  exclude: [.opencode, .workflow, __pycache__, /golden.py]  # 不拍的部分
 run:
   model: vendor/model
   params: { runtime: opencode, max_iterations: 3 }
@@ -80,12 +81,16 @@ console:
 ```
 
 - `pits` 里的正则同时搜工具输出和验证会话的最后一段话。
-- 起始状态的来源目录就是起始状态的版本。来源或模型换了，节点表里旧的行不再用来出结论。
+- 起始状态是一份快照。`snapshot` 把 `source` 拍进 `snapshot_dir`，之后的运行都从最新的一张快照出发；没有拍过快照不能发起运行。
+- `exclude` 的写法和 rsync 的 `--exclude` 一样：开头的 `/` 表示只在最外层排除。`.git` 一律不进快照。
+- 起始状态的版本是最新一张快照里文件内容的指纹。再拍一张而内容没变，版本不变，节点表里已有的行还能用；内容变了（或者模型换了），节点表里旧的行不再用来出结论。
+- 快照里只有文件：空目录不进快照，文件的修改时间是取出的时间，权限只保留“能不能执行”。
 - `console` 里的命令属于运行环境，`{lanes_root}`、`{lane}` 会被替换成实际值。
 
 ## 命令
 
 ```bash
+workflow-controller-exam --spec gen-golden.yaml snapshot
 workflow-controller-exam --spec gen-golden.yaml prepare
 workflow-controller-exam --spec gen-golden.yaml launch \
   --card-file 卡.md --card-name 不要扫整个运行目录
@@ -99,9 +104,10 @@ workflow-controller-exam --spec gen-golden.yaml prune --yes
 
 | 命令 | 做什么 |
 |---|---|
+| `snapshot` | 把来源目录拍成一张新的起始状态快照，并说明和上一张相比内容变没变 |
 | `prepare` | 写出单节点工作流，启动三条线的控制台 |
-| `launch` | 每种情况各发起几次。每次先备一份新的起始状态，再在节点表里记下这次运行是什么情况、用的哪张卡。`--condition` 可以只选其中几种 |
-| `status` | 看三条线上的运行各自跑到哪了 |
+| `launch` | 每种情况各发起几次。每次从快照里取出一份新的起始状态，再在节点表里记下这次运行是什么情况、用的哪张卡、从哪一版起始状态出发。`--condition` 可以只选其中几种 |
+| `status` | 看现在用的是哪一版起始状态，三条线上的运行各自跑到哪了 |
 | `record` | 从控制台记录和会话记录里读出每次运行的轮数、工具调用次数、坑出现的次数和验证结论，记进节点表并打印 |
 | `verdict` | 按六条标准出结论。人工核对的三个条目用参数告诉它；不带参数的条目记为未判定 |
 | `prune` | 删除已经跑完并记进节点表的运行的起始状态。不带 `--yes` 只列清单 |
@@ -126,7 +132,7 @@ workflow-controller-exam --spec gen-golden.yaml prune --yes
 |---|---|
 | `model.py` | 三种情况，节点表里的一行 |
 | `spec.py` | 考场定义 |
-| `starting_state.py` | 起始状态的接口和“从运行目录复制”的实现 |
+| `starting_state.py` | 起始状态的接口和“拍成快照、从快照取出”的实现 |
 | `lanes.py` | 一条考场线：固定提示、插件配置、助手配置、运行目录 |
 | `console.py` | 和控制台打交道：启停脚本、健康检查、列出和发起运行 |
 | `launcher.py` | 发起一次运行 |

@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""考场线：提示怎么拼、插件配置怎么指、工作流怎么抄、起始状态怎么备。"""
+"""考场线：提示怎么拼、插件配置怎么指、工作流怎么抄。"""
 
 import json
-import subprocess
 
 import pytest
 import yaml
@@ -30,8 +29,7 @@ from workflow_controller.exam.lanes import (
     write_single_node_workflow,
 )
 from workflow_controller.exam.model import Condition
-from workflow_controller.exam.spec import StartingStateSpec, load_spec
-from workflow_controller.exam.starting_state import CopyFromRunState
+from workflow_controller.exam.spec import load_spec
 
 
 def test_note_without_card_is_the_common_note_and_with_card_appends_the_card() -> None:
@@ -126,45 +124,3 @@ def test_hook_config_sends_the_agent_to_this_lane_and_keeps_provider_options(
     assert config["provider"] == {
         "vendor": {"models": {"model-a": {"options": {"thinking": "off"}}}}
     }
-
-
-def test_starting_state_is_copied_without_the_excluded_parts(tmp_path) -> None:
-    source = tmp_path / "run-1"
-    (source / "op/tests").mkdir(parents=True)
-    (source / ".opencode").mkdir()
-    (source / "golden.py").write_text("x = 1\n")
-    (source / ".opencode/state.json").write_text("{}")
-    (source / "op/tests/test_x.py").write_text("assert 1\n")
-    state = CopyFromRunState(StartingStateSpec(source, (".opencode", "/golden.py")))
-
-    state.prepare(tmp_path / "work")
-
-    assert (tmp_path / "work/op/tests/test_x.py").read_text() == "assert 1\n"
-    assert sorted(path.name for path in (tmp_path / "work").iterdir()) == ["op"]
-    assert state.version == f"copy:{source}"
-    with pytest.raises(FileExistsError):
-        state.prepare(tmp_path / "work")
-
-
-def test_starting_state_is_copied_at_low_priority(tmp_path, monkeypatch) -> None:
-    commands = []
-    monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: commands.append(command))
-    (tmp_path / "run-1").mkdir()
-
-    CopyFromRunState(StartingStateSpec(tmp_path / "run-1", (".opencode",))).prepare(
-        tmp_path / "work"
-    )
-
-    assert commands == [
-        [
-            "nice",
-            "-n",
-            "19",
-            "rsync",
-            "-a",
-            "--exclude",
-            ".opencode",
-            f"{tmp_path}/run-1/",
-            f"{tmp_path}/work/",
-        ]
-    ]

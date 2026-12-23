@@ -44,9 +44,12 @@ class PitSpec:
 
 @dataclass(frozen=True)
 class StartingStateSpec:
-    """起始状态怎么来。现在只有一种：从一个已经跑完的运行目录复制，去掉其中一些东西。"""
+    """起始状态怎么来：把 ``source`` 目录拍成快照，放在 ``snapshot_dir``；每次运行从最新的
+    一张快照里取出来。``exclude`` 列出不拍的部分，写法和 rsync 的 ``--exclude`` 一样
+    （开头的 ``/`` 表示只在最外层排除）。"""
 
     source: Path
+    snapshot_dir: Path
     exclude: tuple[str, ...] = ()
 
 
@@ -90,11 +93,6 @@ class ExamSpec:
     console: ConsoleCommands
     display_utc_offset_hours: int = 8
     tmp_dir: Path | None = None
-
-    @property
-    def state_version(self) -> str:
-        """起始状态的版本：来源换了，节点表就要重做。"""
-        return f"copy:{self.starting_state.source}"
 
     @property
     def workflow_path(self) -> Path:
@@ -146,7 +144,9 @@ def load_spec(path: Path) -> ExamSpec:
             PitSpec(str(item["name"]), str(item["pattern"])) for item in raw.get("pits", ())
         ),
         starting_state=StartingStateSpec(
-            local(state_raw["source"]), tuple(state_raw.get("exclude", ()))
+            local(state_raw["source"]),
+            local(state_raw["snapshot_dir"]),
+            tuple(state_raw.get("exclude", ())),
         ),
         run=RunSpec(
             model=str(run_raw["model"]),

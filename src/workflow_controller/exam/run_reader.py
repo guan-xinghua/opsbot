@@ -64,10 +64,12 @@ def _parts(connection: sqlite3.Connection, session: str) -> list[dict[str, Any]]
 class RunReader:
     """读一条考场线上控制台已经记下的运行。"""
 
-    def __init__(self, spec: ExamSpec, lane_spec: LaneSpec) -> None:
+    def __init__(self, spec: ExamSpec, lane_spec: LaneSpec, state_version: str) -> None:
+        """``state_version`` 是现在的起始状态版本：节点表里没有的运行（不是用考场命令发起的）按它记。"""
         self._spec = spec
         self._lane = lane_spec
         self._home = spec.lanes_root / lane_spec.lane
+        self._state_version = state_version
 
     def read(self, known: dict[str, ExamRun] | None = None) -> list[ExamRun]:
         """读出这条线上的每一次运行。``known`` 是节点表里已有的行（按运行编号），用来认出每次运行是什么情况、用的哪张卡。"""
@@ -158,7 +160,7 @@ class RunReader:
             lane=self._lane.lane,
             condition=condition,
             card=card,
-            state_version=identity.state_version if identity else self._spec.state_version,
+            state_version=identity.state_version if identity else self._state_version,
             model=identity.model if identity else _model(params),
             started_at=created or "",
             finished_at=finished,

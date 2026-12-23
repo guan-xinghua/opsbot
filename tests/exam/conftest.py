@@ -126,7 +126,11 @@ def spec_file(tmp_path):
                     )
                 },
                 "pits": [{"name": PIT, "pattern": "UnicodeDecodeError: 'utf-8' codec"}],
-                "starting_state": {"source": "source/run-1", "exclude": [".opencode"]},
+                "starting_state": {
+                    "source": "source/run-1",
+                    "snapshot_dir": "snapshots/gen-golden",
+                    "exclude": [".opencode"],
+                },
                 "run": {
                     "model": "model-a",
                     "params": {"runtime": "opencode", "max_iterations": 3},

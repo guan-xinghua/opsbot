@@ -47,7 +47,7 @@ def test_one_run_becomes_one_row_with_rounds_calls_pits_and_verdicts(spec_file) 
     )
     spec = load_spec(spec_file)
 
-    rows = RunReader(spec, spec.lanes[Condition.NO_CARD]).read()
+    rows = RunReader(spec, spec.lanes[Condition.NO_CARD], "snapshot:current").read()
 
     assert len(rows) == 1
     run = rows[0]
@@ -59,7 +59,7 @@ def test_one_run_becomes_one_row_with_rounds_calls_pits_and_verdicts(spec_file) 
     )
     assert (run.passed, run.verdicts, run.pit_counts) == (True, ("FAIL",), {PIT: 2})
     assert (run.executor_tool_calls, run.verifier_tool_calls, run.model) == (2, 1, "model-a")
-    assert (run.state_version, run.work_dir) == (spec.state_version, "/w/exam-gen-golden-exam-a_1")
+    assert (run.state_version, run.work_dir) == ("snapshot:current", "/w/exam-gen-golden-exam-a_1")
 
 
 def test_verifier_without_pass_fail_line_is_recorded_as_such(spec_file) -> None:
@@ -70,7 +70,7 @@ def test_verifier_without_pass_fail_line_is_recorded_as_such(spec_file) -> None:
     )
     spec = load_spec(spec_file)
 
-    run = RunReader(spec, spec.lanes[Condition.CARD]).read()[0]
+    run = RunReader(spec, spec.lanes[Condition.CARD], "snapshot:current").read()[0]
 
     assert (run.condition, run.card, run.verdicts) == (Condition.CARD, CARD, ("没有结论行",))
 
@@ -82,7 +82,7 @@ def test_the_ledger_says_what_a_run_is_when_its_label_does_not(spec_file) -> Non
     spec = load_spec(spec_file)
     known = {"r9": make_run(Condition.IRRELEVANT_CARD, 9, card=IRRELEVANT)}
 
-    rows = RunReader(spec, spec.lanes[Condition.IRRELEVANT_CARD]).read(known)
+    rows = RunReader(spec, spec.lanes[Condition.IRRELEVANT_CARD], "snapshot:current").read(known)
 
     assert [(run.condition, run.card) for run in rows] == [(Condition.IRRELEVANT_CARD, IRRELEVANT)]
 
@@ -91,11 +91,11 @@ def test_runs_that_nobody_can_identify_are_left_out_and_scratch_is_removed(spec_
     write_databases(spec_file.parent / "lanes/exam-b", [{"run_id": "r2", "label": "别的实验"}], {})
     spec = load_spec(spec_file)
 
-    assert RunReader(spec, spec.lanes[Condition.CARD]).read() == []
+    assert RunReader(spec, spec.lanes[Condition.CARD], "snapshot:current").read() == []
     assert list(spec.scratch_dir.iterdir()) == []
 
 
 def test_a_lane_that_has_never_run_reads_as_empty(spec_file) -> None:
     spec = load_spec(spec_file)
 
-    assert RunReader(spec, spec.lanes[Condition.NO_CARD]).read() == []
+    assert RunReader(spec, spec.lanes[Condition.NO_CARD], "snapshot:current").read() == []

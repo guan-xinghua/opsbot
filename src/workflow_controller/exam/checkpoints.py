@@ -31,9 +31,8 @@ from pathlib import Path
 
 # 检查点表里表示“这一张拍成了”的状态
 OK_STATUS = "ok"
-# 会话的归属写成 ``node=<节点名>``（执行）或 ``node=<节点名>/verify``（验证）
+# 会话的归属写成 ``node=<节点名>``（执行），或 ``node=<节点名>/…``（验证、评判等围绕这个节点的会话）
 CONTEXT_PREFIX = "node="
-VERIFIER_SUFFIX = "/verify"
 # 内核快照插件默认把检查点放在运行目录的这个位置（插件配置里的 snapshot_dir）
 DEFAULT_SNAPSHOT_DIR = ".workflow-controller/snapshots"
 
@@ -151,9 +150,20 @@ def _copied(events_db: Path) -> Path:
 
 
 def node_starts(checkpoints: list[Checkpoint]) -> list[NodeStart]:
-    """每个节点开始前的那张检查点：在它的执行会话开始之前记下的、最近的一张拍成的检查点。"""
+    """每个节点第一次开始前的那张检查点：在它的执行会话第一次开始之前记下的、最近的一张拍成的检查点。
+
+    一个节点的执行会话可能有几个（头一轮没通过时会再来一轮），只看最早的那一个。
+    """
+    first: dict[str, Checkpoint] = {}
+    for own in checkpoints:
+        if (
+            own.role == "executor"
+            and own.attached_at
+            and (own.node not in first or own.attached_at < first[own.node].attached_at)
+        ):
+            first[own.node] = own
     starts = []
-    for own in (item for item in checkpoints if item.role == "executor" and item.attached_at):
+    for node, own in first.items():
         before = [
             item
             for item in checkpoints
@@ -164,7 +174,7 @@ def node_starts(checkpoints: list[Checkpoint]) -> list[NodeStart]:
         latest = max(before, key=lambda item: item.created_at)
         starts.append(
             NodeStart(
-                own.node,
+                node,
                 latest.checkpoint_id,
                 latest.git_ref,
                 round((own.attached_at - latest.created_at).total_seconds(), 1),
@@ -182,8 +192,7 @@ def _node(context: str) -> str:
     """会话的归属里的节点名。"""
     if not context.startswith(CONTEXT_PREFIX):
         return context
-    name = context[len(CONTEXT_PREFIX) :]
-    return name[: -len(VERIFIER_SUFFIX)] if name.endswith(VERIFIER_SUFFIX) else name
+    return context[len(CONTEXT_PREFIX) :].split("/", 1)[0]
 
 
 def _moment(text: object) -> datetime | None:

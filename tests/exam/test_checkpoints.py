@@ -77,6 +77,25 @@ SESSIONS = [
         "r5",
         "2026-12-23T06:05:00+00:00",
     ),
+    # 评判会话也围着节点 c；节点 c 头一轮没通过，执行会话又来了一轮
+    (
+        "s6",
+        "verifier",
+        "node=c/verdict",
+        "2026-12-23T06:05:05+00:00",
+        "ok",
+        "r6",
+        "2026-12-23T06:05:20+00:00",
+    ),
+    (
+        "s7",
+        "executor",
+        "node=c",
+        "2026-12-23T06:05:25+00:00",
+        "ok",
+        "r7",
+        "2026-12-23T06:07:00+00:00",
+    ),
 ]
 
 
@@ -117,8 +136,10 @@ def test_each_session_leaves_one_checkpoint_and_the_last_one_before_a_node_is_it
         ("b", "executor", True),
         ("b", "verifier", True),
         ("c", "executor", True),
+        ("c", "verifier", True),
+        ("c", "executor", True),
     ]
-    # 节点 a 的验证没拍成，所以节点 b 开始前的文件是 a 的执行结束时那张
+    # 节点 a 的验证没拍成，所以节点 b 开始前的文件是 a 的执行结束时那张；节点 c 只看它第一轮开始的时候
     assert [(item.node, item.git_ref, item.seconds_before) for item in node_starts(found)] == [
         ("b", "r1", 40.0),
         ("c", "r4", 5.0),
@@ -143,7 +164,7 @@ def test_cli_lists_checkpoints_and_prints_the_source_of_one_node(tmp_path) -> No
         cli.exam, ["checkpoints", "--events-db", str(path), "--run-id", "run1"]
     )
     assert listing.exit_code == 0, listing.output
-    assert "检查点 5 个：拍成 4 个，没拍成 1 个" in listing.output
+    assert "检查点 7 个：拍成 6 个，没拍成 1 个" in listing.output
     assert "| b | cp0 | 40.0 秒 | r1 |" in listing.output
 
     source = CliRunner().invoke(

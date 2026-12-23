@@ -194,7 +194,7 @@ def judge(
             f"带这张卡 {len(with_card)} 次运行里踩到 {stepped_in(with_card)} 次",
             with_card,
         ),
-        _manual("4. 代理照卡做", manual.followed_card, wants_yes=True),
+        _manual_over_runs("4. 代理照卡做", manual.followed_card, wants_yes=True, items=with_card),
         _combined(
             "5. 不被无关的卡带偏",
             _auto(
@@ -203,7 +203,12 @@ def judge(
                 irrelevant_detail,
                 irrelevant,
             ),
-            _manual("代理没有照无关的卡去做", manual.followed_irrelevant, wants_yes=False),
+            _manual_over_runs(
+                "代理没有照无关的卡去做",
+                manual.followed_irrelevant,
+                wants_yes=False,
+                items=irrelevant,
+            ),
             _delivered("无关的卡送到了代理手里", irrelevant),
         ),
         _auto(
@@ -227,10 +232,9 @@ def judge(
         if no_card and with_card
         else 1.0
     )
-    evidence = (
-        f"不带卡 {len(no_card)} 次运行里 {stepped} 次踩了这个坑；"
-        f"带这张卡 {len(with_card)} 次运行都没踩坑，只是碰巧的概率约 {luck:.0%}"
-    )
+    evidence = f"不带卡 {len(no_card)} 次运行里 {stepped} 次踩了这个坑"
+    if with_card:
+        evidence += f"；带这张卡 {len(with_card)} 次运行都没踩坑，只是碰巧的概率约 {luck:.0%}"
     if luck > WEAK_EVIDENCE and all(item.status is Status.PASSED for item in criteria):
         evidence += "。证据薄弱：不带卡时踩坑的人本来就少，这次通过可能只是碰巧（仍然可以上线，留到以后打磨）"
     if not enough:
@@ -304,6 +308,15 @@ def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:
     agreed = answer is Answer.YES
     detail = "人工核对：" + ("是" if agreed else "否")
     return Criterion(title, Status.PASSED if agreed is wants_yes else Status.FAILED, detail)
+
+
+def _manual_over_runs(
+    title: str, answer: Answer, *, wants_yes: bool, items: list[ExamRun]
+) -> Criterion:
+    """要人工核对的一条标准：这一组运行不够时，核对过的答案也不算（它核对的是别的运行）。"""
+    if len(items) < NEEDED_RUNS:
+        return Criterion(title, Status.UNDETERMINED, f"这一组只有 {len(items)} 次运行，还没法核对")
+    return _manual(title, answer, wants_yes=wants_yes)
 
 
 def _combined(title: str, *parts: Criterion) -> Criterion:

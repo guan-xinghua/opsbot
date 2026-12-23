@@ -169,3 +169,15 @@ def test_a_recalled_card_still_has_to_reach_the_agent() -> None:
 
     assert verdict.criteria[0].title == "1. 报错写得对，卡也送到了代理手里"
     assert "3 次运行都收到了" in verdict.criteria[0].detail
+
+
+def test_a_manual_check_does_not_count_when_its_runs_are_missing() -> None:
+    """人工核对的是以前在别的起始状态下跑的运行；现在的起始状态下这一组还没有运行，就不能算核对过。"""
+    table = [run for run in full_table() if run.condition is not Condition.CARD]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert verdict.criteria[3].status is Status.UNDETERMINED
+    assert "这一组只有 0 次运行" in verdict.criteria[3].detail
+    assert "碰巧的概率" not in verdict.evidence

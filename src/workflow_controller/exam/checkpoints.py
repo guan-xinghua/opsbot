@@ -26,7 +26,7 @@ import shutil
 import sqlite3
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 # 检查点表里表示“这一张拍成了”的状态
@@ -187,8 +187,10 @@ def _node(context: str) -> str:
 
 
 def _moment(text: object) -> datetime | None:
-    """控制台记下的时刻（ISO 格式）；没有记或者认不出时为 None。"""
+    """控制台记下的时刻。检查点记的是带时区的 ISO 格式，会话的开始时刻记成不带时区的 UTC；
+    没有记或者认不出时为 None。"""
     try:
-        return datetime.fromisoformat(str(text))
+        moment = datetime.fromisoformat(str(text))
     except (TypeError, ValueError):
         return None
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment

@@ -62,6 +62,10 @@ def compose_note(common: str, card: str | None) -> str:
     return f"{common.strip()}\n\n\n{CARD_INTRO}\n\n{card.strip()}\n"
 
 
+class NoteNotRegisteredError(RuntimeError):
+    """这条线的插件配置里没有登记“这个节点读哪个提示文件”。"""
+
+
 class Lane:
     """一条考场线：一个情况对应一条线，线里有自己的控制台和插件配置。"""
 
@@ -112,16 +116,40 @@ class Lane:
         return number
 
     def write_note(self, card: Card | None) -> Path:
-        """写出这条线的固定提示（有卡就接上卡），并登记到这条线的插件配置里。"""
+        """写出这条线的固定提示（有卡就接上卡）。
+
+        插件每次要用提示时才读这个文件，所以发起运行时只换文件里的内容。文件的位置要事先登记好（见
+        ``register_note``），没有登记就发起，代理会收不到提示或者收到别的文件。
+        """
+        _, config = self._read_plugin_config()
+        if config.get("node_start_notes_by_tag", {}).get(self.spec.node) != str(self.note_path):
+            raise NoteNotRegisteredError(
+                f"这条考场线还没有登记 {self.spec.node} 的提示文件（{self.note_path}）："
+                "先运行 prepare，再发起运行"
+            )
         common = self.spec.common_note.read_text(encoding="utf-8")
         text = compose_note(common, card.text if card else None).rstrip("\n") + "\n"
         self.note_path.parent.mkdir(parents=True, exist_ok=True)
         self.note_path.write_text(text, encoding="utf-8")
-        self._wire_plugin_config()
         return self.note_path
 
-    def _wire_plugin_config(self) -> None:
-        """让插件在这个节点开始时读这条线的固定提示；配置里的其他项不动。"""
+    def register_note(self) -> bool:
+        """把“这个节点读这条线的提示文件”登记到这条线的插件配置里；登记变了才写文件，返回有没有改。
+
+        插件只在控制台启动时读这份登记，之后改了配置文件它也不知道。所以登记要在控制台启动前做好，
+        这是 prepare 的事；控制台已经在运行时，登记改了就要重启它。
+        """
+        comments, config = self._read_plugin_config()
+        wanted = {self.spec.node: str(self.note_path)}
+        if config.get("node_start_notes_by_tag") == wanted:
+            return False
+        config["node_start_notes_by_tag"] = wanted
+        body = yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
+        self.plugin_config.write_text("\n".join([*comments, body]), encoding="utf-8")
+        return True
+
+    def _read_plugin_config(self) -> tuple[list[str], dict[str, Any]]:
+        """这条线的插件配置：注释行，和去掉注释以后的设置。"""
         if not self.plugin_config.is_file():
             raise FileNotFoundError(
                 f"这条考场线还没有建好，找不到插件配置：{self.plugin_config}（考场线由运行环境建好，再交给考场）"
@@ -134,9 +162,7 @@ class Lane:
             )
             or {}
         )
-        config["node_start_notes_by_tag"] = {self.spec.node: str(self.note_path)}
-        body = yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
-        self.plugin_config.write_text("\n".join([*comments, body]), encoding="utf-8")
+        return comments, config
 
     def write_hook_config(self, work: Path) -> Path:
         """在运行目录里写下助手的配置：向这条线的控制台报到，以及模型供应商的设置。"""

@@ -23,6 +23,7 @@ from workflow_controller.exam.lanes import (
     CARD_INTRO,
     Card,
     Lane,
+    NoteNotRegisteredError,
     card_for,
     compose_note,
     irrelevant_card,
@@ -69,24 +70,48 @@ def test_exam_workflow_needs_exactly_one_node_with_that_name(spec_file) -> None:
         )
 
 
-def test_lane_note_points_the_plugin_at_the_note_and_leaves_other_settings(spec_file) -> None:
+def test_registering_the_note_keeps_other_settings_and_rewrites_only_when_it_changes(
+    spec_file,
+) -> None:
     spec = load_spec(spec_file)
     lane = Lane(spec, spec.lanes[Condition.CARD])
     lane.plugin_config.write_text(
         "# 这条线的插件配置\nenabled: true\nendpoint: http://x\n", encoding="utf-8"
     )
 
+    assert lane.register_note() is True
+    written = lane.plugin_config.read_text(encoding="utf-8")
+    assert lane.register_note() is False
+    assert lane.plugin_config.read_text(encoding="utf-8") == written
+
+    assert written.startswith("# 这条线的插件配置\n")
+    saved = yaml.safe_load(written)
+    assert saved["enabled"] is True
+    assert saved["endpoint"] == "http://x"
+    assert saved["node_start_notes_by_tag"] == {"gen-golden": str(lane.note_path)}
+
+
+def test_a_note_holds_the_common_text_and_then_the_card(spec_file) -> None:
+    lane = Lane(load_spec(spec_file), load_spec(spec_file).lanes[Condition.CARD])
+    lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+    lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+    lane.register_note()
+
     note = lane.write_note(Card("考卡", "不要扫整个运行目录"))
 
     assert note.name == "gen-golden.md"
     assert note.read_text(encoding="utf-8").startswith("共用的说明")
     assert note.read_text(encoding="utf-8").endswith("不要扫整个运行目录\n")
-    text = lane.plugin_config.read_text(encoding="utf-8")
-    assert text.startswith("# 这条线的插件配置\n")
-    saved = yaml.safe_load(text)
-    assert saved["enabled"] is True
-    assert saved["endpoint"] == "http://x"
-    assert saved["node_start_notes_by_tag"] == {"gen-golden": str(note)}
+
+
+def test_launching_refuses_a_lane_whose_note_was_never_registered(spec_file) -> None:
+    """插件只在控制台启动时读登记；没登记就发起，代理收不到提示。"""
+    spec = load_spec(spec_file)
+    lane = Lane(spec, spec.lanes[Condition.IRRELEVANT_CARD])
+    lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+
+    with pytest.raises(NoteNotRegisteredError, match="先运行 prepare"):
+        lane.write_note(None)
 
 
 def test_lane_refuses_to_write_a_note_before_the_environment_has_built_it(spec_file) -> None:

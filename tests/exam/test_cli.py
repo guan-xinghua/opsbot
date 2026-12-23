@@ -19,6 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
@@ -49,7 +50,7 @@ class FakeState:
 
 
 @pytest.fixture
-def console(monkeypatch) -> list[dict]:
+def console(monkeypatch, spec_file) -> list[dict]:
     """假的控制台：记下每次发起的请求，按顺序返回运行编号。"""
     bodies = []
 
@@ -59,7 +60,154 @@ def console(monkeypatch) -> list[dict]:
 
     monkeypatch.setattr(cli.LaneConsole, "create_run", create)
     monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    spec = load_spec(spec_file)
+    for lane_spec in spec.lanes.values():
+        lane = cli.Lane(spec, lane_spec)
+        lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+        lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+        lane.register_note()
     return bodies
+
+
+@pytest.fixture
+def card_file(tmp_path) -> Path:
+    """一张写在文件里的考卡。"""
+    path = tmp_path / "card.md"
+    path.write_text(CARD, encoding="utf-8")
+    return path
+
+
+def test_launching_only_changes_the_note_and_never_the_registration(
+    spec_file, console, card_file, monkeypatch
+) -> None:
+    """插件只在控制台启动时读登记：发起时改了登记，正在运行的控制台不知道，代理会收到别的提示。"""
+    spec = load_spec(spec_file)
+    lane = cli.Lane(spec, spec.lanes[Condition.CARD])
+    lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+    lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+    lane.register_note()
+    before = lane.plugin_config.read_text(encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli.exam,
+        [
+            "--spec",
+            str(spec_file),
+            "launch",
+            "--condition",
+            "card",
+            "--card-file",
+            str(card_file),
+            "--card-name",
+            CARD_NAME,
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert lane.plugin_config.read_text(encoding="utf-8") == before
+    assert CARD_NAME in lane.note_path.read_text(encoding="utf-8")
+
+
+def test_launching_on_a_lane_without_a_registration_is_refused(
+    spec_file, console, card_file
+) -> None:
+    spec = load_spec(spec_file)
+    lane = cli.Lane(spec, spec.lanes[Condition.CARD])
+    lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+    lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli.exam,
+        [
+            "--spec",
+            str(spec_file),
+            "launch",
+            "--condition",
+            "card",
+            "--card-file",
+            str(card_file),
+            "--card-name",
+            CARD_NAME,
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "先运行 prepare" in result.output
+
+
+def test_prepare_registers_the_note_and_restarts_an_idle_console(spec_file, monkeypatch) -> None:
+    spec = load_spec(spec_file)
+    calls = []
+    for lane_spec in spec.lanes.values():
+        lane = cli.Lane(spec, lane_spec)
+        lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+        lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
+    monkeypatch.setattr(cli.LaneConsole, "unfinished_runs", lambda self: [])
+    monkeypatch.setattr(
+        cli.LaneConsole,
+        "stop",
+        lambda self: calls.append(("stop", self._lane.lane)) or "web stopped",
+    )
+    monkeypatch.setattr(
+        cli.LaneConsole,
+        "start",
+        lambda self: calls.append(("start", self._lane.lane)) or "web up",
+    )
+    monkeypatch.setattr(cli.LaneConsole, "wait_ready", lambda self: True)
+
+    result = CliRunner().invoke(cli.exam, ["--spec", str(spec_file), "prepare"])
+
+    assert result.exit_code == 0, result.output
+    assert [what for what, _ in calls] == ["stop", "start"] * 3
+    assert result.output.count("已按新的提示登记重启") == 3
+    for lane_spec in spec.lanes.values():
+        lane = cli.Lane(spec, lane_spec)
+        saved = yaml.safe_load(lane.plugin_config.read_text(encoding="utf-8"))
+        assert saved["node_start_notes_by_tag"] == {"gen-golden": str(lane.note_path)}
+
+
+def test_prepare_leaves_a_console_with_unfinished_runs_alone(spec_file, monkeypatch) -> None:
+    spec = load_spec(spec_file)
+    for lane_spec in spec.lanes.values():
+        lane = cli.Lane(spec, lane_spec)
+        lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+        lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+        lane.register_note()
+    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
+    monkeypatch.setattr(cli.LaneConsole, "unfinished_runs", lambda self: [{"status": "running"}])
+    touched = []
+    monkeypatch.setattr(cli.LaneConsole, "stop", lambda self: touched.append("stop"))
+    monkeypatch.setattr(cli.LaneConsole, "start", lambda self: touched.append("start"))
+
+    result = CliRunner().invoke(cli.exam, ["--spec", str(spec_file), "prepare"])
+
+    assert result.exit_code == 0, result.output
+    assert touched == []
+    assert result.output.count("控制台没有重启") == 3
+
+
+def test_prepare_refuses_a_changed_registration_on_a_lane_with_unfinished_runs(
+    spec_file, monkeypatch
+) -> None:
+    spec = load_spec(spec_file)
+    lane = cli.Lane(spec, spec.lanes[Condition.NO_CARD])
+    lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+    lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
+    monkeypatch.setattr(cli.LaneConsole, "unfinished_runs", lambda self: [{"status": "running"}])
+    touched = []
+    monkeypatch.setattr(cli.LaneConsole, "stop", lambda self: touched.append("stop"))
+    monkeypatch.setattr(cli.LaneConsole, "start", lambda self: touched.append("start"))
+
+    result = CliRunner().invoke(cli.exam, ["--spec", str(spec_file), "prepare"])
+
+    assert result.exit_code != 0
+    assert "等它结束后再运行一次 prepare" in result.output
+    assert touched == []
 
 
 def test_launch_starts_each_condition_with_its_own_card_and_a_fresh_state(

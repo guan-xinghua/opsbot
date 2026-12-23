@@ -25,7 +25,7 @@ import click
 
 from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
 from workflow_controller.exam.criteria import Answer, ManualChecks, format_verdict, judge
-from workflow_controller.exam.lanes import Card
+from workflow_controller.exam.lanes import Card, Lane, NoteNotRegisteredError
 from workflow_controller.exam.launcher import ExamLauncher, Launch
 from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
 from workflow_controller.exam.model import Condition, ExamRun
@@ -61,18 +61,32 @@ def _spec(ctx: click.Context) -> ExamSpec:
 @exam.command("prepare")
 @click.pass_context
 def prepare(ctx: click.Context) -> None:
-    """写出单节点工作流和“不带卡、带无关的卡”两条线的提示，启动三条线的控制台。"""
+    """写出单节点工作流，给三条线登记提示文件，并让控制台按这份登记启动或重启。"""
     spec = _spec(ctx)
     click.echo(
         f"工作流：{ExamLauncher(spec, build_starting_state(spec.starting_state)).prepare_workflow()}"
     )
     for lane_spec in spec.lanes.values():
+        changed = Lane(spec, lane_spec).register_note()
         console = LaneConsole(spec, lane_spec)
-        ready = console.healthy()
-        if not ready:
+        if not console.healthy():
             click.echo(console.start())
             ready = console.wait_ready()
-        click.echo(f"{lane_spec.lane}：控制台{'已就绪' if ready else '没有就绪'}")
+            click.echo(f"{lane_spec.lane}：控制台{'已就绪' if ready else '没有就绪'}")
+        elif console.unfinished_runs():
+            if changed:
+                raise click.ClickException(
+                    f"{lane_spec.lane} 上有运行还没结束，控制台不能重启，新的提示登记要等它结束后再运行一次 prepare 才生效"
+                )
+            click.echo(f"{lane_spec.lane}：有运行还没结束，控制台没有重启")
+        else:
+            console.stop()
+            click.echo(console.start())
+            ready = console.wait_ready()
+            click.echo(
+                f"{lane_spec.lane}：控制台{'已按新的提示登记重启' if changed else '已重启'}"
+                f"{'' if ready else '，但没有就绪'}"
+            )
 
 
 @exam.command("snapshot")
@@ -133,7 +147,10 @@ def launch(
     for condition in chosen:
         taken = ledger.taken_numbers(spec.lanes[condition].lane)
         for _ in range(runs):
-            result = launcher.launch(condition, card, taken)
+            try:
+                result = launcher.launch(condition, card, taken)
+            except NoteNotRegisteredError as error:
+                raise click.ClickException(str(error)) from error
             taken.add(result.number)
             ledger.upsert([_launched_row(spec, state.version, result)])
             click.echo(

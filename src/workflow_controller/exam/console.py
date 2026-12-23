@@ -30,6 +30,12 @@ if TYPE_CHECKING:
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+# 控制台把一次运行记成这些状态时，这次运行已经结束
+FINISHED_RUN_STATUSES = frozenset(
+    {"completed", "failed", "cancelled", "canceled", "stopped", "error"}
+)
+
+
 class ConsoleUnavailableError(RuntimeError):
     """控制台没有在运行，或者接口没有应答。"""
 
@@ -115,6 +121,10 @@ class LaneConsole:
         return (
             [item for item in answer if isinstance(item, dict)] if isinstance(answer, list) else []
         )
+
+    def unfinished_runs(self) -> list[dict[str, Any]]:
+        """这条线上还没有结束的运行；有这样的运行时，不能重启这条线的控制台。"""
+        return [run for run in self.list_runs() if run.get("status") not in FINISHED_RUN_STATUSES]
 
     def create_run(self, body: dict[str, Any]) -> dict[str, Any]:
         """发起一次运行，返回控制台的应答。"""

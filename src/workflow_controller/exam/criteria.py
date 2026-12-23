@@ -234,7 +234,7 @@ def judge(
     )
     evidence = f"不带卡 {len(no_card)} 次运行里 {stepped} 次踩了这个坑"
     if with_card:
-        evidence += f"；带这张卡 {len(with_card)} 次运行都没踩坑，只是碰巧的概率约 {luck:.0%}"
+        evidence += f"；带这张卡 {len(with_card)} 次运行都没踩坑，只是碰巧的概率约 {_chance(luck)}"
     if luck > WEAK_EVIDENCE and all(item.status is Status.PASSED for item in criteria):
         evidence += "。证据薄弱：不带卡时踩坑的人本来就少，这次通过可能只是碰巧（仍然可以上线，留到以后打磨）"
     if len(no_card) >= NEEDED_RUNS and not pit_seen:
@@ -312,6 +312,11 @@ def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:
     agreed = answer is Answer.YES
     detail = "人工核对：" + ("是" if agreed else "否")
     return Criterion(title, Status.PASSED if agreed is wants_yes else Status.FAILED, detail)
+
+
+def _chance(value: float) -> str:
+    """概率写成百分数：不到 2% 的保留一位小数，免得“不到 1%”被写成“0%”。"""
+    return f"{value:.1%}" if value < 0.02 else f"{value:.0%}"
 
 
 def _manual_over_runs(

@@ -24,6 +24,7 @@ from workflow_controller.exam.criteria import (
     ManualChecks,
     Outcome,
     Status,
+    _chance,
     format_verdict,
     judge,
 )
@@ -194,3 +195,8 @@ def test_a_pit_nobody_steps_in_is_a_fail_even_before_the_card_runs_exist() -> No
 
     assert verdict.outcome is Outcome.REVISE
     assert "按不通过处理" in verdict.evidence
+
+
+def test_a_tiny_chance_is_not_rounded_to_zero() -> None:
+    assert _chance(1 / 6**3) == "0.5%"
+    assert _chance(1 / 25) == "4%"

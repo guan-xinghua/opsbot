@@ -46,6 +46,8 @@ dependencies = [
 [project.scripts]
 # 与 kernel 包同指一处：kernel-only 安装与完整包安装都提供 CLI
 workflow-controller = "workflow_controller.__main__:main"
+# 卡片考场命令，由完整发行包提供
+workflow-controller-exam = "workflow_controller.exam.cli:main"
 
 [project.entry-points."workflow_controller.plugins"]
 # 经内核的 entry_points 通道被发现；包内 config.yaml 为默认配置（默认停用）

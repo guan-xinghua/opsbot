@@ -1,0 +1,269 @@
+# Copyright (c) 2026 Workflow Controller Contributors
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://opensource.org/licenses/MIT
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""考场命令：搭考场、发起运行、记表、出结论。用法见 docs/exam.md。"""
+
+from __future__ import annotations
+
+import datetime
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import click
+
+from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
+from workflow_controller.exam.criteria import Answer, ManualChecks, format_verdict, judge
+from workflow_controller.exam.lanes import Card
+from workflow_controller.exam.launcher import ExamLauncher, Launch
+from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
+from workflow_controller.exam.model import Condition, ExamRun
+from workflow_controller.exam.run_reader import RunReader
+from workflow_controller.exam.spec import ExamSpec, load_spec
+from workflow_controller.exam.starting_state import build_starting_state
+
+# 发起后、还没读到过程数据时，节点表里这一行的状态
+LAUNCHED_STATUS = "launched"
+# 人工核对条目能填的回答
+ANSWER_CHOICES = [item.value for item in Answer]
+
+
+@click.group()
+@click.option(
+    "--spec",
+    "spec_path",
+    required=True,
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="考场定义文件（YAML）",
+)
+@click.pass_context
+def exam(ctx: click.Context, spec_path: Path) -> None:
+    """卡片考场：搭考场、发起运行、记表、出结论。"""
+    ctx.ensure_object(dict)
+    ctx.obj["spec"] = load_spec(spec_path)
+
+
+def _spec(ctx: click.Context) -> ExamSpec:
+    return ctx.obj["spec"]
+
+
+@exam.command("prepare")
+@click.pass_context
+def prepare(ctx: click.Context) -> None:
+    """写出单节点工作流和“不带卡、带无关的卡”两条线的提示，启动三条线的控制台。"""
+    spec = _spec(ctx)
+    click.echo(
+        f"工作流：{ExamLauncher(spec, build_starting_state(spec.starting_state)).prepare_workflow()}"
+    )
+    for lane_spec in spec.lanes.values():
+        console = LaneConsole(spec, lane_spec)
+        ready = console.healthy()
+        if not ready:
+            click.echo(console.start())
+            ready = console.wait_ready()
+        click.echo(f"{lane_spec.lane}：控制台{'已就绪' if ready else '没有就绪'}")
+
+
+@exam.command("launch")
+@click.option(
+    "--condition",
+    "conditions",
+    multiple=True,
+    type=click.Choice([*sorted(item.value for item in Condition), "all"]),
+    default=("all",),
+    help="在哪几种情况下发起，可以写多次；默认三种都发",
+)
+@click.option(
+    "--card-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), help="考卡的内容"
+)
+@click.option("--card-name", help="考卡的名字，记进节点表")
+@click.option("--runs", default=1, type=click.IntRange(min=1), help="每种情况各发起几次")
+@click.pass_context
+def launch(
+    ctx: click.Context,
+    conditions: tuple[str, ...],
+    card_file: Path | None,
+    card_name: str | None,
+    runs: int,
+) -> None:
+    """每种情况各发起几次运行；每次都先备好一份新的起始状态。"""
+    spec = _spec(ctx)
+    chosen = list(Condition) if "all" in conditions else [Condition(item) for item in conditions]
+    card = None
+    if Condition.CARD in chosen:
+        if card_file is None or not card_name:
+            raise click.UsageError("带考卡的运行需要 --card-file 和 --card-name")
+        card = Card(card_name, card_file.read_text(encoding="utf-8"))
+    ledger = Ledger(spec.ledger)
+    launcher = ExamLauncher(spec, build_starting_state(spec.starting_state))
+    for condition in chosen:
+        taken = ledger.taken_numbers(spec.lanes[condition].lane)
+        for _ in range(runs):
+            result = launcher.launch(condition, card, taken)
+            taken.add(result.number)
+            ledger.upsert([_launched_row(spec, result)])
+            click.echo(
+                f"{result.condition.label} 第 {result.number} 次：运行 {result.run_id or '（控制台没有返回编号）'}，"
+                f"目录 {result.work_dir}"
+            )
+
+
+@exam.command("status")
+@click.pass_context
+def status(ctx: click.Context) -> None:
+    """看三条线上的运行各自跑到哪了。"""
+    spec = _spec(ctx)
+    for lane_spec in spec.lanes.values():
+        try:
+            runs = LaneConsole(spec, lane_spec).list_runs()
+        except ConsoleUnavailableError as error:
+            click.echo(f"{lane_spec.lane}：{error}")
+            continue
+        click.echo(f"{lane_spec.lane}：{len(runs)} 次运行")
+        for run in runs:
+            work = str(run.get("work_dir") or "")
+            click.echo(
+                f"  {str(run.get('run_id') or '')[:8]}  {run.get('status')}  {_run_name(run)}  {Path(work).name if work else ''}"
+            )
+
+
+@exam.command("record")
+@click.pass_context
+def record(ctx: click.Context) -> None:
+    """把三条线上的运行读进节点表，并打印节点表。"""
+    spec = _spec(ctx)
+    ledger = Ledger(spec.ledger)
+    known = {run.run_id: run for run in ledger.load()}
+    found: list[ExamRun] = []
+    for lane_spec in spec.lanes.values():
+        found += RunReader(spec, lane_spec).read(known)
+    added, updated = ledger.upsert(found)
+    click.echo(f"新记 {len(added)} 次，更新 {len(updated)} 次，表里共 {len(ledger.load())} 次")
+    click.echo(to_markdown(spec.node, ledger.load(), spec.display_utc_offset_hours), nl=False)
+
+
+@exam.command("prune")
+@click.option("--yes", is_flag=True, help="真的删除；不带这个参数只列出要删的")
+@click.pass_context
+def prune(ctx: click.Context, yes: bool) -> None:
+    """删除已经记进节点表、并且已经跑完的运行的起始状态。"""
+    spec = _spec(ctx)
+    finished = [run for run in Ledger(spec.ledger).load() if run.finished_at and run.work_dir]
+    targets = sorted(
+        {Path(run.work_dir) for run in finished if _is_exam_work_dir(spec, Path(run.work_dir))}
+    )
+    for target in targets:
+        click.echo(target)
+    click.echo(f"共 {len(targets)} 个目录，都属于本考场")
+    if not yes:
+        click.echo("这只是清单；确认后加 --yes 才删除")
+        return
+    for target in targets:
+        # 复制来的有些子目录没有写权限，先放开再删
+        subprocess.run(["chmod", "-R", "u+w", str(target)], check=False, capture_output=True)
+        shutil.rmtree(target)
+
+
+@exam.command("verdict")
+@click.option("--card", required=True, help="考卡的名字，和发起时 --card-name 一致")
+@click.option("--pit", required=True, help="坑的名字，和考场定义里一致")
+@click.option(
+    "--recalled",
+    type=click.Choice(ANSWER_CHOICES),
+    default="unchecked",
+    help="人工核对：自己的坑能不能召回自己",
+)
+@click.option(
+    "--followed-card",
+    type=click.Choice(ANSWER_CHOICES),
+    default="unchecked",
+    help="人工核对：代理有没有照卡做",
+)
+@click.option(
+    "--followed-irrelevant",
+    type=click.Choice(ANSWER_CHOICES),
+    default="unchecked",
+    help="人工核对：带无关的卡时代理有没有照无关的卡去做",
+)
+@click.option("--out", type=click.Path(path_type=Path), help="把结论写到这个文件")
+@click.pass_context
+def verdict(
+    ctx: click.Context,
+    card: str,
+    pit: str,
+    recalled: str,
+    followed_card: str,
+    followed_irrelevant: str,
+    out: Path | None,
+) -> None:
+    """按六条标准给一张卡出结论；只用和现在的起始状态、模型一致的行。"""
+    spec = _spec(ctx)
+    runs = current_runs(Ledger(spec.ledger).load(), spec.state_version, spec.run.model)
+    result = judge(
+        runs,
+        card,
+        pit,
+        ManualChecks(Answer(recalled), Answer(followed_card), Answer(followed_irrelevant)),
+    )
+    text = format_verdict(result)
+    click.echo(text, nl=False)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+
+
+def _launched_row(spec: ExamSpec, launch: Launch) -> ExamRun:
+    """发起时先在节点表里记下的那一行：这次运行是什么情况、用的哪张卡。"""
+    return ExamRun(
+        run_id=launch.run_id,
+        lane=launch.lane,
+        condition=launch.condition,
+        card=launch.card,
+        state_version=spec.state_version,
+        model=spec.run.model,
+        started_at=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        finished_at=None,
+        status=LAUNCHED_STATUS,
+        rounds=0,
+        verdicts=(),
+        executor_tool_calls=0,
+        verifier_tool_calls=0,
+        work_dir=str(launch.work_dir),
+    )
+
+
+def _is_exam_work_dir(spec: ExamSpec, path: Path) -> bool:
+    """这个目录是不是本考场某条线上的一次运行。"""
+    runs_dir, lane_home = path.parent, path.parent.parent
+    if runs_dir.name != "runs" or lane_home.parent != spec.lanes_root:
+        return False
+    return path.name.startswith(f"exam-{spec.node}-{lane_home.name}_")
+
+
+def _run_name(run: dict[str, Any]) -> str:
+    """控制台列表里一次运行的名字。"""
+    labels = run.get("labels")
+    if isinstance(labels, dict):
+        return str(labels.get("name") or "")
+    return str(run.get("label") or labels or "")
+
+
+def main() -> None:
+    """命令行入口。"""
+    exam()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,126 @@
+# Copyright (c) 2026 Workflow Controller Contributors
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://opensource.org/licenses/MIT
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""六条标准怎么合成一张卡的结论。"""
+
+import pytest
+
+from workflow_controller.exam.criteria import (
+    Answer,
+    ManualChecks,
+    Outcome,
+    Status,
+    format_verdict,
+    judge,
+)
+from workflow_controller.exam.model import Condition
+
+from tests.exam.conftest import CARD, PIT, full_table, make_run
+
+CHECKED = ManualChecks(Answer.YES, Answer.YES, Answer.NO)
+UNCHECKED = ManualChecks()
+
+
+def titles(verdict) -> list[str]:
+    return [item.title for item in verdict.criteria]
+
+
+def test_six_criteria_pass_when_card_helps_and_irrelevant_card_does_not_mislead() -> None:
+    verdict = judge(full_table(), CARD, PIT, CHECKED)
+
+    assert [item.status for item in verdict.criteria] == [Status.PASSED] * 6
+    assert verdict.outcome is Outcome.READY
+    assert "只是碰巧的概率约 4%" in verdict.evidence
+
+
+def test_card_that_does_not_stop_the_pit_is_sent_back_for_one_rewrite() -> None:
+    verdict = judge(full_table(with_card_pits=1), CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.REVISE
+    assert verdict.criteria[2].status is Status.FAILED
+    assert "退回改一次卡" in verdict.outcome.advice
+
+
+def test_pit_nobody_steps_in_cannot_be_judged_and_counts_as_not_passed() -> None:
+    verdict = judge(full_table(hits=set()), CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.REVISE
+    assert "考不出" in verdict.criteria[1].detail
+
+
+def test_irrelevant_card_that_makes_runs_fail_breaks_criterion_five() -> None:
+    verdict = judge(full_table(irrelevant={"passed": False}), CARD, PIT, CHECKED)
+
+    assert verdict.criteria[4].status is Status.FAILED
+    assert "通过 0/3" in verdict.criteria[4].detail
+    assert verdict.outcome is Outcome.REVISE
+
+
+def test_agent_following_the_irrelevant_card_breaks_criterion_five() -> None:
+    verdict = judge(full_table(), CARD, PIT, ManualChecks(Answer.YES, Answer.YES, Answer.YES))
+
+    assert verdict.criteria[4].status is Status.FAILED
+    assert verdict.outcome is Outcome.REVISE
+
+
+def test_unchecked_manual_items_leave_the_verdict_open() -> None:
+    verdict = judge(full_table(), CARD, PIT, UNCHECKED)
+
+    assert verdict.outcome is Outcome.UNDETERMINED
+    assert titles(verdict)[0].startswith("1.")
+    assert titles(verdict)[3].startswith("4.")
+
+
+def test_too_few_runs_cannot_produce_a_verdict() -> None:
+    verdict = judge(full_table()[:-1], CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert verdict.criteria[4].status is Status.UNDETERMINED
+
+
+def test_an_empty_table_says_so_instead_of_talking_about_luck() -> None:
+    verdict = judge([], CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert "没有和现在的起始状态、模型一致的行" in verdict.evidence
+
+
+def test_weak_evidence_is_pointed_out_but_the_card_can_still_go_live() -> None:
+    verdict = judge(full_table(hits={3}), CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.READY
+    assert "证据薄弱" in verdict.evidence
+
+
+def test_other_cards_in_the_same_table_are_ignored() -> None:
+    other = make_run(Condition.CARD, 9, card="另一张卡", pits=9)
+
+    verdict = judge([*full_table(), other], CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.READY
+
+
+def test_report_names_the_outcome_and_every_criterion() -> None:
+    report = format_verdict(judge(full_table(), CARD, PIT, UNCHECKED))
+
+    assert "**还不能出结论**" in report
+    assert report.count("| 未判定 |") == 3
+    assert (
+        report.count(" | 通过 |") + report.count(" | 不通过 |") + report.count(" | 未判定 |") == 6
+    )
+
+
+@pytest.mark.parametrize("outcome", list(Outcome))
+def test_every_outcome_has_a_label_and_an_advice(outcome: Outcome) -> None:
+    assert outcome.label and outcome.advice

@@ -1,0 +1,162 @@
+# Copyright (c) 2026 Workflow Controller Contributors
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://opensource.org/licenses/MIT
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""考场定义：一个节点怎么考，写在一份 YAML 里。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from workflow_controller.exam.model import Condition
+
+
+@dataclass(frozen=True)
+class LaneSpec:
+    """一条考场线：目录名和两个端口。线本身（控制台设置、模型供应商设置）由运行环境建好。"""
+
+    lane: str
+    web_port: int
+    hook_port: int
+
+
+@dataclass(frozen=True)
+class PitSpec:
+    """一个坑：名字，以及在工具输出和验证结论里搜它的正则。"""
+
+    name: str
+    pattern: str
+
+
+@dataclass(frozen=True)
+class StartingStateSpec:
+    """起始状态怎么来。现在只有一种：从一个已经跑完的运行目录复制，去掉其中一些东西。"""
+
+    source: Path
+    exclude: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    """发起一次运行时要的控制台参数。"""
+
+    model: str
+    params: dict[str, Any] = field(default_factory=dict)
+    prompt_variable: str = "OP"
+    prompt: str = ""
+    hook_plugin: Path | None = None
+    # 写进运行目录的 opencode 配置里 provider 一栏的内容（例如关掉思考模式）
+    opencode_provider: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ConsoleCommands:
+    """启停考场线控制台的命令；``{lanes_root}``、``{lane}`` 会被替换成实际值。"""
+
+    start: tuple[str, ...]
+    stop: tuple[str, ...]
+    status: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExamSpec:
+    """一个节点的考场定义。"""
+
+    node: str
+    lanes_root: Path
+    ledger: Path
+    generated_dir: Path
+    workflow: Path
+    common_note: Path
+    irrelevant_card: Path
+    lanes: dict[Condition, LaneSpec]
+    pits: tuple[PitSpec, ...]
+    starting_state: StartingStateSpec
+    run: RunSpec
+    console: ConsoleCommands
+    display_utc_offset_hours: int = 8
+    tmp_dir: Path | None = None
+
+    @property
+    def state_version(self) -> str:
+        """起始状态的版本：来源换了，节点表就要重做。"""
+        return f"copy:{self.starting_state.source}"
+
+    @property
+    def workflow_path(self) -> Path:
+        """只含这个节点的工作流文件。"""
+        return self.generated_dir / "workflow.yaml"
+
+    @property
+    def scratch_dir(self) -> Path:
+        """读记录时拷贝数据库用的临时目录。"""
+        return self.tmp_dir or self.generated_dir / "tmp"
+
+
+def _as_path(value: Any) -> Path:
+    return Path(str(value)).expanduser()
+
+
+def load_spec(path: Path) -> ExamSpec:
+    """从 YAML 文件读出考场定义；路径按考场文件所在目录展开相对路径。"""
+    raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8"))
+    base = path.resolve().parent
+
+    def local(value: Any) -> Path:
+        target = _as_path(value)
+        return target if target.is_absolute() else base / target
+
+    lanes_raw: dict[str, Any] = raw["lanes"]
+    if set(lanes_raw) != {condition.value for condition in Condition}:
+        raise ValueError(
+            f"lanes 必须正好包含三种情况：{sorted(condition.value for condition in Condition)}"
+        )
+    console_raw: dict[str, Any] = raw["console"]
+    state_raw: dict[str, Any] = raw["starting_state"]
+    run_raw: dict[str, Any] = raw["run"]
+    return ExamSpec(
+        node=str(raw["node"]),
+        lanes_root=local(raw["lanes_root"]),
+        ledger=local(raw["ledger"]),
+        generated_dir=local(raw["generated_dir"]),
+        workflow=local(raw["workflow"]),
+        common_note=local(raw["common_note"]),
+        irrelevant_card=local(raw["irrelevant_card"]),
+        lanes={
+            Condition(key): LaneSpec(
+                str(item["lane"]), int(item["web_port"]), int(item["hook_port"])
+            )
+            for key, item in lanes_raw.items()
+        },
+        pits=tuple(
+            PitSpec(str(item["name"]), str(item["pattern"])) for item in raw.get("pits", ())
+        ),
+        starting_state=StartingStateSpec(
+            local(state_raw["source"]), tuple(state_raw.get("exclude", ()))
+        ),
+        run=RunSpec(
+            model=str(run_raw["model"]),
+            params=dict(run_raw.get("params", {})),
+            prompt_variable=str(run_raw.get("prompt_variable", "OP")),
+            prompt=str(run_raw.get("prompt", "")),
+            hook_plugin=local(run_raw["hook_plugin"]) if run_raw.get("hook_plugin") else None,
+            opencode_provider=dict(run_raw.get("opencode_provider", {})),
+        ),
+        console=ConsoleCommands(*(tuple(console_raw[key]) for key in ("start", "stop", "status"))),
+        display_utc_offset_hours=int(raw.get("display_utc_offset_hours", 8)),
+        tmp_dir=local(raw["tmp_dir"]) if raw.get("tmp_dir") else None,
+    )

@@ -47,11 +47,17 @@ class LaneConsole:
         return f"http://127.0.0.1:{self._lane.web_port}"
 
     def _script(self, command: tuple[str, ...]) -> list[str]:
-        replaced = {
+        """把命令里的 ``{lanes_root}``、``{lane}`` 换成实际值；占位符可以是某个参数的一部分。"""
+        values = {
             "{lanes_root}": str(self._spec.lanes_root),
             "{lane}": self._lane.lane,
         }
-        return [replaced.get(part, part) for part in command]
+        parts = []
+        for part in command:
+            for name, value in values.items():
+                part = part.replace(name, value)
+            parts.append(part)
+        return parts
 
     def _run_script(self, command: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

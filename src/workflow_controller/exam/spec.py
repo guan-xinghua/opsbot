@@ -123,9 +123,14 @@ def _as_path(value: Any) -> Path:
 
 
 def _source(value: Any, local: Callable[[Any], Path]) -> DirectorySource | CheckpointSource:
-    """起点：写成一个路径就是目录；写成 ``{snapshot_dir, git_ref}`` 就是内核快照仓里的一个检查点。"""
+    """起点：写成一个路径就是目录；写成 ``{snapshot_dir, git_ref[, gitlinks_from]}`` 就是内核快照仓里的
+    一个检查点。"""
     if isinstance(value, dict):
-        return CheckpointSource(local(value["snapshot_dir"]), str(value["git_ref"]))
+        return CheckpointSource(
+            local(value["snapshot_dir"]),
+            str(value["git_ref"]),
+            local(value["gitlinks_from"]) if value.get("gitlinks_from") else None,
+        )
     return DirectorySource(local(value))
 
 

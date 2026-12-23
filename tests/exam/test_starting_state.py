@@ -240,3 +240,66 @@ def test_a_checkpoint_that_cannot_be_restored_is_reported_not_silently_empty(tmp
     with pytest.raises(FileNotFoundError, match="快照仓里没有这个检查点"):
         state.take()
     assert not (tmp_path / "snapshots/gen-golden.incoming").exists()
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _run_with_a_nested_repository(tmp_path: Path) -> tuple[Path, Path, str, Path]:
+    """一次运行的目录：里面套着一个 git 仓；快照仓里有一张检查点，它把这个仓记成一个提交编号。
+
+    返回：运行目录、快照仓、检查点的编号、这个套着的仓。
+    """
+    nested = tmp_path / "run/nested"
+    (nested / "kit").mkdir(parents=True)
+    _write(nested / "kit/a.txt", "first\n")
+    _git(["init", "-q"], nested)
+    _git(["add", "-A"], nested)
+    _git(["commit", "-qm", "1"], nested)
+    repo = tmp_path / "run/.workflow-controller/snapshots"
+    (repo / "working").mkdir(parents=True)
+    _write(repo / "working/top.txt")
+    _git(["clone", "-q", str(nested), str(repo / "working/nested")], tmp_path)
+    _git(["init", "-q"], repo)
+    _git(["add", "-A"], repo)
+    _git(["commit", "-qm", "s"], repo)
+    ref = _git(["rev-parse", "HEAD"], repo)
+    assert _git(["rev-parse", f"{ref}:working/nested"], repo) == _git(["rev-parse", "HEAD"], nested)
+    # 拍完检查点以后，这次运行里的这个仓又往前走了一个提交
+    _write(nested / "kit/a.txt", "second\n")
+    _git(["commit", "-qam", "2"], nested)
+    return tmp_path / "run", repo, ref, nested
+
+
+def test_a_nested_repository_is_taken_from_the_run_at_the_commit_the_checkpoint_records(
+    tmp_path,
+) -> None:
+    """运行目录里套着的 git 仓在检查点里只是一个提交编号：文件要从这次运行的目录里按这个编号取。"""
+    _run, repo, ref, nested = _run_with_a_nested_repository(tmp_path)
+
+    state = build_starting_state(
+        StartingStateSpec(CheckpointSource(repo, ref), tmp_path / "snapshots/node", ())
+    )
+    state.take()
+    state.prepare(tmp_path / "work")
+
+    assert (tmp_path / "work/top.txt").read_text(encoding="utf-8") == "x\n"
+    assert (tmp_path / "work/nested/kit/a.txt").read_text(encoding="utf-8") == "first\n"
+    assert not (tmp_path / "work/nested/.git").exists()
+    assert _git(["status", "--porcelain"], nested) == ""
+
+
+def test_a_nested_repository_whose_commit_is_nowhere_is_reported(tmp_path) -> None:
+    _run, repo, ref, _nested = _run_with_a_nested_repository(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "nested").mkdir(parents=True)
+    _git(["init", "-q"], elsewhere / "nested")
+
+    with pytest.raises(FileNotFoundError, match="找不到这个提交"):
+        CheckpointSource(repo, ref, elsewhere).fill(tmp_path / "staging", ())

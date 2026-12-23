@@ -92,12 +92,22 @@ class DirectorySource:
         _rsync(f"{self.path}/", f"{staging}/", exclude)
 
 
+# git 把“套在目录里的 git 仓”记成一条指向某个提交的引用（模式 160000），不记里面的文件
+GITLINK_MODE = "160000"
+
+
 @dataclass(frozen=True)
 class CheckpointSource:
-    """起点是内核快照仓里的一个检查点：一次真实运行在某个时刻的全部文件。"""
+    """起点是内核快照仓里的一个检查点：一次真实运行在某个时刻的全部文件。
+
+    运行目录里套着的 git 仓（参考仓库、测试工具等）在检查点里只记着一个提交编号，文件本身不在里面。
+    ``gitlinks_from`` 是这些仓所在的地方（通常就是这次运行的目录）：按记下的提交编号，从那里把文件
+    取出来。不写时认为是快照仓往上两层的目录，也就是运行目录本身。
+    """
 
     repo: Path
     git_ref: str
+    gitlinks_from: Path | None = None
 
     def fill(self, staging: Path, exclude: Sequence[str]) -> None:
         if not _has_commit(self.repo, self.git_ref):
@@ -114,9 +124,66 @@ class CheckpointSource:
             result = engine.restore(self.git_ref, unpacked)
             if not result.ok:
                 raise RuntimeError(f"检查点没有取出来：{self.repo} {self.git_ref}")
+            self._take_gitlinks(unpacked)
             _rsync(f"{unpacked}/", f"{staging}/", exclude)
         finally:
             remove_tree(unpacked)
+
+    def _take_gitlinks(self, unpacked: Path) -> None:
+        """把检查点里记成引用的那些 git 仓，按记下的提交编号从 ``gitlinks_from`` 取出文件。"""
+        donor_root = self.gitlinks_from or self.repo.parent.parent
+        for name, commit in _gitlinks(self.repo, self.git_ref):
+            donor = donor_root / name
+            if subprocess.run(
+                ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+                cwd=donor,
+                check=False,
+                capture_output=True,
+            ).returncode:
+                raise FileNotFoundError(
+                    f"检查点里记着 {name} 的提交 {commit[:12]}，但在 {donor} 里找不到这个提交；"
+                    "请让 gitlinks_from 指向这次运行的目录"
+                )
+            target = unpacked / name
+            target.mkdir(parents=True, exist_ok=True)
+            _checkout_files(donor, commit, target)
+
+
+def _gitlinks(repo: Path, git_ref: str) -> list[tuple[str, str]]:
+    """检查点里记成引用的 git 仓：相对运行目录的位置和它的提交编号。"""
+    listed = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", f"{git_ref}:working"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    found = []
+    for entry in listed.split("\0"):
+        if not entry:
+            continue
+        head, name = entry.split("\t", 1)
+        mode, _kind, commit = head.split()
+        if mode == GITLINK_MODE:
+            found.append((name, commit))
+    return found
+
+
+def _checkout_files(donor: Path, commit: str, target: Path) -> None:
+    """把 ``donor`` 这个 git 仓在 ``commit`` 时的文件取到 ``target``：不带走 .git，文件按原样（经过检出时的转换）。"""
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", "--force", str(target), commit],
+        cwd=donor,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dot_git = target / ".git"
+    if dot_git.is_file():
+        dot_git.unlink()
+    elif dot_git.is_dir():
+        shutil.rmtree(dot_git)
+    subprocess.run(["git", "worktree", "prune"], cwd=donor, check=False, capture_output=True)
 
 
 @dataclass(frozen=True)

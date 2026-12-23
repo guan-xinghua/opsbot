@@ -181,3 +181,16 @@ def test_a_manual_check_does_not_count_when_its_runs_are_missing() -> None:
     assert verdict.criteria[3].status is Status.UNDETERMINED
     assert "这一组只有 0 次运行" in verdict.criteria[3].detail
     assert "碰巧的概率" not in verdict.evidence
+
+
+def test_a_pit_nobody_steps_in_is_a_fail_even_before_the_card_runs_exist() -> None:
+    """不带卡的运行已经够数都没人踩：这个坑考不出来，不用等带卡的运行，直接按不通过处理。"""
+    table = [run for run in full_table() if run.condition is Condition.CARD]
+    table = [replace(run, pit_counts={}) for run in table] + [
+        replace(run, pit_counts={}) for run in full_table() if run.condition is not Condition.CARD
+    ]
+
+    verdict = judge(table, CARD, PIT, UNCHECKED)
+
+    assert verdict.outcome is Outcome.REVISE
+    assert "按不通过处理" in verdict.evidence

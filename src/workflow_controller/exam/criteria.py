@@ -237,7 +237,11 @@ def judge(
         evidence += f"；带这张卡 {len(with_card)} 次运行都没踩坑，只是碰巧的概率约 {luck:.0%}"
     if luck > WEAK_EVIDENCE and all(item.status is Status.PASSED for item in criteria):
         evidence += "。证据薄弱：不带卡时踩坑的人本来就少，这次通过可能只是碰巧（仍然可以上线，留到以后打磨）"
-    if not enough:
+    if len(no_card) >= NEEDED_RUNS and not pit_seen:
+        # 坑考不出来：不带卡的运行已经够数，都没有人踩。这时补跑带卡的运行也没有用，按不通过处理
+        outcome = Outcome.REVISE
+        evidence += "。这个坑不带卡都没人踩，考不出这张卡有没有用，按不通过处理"
+    elif not enough:
         outcome = Outcome.INSUFFICIENT_RUNS
     elif any(item.status is Status.UNDETERMINED for item in criteria):
         outcome = Outcome.UNDETERMINED

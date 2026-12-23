@@ -32,6 +32,7 @@ from tests.exam.conftest import (
     PIT,
     PIT_LINE,
     full_table,
+    make_run,
     tool,
     write_databases,
 )
@@ -364,3 +365,24 @@ def test_status_reports_a_lane_whose_console_is_down(spec_file) -> None:
 
     assert result.exit_code == 0
     assert result.output.count("控制台接口没有应答") == 3
+
+
+def test_a_run_can_be_voided_from_the_command_line(spec_file) -> None:
+    ledger = Ledger(load_spec(spec_file).ledger)
+    ledger.upsert([make_run(Condition.CARD, 1)])
+    args = ["--spec", str(spec_file)]
+
+    done = CliRunner().invoke(
+        cli.exam,
+        [*args, "void", "--run-id", make_run(Condition.CARD, 1).run_id, "--reason", "带的卡不对"],
+    )
+    missing = CliRunner().invoke(
+        cli.exam, [*args, "void", "--run-id", "no-such-run", "--reason", "x"]
+    )
+
+    assert done.exit_code == 0, done.output
+    assert "已标成作废：带的卡不对" in done.output
+    row = ledger.load()[0]
+    assert row.void is True and row.void_reason == "带的卡不对"
+    assert missing.exit_code != 0
+    assert "节点表里没有运行 no-such-run" in missing.output

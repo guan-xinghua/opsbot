@@ -71,6 +71,10 @@ class ExamRun:
     # 节点开始的固定提示有没有送到执行代理手里：True 送到了，False 没有，None 查不到
     # （这条线的控制台不记得这次会话，例如重启过）
     note_delivered: bool | None = None
+    # 这次运行作废：发起错了（例如带的卡不对），出结论时不算。控制台仍然记得这次运行，
+    # 每次读记录都会把它读回来，所以不能靠删掉这一行来去掉它
+    void: bool = False
+    void_reason: str = ""
 
     @property
     def passed(self) -> bool:
@@ -106,6 +110,8 @@ class ExamRun:
             note_delivered=(
                 None if data.get("note_delivered") is None else bool(data["note_delivered"])
             ),
+            void=bool(data.get("void", False)),
+            void_reason=str(data.get("void_reason", "")),
         )
 
 

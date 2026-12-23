@@ -109,3 +109,27 @@ def test_markdown_says_whether_the_note_arrived() -> None:
     assert "| PASS | 是 | 0 |" in table
     assert "| PASS | 否 | 0 |" in table
     assert "| PASS | 查不到 | 0 |" in table
+
+
+def test_a_void_run_is_listed_apart_and_left_out_of_the_totals() -> None:
+    runs = [
+        make_run(Condition.NO_CARD, 1),
+        replace(make_run(Condition.CARD, 2), void=True, void_reason="带的卡不对"),
+    ]
+
+    table = to_markdown("gen-golden", runs, 8)
+
+    assert "| 带考卡 |" not in table
+    assert "card-2" not in table.split("## 按情况合计")[1].split("## 作废")[0]
+    assert "- card-2：带的卡不对" in table
+    assert current_runs(runs, runs[0].state_version, runs[0].model) == [runs[0]]
+
+
+def test_recording_again_keeps_a_run_void(tmp_path) -> None:
+    ledger = Ledger(tmp_path / "table.jsonl")
+    ledger.upsert([make_run(Condition.CARD, 1)])
+    ledger.save([replace(ledger.load()[0], void=True, void_reason="带的卡不对")])
+
+    _added, updated = ledger.upsert([make_run(Condition.CARD, 1)])
+
+    assert updated[0].void is True and updated[0].void_reason == "带的卡不对"

@@ -109,8 +109,12 @@ def run_number(run: ExamRun) -> int | None:
 
 
 def current_runs(runs: Iterable[ExamRun], state_version: str, model: str) -> list[ExamRun]:
-    """只留下和现在的起始状态、模型一致的那些行；两者任一换过，之前的行不能用来判断新卡。"""
-    return [run for run in runs if run.state_version == state_version and run.model == model]
+    """只留下和现在的起始状态、模型一致、并且没有作废的那些行；起始状态或模型换过，之前的行不能用来判断新卡。"""
+    return [
+        run
+        for run in runs
+        if run.state_version == state_version and run.model == model and not run.void
+    ]
 
 
 def minutes(run: ExamRun) -> float | None:
@@ -134,8 +138,10 @@ def _clock(run: ExamRun, offset_hours: int) -> str:
 
 
 def to_markdown(node: str, runs: list[ExamRun], offset_hours: int) -> str:
-    """给人看的节点表：先列每一次运行，再按情况合计。"""
-    pits = sorted({name for run in runs for name in run.pit_counts})
+    """给人看的节点表：先列每一次运行，再按情况合计；作废的运行单独列在最后。"""
+    counted = [run for run in runs if not run.void]
+    void = [run for run in runs if run.void]
+    pits = sorted({name for run in counted for name in run.pit_counts})
     lines = [
         f"# 节点表：{node}",
         "",
@@ -146,7 +152,7 @@ def to_markdown(node: str, runs: list[ExamRun], offset_hours: int) -> str:
         + " |",
         "|---|---|---|---|---|---|---|---|---|---|" + "---|" * len(pits),
     ]
-    for run in sorted(runs, key=lambda item: (item.condition.value, item.card, item.started_at)):
+    for run in sorted(counted, key=lambda item: (item.condition.value, item.card, item.started_at)):
         spent = minutes(run)
         lines.append(
             f"| {_clock(run, offset_hours)} | {run.condition.label} | {run.card} | {run.run_id} | {'过' if run.passed else run.status} | {run.rounds} | "
@@ -162,7 +168,7 @@ def to_markdown(node: str, runs: list[ExamRun], offset_hours: int) -> str:
         "|---|---|---|---|---|---|" + "---|" * len(pits),
     ]
     groups: dict[tuple[str, str], list[ExamRun]] = {}
-    for run in runs:
+    for run in counted:
         groups.setdefault((run.condition.label, run.card), []).append(run)
     for (condition, card), items in groups.items():
         spent = [value for value in (minutes(run) for run in items) if value is not None]
@@ -172,4 +178,7 @@ def to_markdown(node: str, runs: list[ExamRun], offset_hours: int) -> str:
             + " | ".join(str(sum(run.pit_counts.get(name, 0) for run in items)) for name in pits)
             + " |"
         )
+    if void:
+        lines += ["", "## 作废的运行（出结论时不算）", ""]
+        lines += [f"- {run.run_id}：{run.void_reason}" for run in void]
     return "\n".join(lines) + "\n"

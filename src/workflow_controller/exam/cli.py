@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -290,6 +291,26 @@ def verdict(
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8")
+
+
+@exam.command("void")
+@click.option("--run-id", required=True, help="要作废的运行的编号")
+@click.option("--reason", required=True, help="为什么作废，写进节点表")
+@click.pass_context
+def void(ctx: click.Context, run_id: str, reason: str) -> None:
+    """把一次运行标成作废：出结论时不算它。控制台仍然记得这次运行，所以不能靠删掉节点表里的行来去掉它。"""
+    spec = _spec(ctx)
+    ledger = Ledger(spec.ledger)
+    rows = ledger.load()
+    marked = False
+    for index, run in enumerate(rows):
+        if run.run_id == run_id:
+            rows[index] = replace(run, void=True, void_reason=reason)
+            marked = True
+    if not marked:
+        raise click.ClickException(f"节点表里没有运行 {run_id}")
+    ledger.save(rows)
+    click.echo(f"运行 {run_id} 已标成作废：{reason}")
 
 
 @exam.command("checkpoints")

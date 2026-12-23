@@ -109,6 +109,7 @@ workflow-controller-exam --spec gen-golden.yaml verdict \
 workflow-controller-exam --spec gen-golden.yaml verdict \
   --card 测试类里要有golden --pit 测试类没有golden --delivery node_start \
   --followed-card yes --followed-irrelevant no
+workflow-controller-exam --spec gen-golden.yaml void --run-id 800eaafc3207 --reason "实际带的是旧卡"
 workflow-controller-exam --spec gen-golden.yaml prune --yes
 workflow-controller-exam checkpoints --events-db lanes/exam-full-1/console/.workflow-controller/events.db \
   --run-id 0747a574ebed
@@ -123,11 +124,14 @@ workflow-controller-exam checkpoints --events-db lanes/exam-full-1/console/.work
 | `record` | 从控制台记录和会话记录里读出每次运行的轮数、工具调用次数、坑出现的次数、验证结论，以及提示送到了没有，记进节点表并打印 |
 | `verdict` | 按六条标准出结论。人工核对的条目用参数告诉它；不带参数的条目记为未判定。`--delivery node_start` 表示这张卡是“节点开始时推送”的卡，第 1 条只看送到了没有 |
 | `checkpoints` | 列出一次真实运行留下的检查点，以及每个节点开始前的那一个（不需要 `--spec`）。加 `--node` 和 `--run-id` 时，直接给出这个节点起点在考场定义里的写法 |
+| `void` | 把一次运行标成作废（发起错了，例如带的卡不对），出结论时不算它。控制台仍然记得这次运行，每次 `record` 都会把它读回来，所以不能靠删掉节点表里的行来去掉它 |
 | `prune` | 删除已经跑完并记进节点表的运行的起始状态。不带 `--yes` 只列清单 |
 
 ## 节点表
 
-节点表是一个 JSON Lines 文件，一行一次运行，字段见 `ExamRun`。读记录时只更新能量出来的字段（轮数、工具调用、坑出现的次数、验证结论、提示送到了没有等），这次运行是什么情况、用的哪张卡，以发起时记下的为准。
+节点表是一个 JSON Lines 文件，一行一次运行，字段见 `ExamRun`。发起错了的运行（例如带的卡不对）用 `void` 标成作废，不要删节点表里的行：控制台的事件库里还有这次运行，下一次 `record` 会把它读回来。
+
+读记录时只更新能量出来的字段（轮数、工具调用、坑出现的次数、验证结论、提示送到了没有等），这次运行是什么情况、用的哪张卡，以发起时记下的为准。
 
 给一张卡出结论时只用三种情况各自的行：不带卡的全部行、带这张卡的行、带无关的卡的全部行。
 

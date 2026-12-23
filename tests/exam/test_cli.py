@@ -386,3 +386,22 @@ def test_a_run_can_be_voided_from_the_command_line(spec_file) -> None:
     assert row.void is True and row.void_reason == "带的卡不对"
     assert missing.exit_code != 0
     assert "节点表里没有运行 no-such-run" in missing.output
+
+
+def test_launching_on_a_lane_whose_console_is_down_says_to_prepare(
+    console, monkeypatch, spec_file
+) -> None:
+    """控制台没在运行时给一句话，不打印一长串报错。"""
+
+    def refuse(*_args, **_kwargs):
+        raise cli.ConsoleUnavailableError("控制台接口没有应答")
+
+    monkeypatch.setattr(cli.LaneConsole, "create_run", refuse)
+
+    done = CliRunner().invoke(
+        cli.exam, ["--spec", str(spec_file), "launch", "--condition", "no_card"]
+    )
+
+    assert done.exit_code != 0
+    assert "这条考场线的控制台没在运行，先运行 workflow-controller-exam prepare" in done.output
+    assert "Traceback" not in done.output

@@ -166,6 +166,10 @@ def launch(
                 result = launcher.launch(condition, card, taken)
             except NoteNotRegisteredError as error:
                 raise click.ClickException(str(error)) from error
+            except ConsoleUnavailableError as error:
+                raise click.ClickException(
+                    f"{error}；这条考场线的控制台没在运行，先运行 workflow-controller-exam prepare"
+                ) from error
             taken.add(result.number)
             ledger.upsert([_launched_row(spec, state.version, result)])
             click.echo(

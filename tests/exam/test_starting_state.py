@@ -117,6 +117,28 @@ def test_take_clears_what_an_earlier_take_left_behind(tmp_path, source) -> None:
     assert not leftover.exists()
 
 
+def test_files_are_stored_exactly_as_they_are_even_with_a_global_git_filter(
+    tmp_path, source, monkeypatch
+) -> None:
+    """这台机器的全局 git 设置里有一个会改文件内容的过滤器；快照仓不能用它。"""
+    _write(source / "docs/figure.png", "not really a png\n")
+    # 过滤器只对 .gitattributes 里声明了的路径生效（参考仓库自带这样的声明）
+    _write(source / "docs/.gitattributes", "*.png filter=mangle\n")
+    global_config = tmp_path / "gitconfig"
+    global_config.write_text(
+        '[filter "mangle"]\n\tclean = sed s/really/REPLACED/\n\tsmudge = cat\n\trequired = true\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    state = _state(tmp_path, source, ".opencode")
+
+    state.take()
+    state.prepare(tmp_path / "work")
+
+    assert (tmp_path / "work/docs/figure.png").read_text(encoding="utf-8") == "not really a png\n"
+
+
 def test_take_needs_the_source_directory(tmp_path) -> None:
     with pytest.raises(FileNotFoundError):
         _state(tmp_path, tmp_path / "missing", ".opencode").take()

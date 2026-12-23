@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -151,6 +152,7 @@ class SnapshotState:
             raise RuntimeError(f"快照没有取出来：{self._repo} → {target}")
 
     def _engine(self) -> SnapshotEngine:
+        self._detach_content_filters()
         return SnapshotEngine(
             project_dir=self._staging,
             snapshot_dir=self._repo,
@@ -159,6 +161,44 @@ class SnapshotState:
             enabled=True,
             snapshot_git_state=False,
         )
+
+    def _detach_content_filters(self) -> None:
+        """让快照仓不经过任何“内容转换过滤器”（例如 git LFS）。
+
+        过滤器来自这台机器的全局 git 设置。快照仓是独立的仓，里面的文件应该和来源目录里的一模一样：
+        否则有的文件会被换成指针，取出来时 git 还会去网上下载大文件，下载不到，整次取出都失败。
+        这里只改快照仓自己的设置，不动全局设置。快照仓还没有建时先建好。
+        """
+        if not (self._repo / ".git").is_dir():
+            self._repo.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "-q"], cwd=self._repo, check=True, capture_output=True)
+        listed = subprocess.run(
+            ["git", "config", "--get-regexp", r"^filter\."],
+            cwd=self._repo,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        names = sorted(
+            {
+                match.group(1)
+                for line in listed.stdout.splitlines()
+                if (match := re.match(r"filter\.([^..\s]+)\.", line))
+            }
+        )
+        for name in names:
+            for key, value in (
+                ("clean", "cat"),
+                ("smudge", "cat"),
+                ("process", ""),
+                ("required", "false"),
+            ):
+                subprocess.run(
+                    ["git", "config", "--local", f"filter.{name}.{key}", value],
+                    cwd=self._repo,
+                    check=True,
+                    capture_output=True,
+                )
 
     def _tree(self) -> str | None:
         """最新一张快照里文件内容的指纹；快照仓里没有快照时返回 None。"""

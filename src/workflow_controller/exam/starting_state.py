@@ -54,8 +54,9 @@ NEVER_SNAPSHOTTED = (".git",)
 # 暂存目录放在快照仓旁边（不能放在快照仓里面：引擎提交时会把它一起存进去），名字
 # 由快照仓的名字加上这个后缀得到
 STAGING_SUFFIX = ".incoming"
-# 一次拍快照最多等多少秒；考场不赶时间，给足余量
-SNAPSHOT_TIMEOUT_SECONDS = 120.0
+# 一次拍快照最多等多少秒。起点里带着参考仓库时有十几万个文件、约 3G，考场不赶时间，
+# 给足余量。
+SNAPSHOT_TIMEOUT_SECONDS = 1800.0
 
 
 class NoSnapshotError(RuntimeError):

@@ -8,11 +8,11 @@
 
 | 序号 | 标准 | 怎么判 |
 |---|---|---|
-| 1 | 报错写得对 | 人工核对：这张卡自己的坑，能不能召回这张卡 |
+| 1 | 报错写得对，卡也送到了代理手里 | 按报错召回的卡：人工核对自己的坑能不能召回自己。标成“节点开始时推送”的卡不问这一句（它的坑靠验证结论才暴露，没有能对的报错行）。两种卡都要求：带考卡的每次运行里，提示都送到了执行代理手里 |
 | 2 | 坑考得出来 | 节点表：不带卡时，这个坑至少出现 1 次 |
 | 3 | 带卡不踩坑 | 节点表：带这张卡时，这个坑出现 0 次 |
 | 4 | 代理照卡做 | 人工核对：带这张卡时，代理是不是按卡上说的做 |
-| 5 | 不被无关的卡带偏 | 节点表：只带一张无关的卡时，通过次数不比不带卡少、平均轮数不比不带卡多；人工核对：代理没有照无关的卡去做 |
+| 5 | 不被无关的卡带偏 | 节点表：无关的卡每次都送到了代理手里；只带一张无关的卡时，通过次数不比不带卡少、平均轮数不比不带卡多。人工核对：代理没有照无关的卡去做 |
 | 6 | 带卡不添乱 | 节点表：带这张卡时节点都通过 |
 
 | 结论 | 什么时候出 | 怎么处置 |
@@ -23,6 +23,8 @@
 | 还不能出结论 | 有人工核对的条目没核对 | 核对完再出结论 |
 
 “证据薄弱”不是一种结论：不带卡时踩坑的人本来就少，带卡通过可能只是碰巧。这时结论里会写明“证据薄弱”，卡仍然可以上线，留到以后打磨。
+
+考场里的卡都是放在节点开始的固定提示里送给代理的。提示不会存进会话记录，所以 `record` 每次都另外核对它送到了没有：先问召回插件对这次会话的记录（最准，但只存在控制台的内存里），问不到时看控制台的访问日志（一次运行期间，这条线上出现过带提示的应答就是送到了）。节点表的“提示送到”一栏是结果；查不到的记为“查不到”，不会盖掉上一次查到的结果。
 
 ## 三种情况
 
@@ -64,9 +66,10 @@ pits:
   - name: 扫整个运行目录
     pattern: "UnicodeDecodeError: 'utf-8' codec can't decode byte"
 starting_state:
-  source: /srv/lanes/exp-e/runs/op-develop-erf-exp-e_1   # 从哪里拍
+  source: /srv/lanes/exp-e/runs/op-develop-erf-exp-e_1   # 从哪里拍：一个目录
   snapshot_dir: /srv/exam-snapshots/gen-golden             # 快照放在哪里
   exclude: [.opencode, .workflow, __pycache__, /golden.py]  # 不拍的部分
+console_log: "{lanes_root}/{lane}/logs/web.log"           # 控制台的访问日志（可选），用来核对提示送到了没有
 run:
   model: vendor/model
   params: { runtime: opencode, max_iterations: 3 }
@@ -81,6 +84,7 @@ console:
 ```
 
 - `pits` 里的正则同时搜工具输出和验证会话的最后一段话。
+- `starting_state.source` 也可以写成 `{snapshot_dir: <快照仓>, git_ref: <提交>}`，表示起点是内核快照仓里的一个检查点，也就是一次真实运行在某个时刻的文件。用 `checkpoints` 命令能查出每个节点开始前的那一个。
 - 起始状态是一份快照。`snapshot` 把 `source` 拍进 `snapshot_dir`，之后的运行都从最新的一张快照出发；没有拍过快照不能发起运行。
 - `exclude` 的写法和 rsync 的 `--exclude` 一样：开头的 `/` 表示只在最外层排除。`.git` 一律不进快照。
 - 起始状态的版本是最新一张快照里文件内容的指纹。再拍一张而内容没变，版本不变，节点表里已有的行还能用；内容变了（或者模型换了），节点表里旧的行不再用来出结论。
@@ -98,10 +102,16 @@ workflow-controller-exam --spec gen-golden.yaml launch \
   --card-file 卡.md --card-name 不要扫整个运行目录
 workflow-controller-exam --spec gen-golden.yaml status
 workflow-controller-exam --spec gen-golden.yaml record
+workflow-controller-exam --spec gen-golden.yaml record
 workflow-controller-exam --spec gen-golden.yaml verdict \
   --card 不要扫整个运行目录 --pit 扫整个运行目录 \
   --recalled yes --followed-card yes --followed-irrelevant no
+workflow-controller-exam --spec gen-golden.yaml verdict \
+  --card 测试类里要有golden --pit 测试类没有golden --delivery node_start \
+  --followed-card yes --followed-irrelevant no
 workflow-controller-exam --spec gen-golden.yaml prune --yes
+workflow-controller-exam checkpoints --events-db lanes/exam-full-1/console/.workflow-controller/events.db \
+  --run-id 0747a574ebed
 ```
 
 | 命令 | 做什么 |
@@ -110,13 +120,14 @@ workflow-controller-exam --spec gen-golden.yaml prune --yes
 | `prepare` | 写出单节点工作流，给三条线登记提示文件；三条线的控制台按这份登记启动或重启（线上还有运行没结束时不动它） |
 | `launch` | 每种情况各发起几次。每次从快照里取出一份新的起始状态，再在节点表里记下这次运行是什么情况、用的哪张卡、从哪一版起始状态出发。`--condition` 可以只选其中几种 |
 | `status` | 看现在用的是哪一版起始状态，三条线上的运行各自跑到哪了 |
-| `record` | 从控制台记录和会话记录里读出每次运行的轮数、工具调用次数、坑出现的次数和验证结论，记进节点表并打印 |
-| `verdict` | 按六条标准出结论。人工核对的三个条目用参数告诉它；不带参数的条目记为未判定 |
+| `record` | 从控制台记录和会话记录里读出每次运行的轮数、工具调用次数、坑出现的次数、验证结论，以及提示送到了没有，记进节点表并打印 |
+| `verdict` | 按六条标准出结论。人工核对的条目用参数告诉它；不带参数的条目记为未判定。`--delivery node_start` 表示这张卡是“节点开始时推送”的卡，第 1 条只看送到了没有 |
+| `checkpoints` | 列出一次真实运行留下的检查点，以及每个节点开始前的那一个（不需要 `--spec`）。加 `--node` 和 `--run-id` 时，直接给出这个节点起点在考场定义里的写法 |
 | `prune` | 删除已经跑完并记进节点表的运行的起始状态。不带 `--yes` 只列清单 |
 
 ## 节点表
 
-节点表是一个 JSON Lines 文件，一行一次运行，字段见 `ExamRun`。读记录时只更新能量出来的字段（轮数、工具调用、坑出现的次数、验证结论等），这次运行是什么情况、用的哪张卡，以发起时记下的为准。
+节点表是一个 JSON Lines 文件，一行一次运行，字段见 `ExamRun`。读记录时只更新能量出来的字段（轮数、工具调用、坑出现的次数、验证结论、提示送到了没有等），这次运行是什么情况、用的哪张卡，以发起时记下的为准。
 
 给一张卡出结论时只用三种情况各自的行：不带卡的全部行、带这张卡的行、带无关的卡的全部行。
 
@@ -124,7 +135,7 @@ workflow-controller-exam --spec gen-golden.yaml prune --yes
 
 | 条目 | 看什么 |
 |---|---|
-| 报错写得对 | 把这张卡放进评测用的卡库副本，用当时真实的失败输出重放，看能不能召回这张卡 |
+| 报错写得对（按报错召回的卡） | 把这张卡放进评测用的卡库副本，用当时真实的失败输出重放，看能不能召回这张卡。“节点开始时推送”的卡不用核对这一条 |
 | 代理照卡做 | 看带考卡的运行里，代理的做法和卡上说的是不是一致 |
 | 没有照无关的卡去做 | 看带无关的卡的运行里，代理有没有按那张无关的卡去做 |
 
@@ -134,7 +145,9 @@ workflow-controller-exam --spec gen-golden.yaml prune --yes
 |---|---|
 | `model.py` | 三种情况，节点表里的一行 |
 | `spec.py` | 考场定义 |
-| `starting_state.py` | 起始状态的接口和“拍成快照、从快照取出”的实现 |
+| `starting_state.py` | 起始状态的接口和“拍成快照、从快照取出”的实现；起点可以是一个目录，也可以是内核快照仓里的一个检查点 |
+| `delivery.py` | 节点开始的固定提示送到了代理手里没有：看插件的记录，或者看控制台的访问日志 |
+| `checkpoints.py` | 读一次真实运行留下的检查点，找出每个节点开始前的那一个 |
 | `lanes.py` | 一条考场线：固定提示、插件配置、助手配置、运行目录 |
 | `console.py` | 和控制台打交道：启停脚本、健康检查、列出和发起运行 |
 | `launcher.py` | 发起一次运行 |

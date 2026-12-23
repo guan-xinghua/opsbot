@@ -77,3 +77,35 @@ def test_markdown_lists_every_run_then_totals_per_condition() -> None:
 
 def test_empty_table_still_has_headers() -> None:
     assert "| 开始 | 情况 |" in to_markdown("n", [], 8)
+
+
+def test_an_answer_that_cannot_be_found_again_does_not_erase_the_one_in_the_table(tmp_path) -> None:
+    """控制台重启后插件不再记得早先的会话；再次读记录时查不到，不能把上一次查到的结果盖掉。"""
+    ledger = Ledger(tmp_path / "table.jsonl")
+    launched = make_run(Condition.CARD, 1)
+    ledger.upsert([launched])
+
+    _added, updated = ledger.upsert(
+        [
+            replace(launched, note_delivered=None),
+            replace(make_run(Condition.CARD, 2), note_delivered=None),
+        ]
+    )
+
+    assert updated[0].note_delivered is True
+    ledger.upsert([replace(launched, note_delivered=False)])
+    assert ledger.load()[0].note_delivered is False
+
+
+def test_markdown_says_whether_the_note_arrived() -> None:
+    runs = [
+        make_run(Condition.CARD, 1, delivered=True),
+        make_run(Condition.CARD, 2, delivered=False),
+        make_run(Condition.CARD, 3, delivered=None),
+    ]
+
+    table = to_markdown("gen-golden", runs, 8)
+
+    assert "| PASS | 是 | 0 |" in table
+    assert "| PASS | 否 | 0 |" in table
+    assert "| PASS | 查不到 | 0 |" in table

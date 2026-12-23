@@ -14,10 +14,13 @@
 
 """六条标准怎么合成一张卡的结论。"""
 
+from dataclasses import replace
+
 import pytest
 
 from workflow_controller.exam.criteria import (
     Answer,
+    Delivery,
     ManualChecks,
     Outcome,
     Status,
@@ -124,3 +127,45 @@ def test_report_names_the_outcome_and_every_criterion() -> None:
 @pytest.mark.parametrize("outcome", list(Outcome))
 def test_every_outcome_has_a_label_and_an_advice(outcome: Outcome) -> None:
     assert outcome.label and outcome.advice
+
+
+def test_a_card_that_never_reaches_the_agent_cannot_go_live() -> None:
+    table = [
+        replace(run, note_delivered=False) if run.condition is Condition.CARD else run
+        for run in full_table()
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.criteria[0].status is Status.FAILED
+    assert "3 次运行里有 3 次没收到" in verdict.criteria[0].detail
+    assert verdict.outcome is Outcome.REVISE
+
+
+def test_an_irrelevant_card_that_never_arrived_leaves_criterion_five_open() -> None:
+    table = [
+        replace(run, note_delivered=None) if run.condition is Condition.IRRELEVANT_CARD else run
+        for run in full_table()
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.criteria[4].status is Status.UNDETERMINED
+    assert verdict.outcome is Outcome.UNDETERMINED
+
+
+def test_a_card_pushed_at_node_start_is_judged_by_arriving_not_by_recall() -> None:
+    """靠验证结论才暴露的坑没有能对的报错行：不问“能不能召回”，只问“节点开始时送到了没有”。"""
+    verdict = judge(full_table(), CARD, PIT, UNCHECKED, Delivery.NODE_START)
+
+    assert verdict.criteria[0].title == "1. 卡在节点开始时送到代理手里"
+    assert verdict.criteria[0].status is Status.PASSED
+    assert verdict.outcome is Outcome.UNDETERMINED  # 第 4 条“代理照卡做”还要人核对
+    assert judge(full_table(), CARD, PIT, CHECKED, Delivery.NODE_START).outcome is Outcome.READY
+
+
+def test_a_recalled_card_still_has_to_reach_the_agent() -> None:
+    verdict = judge(full_table(), CARD, PIT, UNCHECKED)
+
+    assert verdict.criteria[0].title == "1. 报错写得对，卡也送到了代理手里"
+    assert "3 次运行都收到了" in verdict.criteria[0].detail

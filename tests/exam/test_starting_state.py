@@ -1,6 +1,7 @@
 """起始状态：来源目录拍成快照，每次运行从快照里取出一份。"""
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,8 @@ import workflow_controller.exam.cli as cli
 from workflow_controller.exam.spec import StartingStateSpec, load_spec
 from workflow_controller.exam.starting_state import (
     STAGING_SUFFIX,
+    CheckpointSource,
+    DirectorySource,
     NoSnapshotError,
     SnapshotState,
     build_starting_state,
@@ -40,7 +43,7 @@ def source(tmp_path) -> Path:
 
 def _state(tmp_path: Path, source: Path, *exclude: str) -> SnapshotState:
     return build_starting_state(
-        StartingStateSpec(source, tmp_path / "snapshots/gen-golden", exclude)
+        StartingStateSpec(DirectorySource(source), tmp_path / "snapshots/gen-golden", exclude)
     )
 
 
@@ -185,3 +188,55 @@ def test_spec_needs_the_place_to_keep_snapshots(spec_file) -> None:
 
     with pytest.raises(KeyError, match="snapshot_dir"):
         load_spec(spec_file)
+
+
+def _kernel_snapshot(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:
+    """一个内核快照插件留下的快照仓：一个提交，文件都在 working/ 下面。返回仓的位置和提交的编号。"""
+    repo = tmp_path / "run-1/.workflow-controller/snapshots"
+    (repo / "working").mkdir(parents=True)
+    for name, text in files.items():
+        _write(repo / "working" / name, text)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s"],
+        check=True,
+    )
+    ref = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    return repo, ref
+
+
+def test_the_starting_state_can_come_from_a_checkpoint_of_a_real_run(tmp_path) -> None:
+    """完整流程留下的检查点可以直接当起点；排除规则照样管用，取出来的临时文件用完就删。"""
+    repo, ref = _kernel_snapshot(
+        tmp_path, {"golden.py": "old\n", "kit/golden.py": "nested\n", "op/a.py": "a\n"}
+    )
+    state = build_starting_state(
+        StartingStateSpec(
+            CheckpointSource(repo, ref), tmp_path / "snapshots/gen-golden", ("/golden.py",)
+        )
+    )
+
+    taken = state.take()
+    state.prepare(tmp_path / "work")
+
+    assert taken.version == state.version
+    assert (tmp_path / "work/op/a.py").read_text(encoding="utf-8") == "a\n"
+    assert (tmp_path / "work/kit/golden.py").read_text(encoding="utf-8") == "nested\n"
+    assert not (tmp_path / "work/golden.py").exists()
+    staging = tmp_path / f"snapshots/gen-golden{STAGING_SUFFIX}"
+    assert not staging.exists()
+    assert not staging.with_name(staging.name + ".unpacked").exists()
+
+
+def test_a_checkpoint_that_cannot_be_restored_is_reported_not_silently_empty(tmp_path) -> None:
+    repo, _ref = _kernel_snapshot(tmp_path, {"op/a.py": "a\n"})
+    state = build_starting_state(
+        StartingStateSpec(CheckpointSource(repo, "0" * 40), tmp_path / "snapshots/gen-golden", ())
+    )
+
+    with pytest.raises(FileNotFoundError, match="快照仓里没有这个检查点"):
+        state.take()
+    assert not (tmp_path / "snapshots/gen-golden.incoming").exists()

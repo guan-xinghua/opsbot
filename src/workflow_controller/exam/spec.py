@@ -18,11 +18,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from workflow_controller.exam.model import Condition
+from workflow_controller.exam.starting_state import CheckpointSource, DirectorySource
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @dataclass(frozen=True)
@@ -44,11 +48,12 @@ class PitSpec:
 
 @dataclass(frozen=True)
 class StartingStateSpec:
-    """起始状态怎么来：把 ``source`` 目录拍成快照，放在 ``snapshot_dir``；每次运行从最新的
-    一张快照里取出来。``exclude`` 列出不拍的部分，写法和 rsync 的 ``--exclude`` 一样
-    （开头的 ``/`` 表示只在最外层排除）。"""
+    """起始状态怎么来：把起点 ``source`` 拍成快照，放在 ``snapshot_dir``；每次运行从最新的
+    一张快照里取出来。``source`` 是一个目录，或者是内核快照仓里的一个检查点。
+    ``exclude`` 列出不拍的部分，写法和 rsync 的 ``--exclude`` 一样（开头的 ``/`` 表示
+    只在最外层排除）。"""
 
-    source: Path
+    source: DirectorySource | CheckpointSource
     snapshot_dir: Path
     exclude: tuple[str, ...] = ()
 
@@ -91,6 +96,8 @@ class ExamSpec:
     starting_state: StartingStateSpec
     run: RunSpec
     console: ConsoleCommands
+    # 这条考场线的控制台访问日志，写成只剩 ``{lane}`` 要替换的样子；没有写时为 None。用来核对固定提示送到了没有
+    console_log: str | None = None
     display_utc_offset_hours: int = 8
     tmp_dir: Path | None = None
 
@@ -104,9 +111,30 @@ class ExamSpec:
         """读记录时拷贝数据库用的临时目录。"""
         return self.tmp_dir or self.generated_dir / "tmp"
 
+    def console_log_for(self, lane: LaneSpec) -> Path | None:
+        """一条考场线的控制台访问日志；考场定义里没有写时为 None。"""
+        if not self.console_log:
+            return None
+        return Path(self.console_log.replace("{lane}", lane.lane))
+
 
 def _as_path(value: Any) -> Path:
     return Path(str(value)).expanduser()
+
+
+def _source(value: Any, local: Callable[[Any], Path]) -> DirectorySource | CheckpointSource:
+    """起点：写成一个路径就是目录；写成 ``{snapshot_dir, git_ref}`` 就是内核快照仓里的一个检查点。"""
+    if isinstance(value, dict):
+        return CheckpointSource(local(value["snapshot_dir"]), str(value["git_ref"]))
+    return DirectorySource(local(value))
+
+
+def _log_template(value: Any, base: Path, lanes_root: Path) -> str | None:
+    """访问日志的写法：把 ``{lanes_root}`` 换成实际目录，相对路径按考场文件所在目录展开；``{lane}`` 留到用的时候再换。"""
+    if not value:
+        return None
+    template = Path(str(value).replace("{lanes_root}", str(lanes_root)))
+    return str(template if template.is_absolute() else base / template)
 
 
 def load_spec(path: Path) -> ExamSpec:
@@ -118,6 +146,7 @@ def load_spec(path: Path) -> ExamSpec:
         target = _as_path(value)
         return target if target.is_absolute() else base / target
 
+    lanes_root = local(raw["lanes_root"])
     lanes_raw: dict[str, Any] = raw["lanes"]
     if set(lanes_raw) != {condition.value for condition in Condition}:
         raise ValueError(
@@ -128,7 +157,7 @@ def load_spec(path: Path) -> ExamSpec:
     run_raw: dict[str, Any] = raw["run"]
     return ExamSpec(
         node=str(raw["node"]),
-        lanes_root=local(raw["lanes_root"]),
+        lanes_root=lanes_root,
         ledger=local(raw["ledger"]),
         generated_dir=local(raw["generated_dir"]),
         workflow=local(raw["workflow"]),
@@ -144,7 +173,7 @@ def load_spec(path: Path) -> ExamSpec:
             PitSpec(str(item["name"]), str(item["pattern"])) for item in raw.get("pits", ())
         ),
         starting_state=StartingStateSpec(
-            local(state_raw["source"]),
+            _source(state_raw["source"], local),
             local(state_raw["snapshot_dir"]),
             tuple(state_raw.get("exclude", ())),
         ),
@@ -157,6 +186,7 @@ def load_spec(path: Path) -> ExamSpec:
             opencode_provider=dict(run_raw.get("opencode_provider", {})),
         ),
         console=ConsoleCommands(*(tuple(console_raw[key]) for key in ("start", "stop", "status"))),
+        console_log=_log_template(raw.get("console_log"), base, lanes_root),
         display_utc_offset_hours=int(raw.get("display_utc_offset_hours", 8)),
         tmp_dir=local(raw["tmp_dir"]) if raw.get("tmp_dir") else None,
     )

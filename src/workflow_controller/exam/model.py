@@ -68,6 +68,9 @@ class ExamRun:
     verifier_tool_calls: int
     pit_counts: dict[str, int] = field(default_factory=dict)
     work_dir: str = ""
+    # 节点开始的固定提示有没有送到执行代理手里：True 送到了，False 没有，None 查不到
+    # （这条线的控制台不记得这次会话，例如重启过）
+    note_delivered: bool | None = None
 
     @property
     def passed(self) -> bool:
@@ -100,6 +103,9 @@ class ExamRun:
             verifier_tool_calls=int(data.get("verifier_tool_calls", 0)),
             pit_counts={str(k): int(v) for k, v in (data.get("pit_counts") or {}).items()},
             work_dir=str(data.get("work_dir", "")),
+            note_delivered=(
+                None if data.get("note_delivered") is None else bool(data["note_delivered"])
+            ),
         )
 
 

@@ -327,6 +327,15 @@ def test_verdict_needs_the_runs_and_the_manual_checks(spec_file, console, tmp_pa
     assert "还不能出结论" in unchecked.output
     assert "还没有人工核对" in out.read_text()
 
+    arrived = CliRunner().invoke(
+        cli.exam,
+        [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--recalled", "yes"],
+    )
+    assert (
+        "| 通过 | 自己的坑能召回自己：人工核对：是；节点开始时提示送到了代理手里：3 次运行都收到了 |"
+        in arrived.output
+    )
+
 
 def test_prune_only_deletes_finished_exam_runs_and_needs_a_yes(spec_file, console) -> None:
     args = ["--spec", str(spec_file)]

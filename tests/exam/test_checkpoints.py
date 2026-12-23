@@ -1,0 +1,186 @@
+# Copyright (c) 2026 Workflow Controller Contributors
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.opensource.org/licenses/MIT
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""一次真实运行留下的检查点，和每个节点开始前的那一张。"""
+
+import sqlite3
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+import workflow_controller.exam.cli as cli
+from workflow_controller.exam.checkpoints import node_starts, read_checkpoints, run_work_dir
+from workflow_controller.exam.ledger import Ledger
+from workflow_controller.exam.model import Condition
+from workflow_controller.exam.spec import load_spec
+
+from tests.exam.conftest import make_run
+
+# 一个节点两个会话（执行、验证），每个会话结束时拍一张
+SESSIONS = [
+    # 会话编号, 角色, 归属, 开始时刻, 检查点状态, 检查点编号, 检查点时刻
+    (
+        "s1",
+        "executor",
+        "node=a",
+        "2026-12-23T06:00:00+00:00",
+        "ok",
+        "r1",
+        "2026-12-23T06:01:00+00:00",
+    ),
+    (
+        "s2",
+        "verifier",
+        "node=a/verify",
+        "2026-12-23T06:01:05+00:00",
+        "timeout",
+        "",
+        "2026-12-23T06:01:35+00:00",
+    ),
+    (
+        "s3",
+        "executor",
+        "node=b",
+        "2026-12-23T06:01:40+00:00",
+        "ok",
+        "r3",
+        "2026-12-23T06:03:00+00:00",
+    ),
+    (
+        "s4",
+        "verifier",
+        "node=b/verify",
+        "2026-12-23T06:03:10+00:00",
+        "ok",
+        "r4",
+        "2026-12-23T06:03:40+00:00",
+    ),
+    (
+        "s5",
+        "executor",
+        "node=c",
+        "2026-12-23T06:03:45+00:00",
+        "ok",
+        "r5",
+        "2026-12-23T06:05:00+00:00",
+    ),
+]
+
+
+def _console(tmp_path: Path) -> Path:
+    """一个控制台的事件库。"""
+    path = tmp_path / "lane/console/.workflow-controller/events.db"
+    path.parent.mkdir(parents=True)
+    events = sqlite3.connect(path)
+    events.execute("CREATE TABLE runs (run_id, status, work_dir)")
+    events.execute("CREATE TABLE run_sessions (run_id, session_id, role, context, attached_at)")
+    events.execute(
+        "CREATE TABLE checkpoints (session_id, checkpoint_id, trigger, status, git_ref,"
+        " file_count, byte_size, created_at)"
+    )
+    events.execute("INSERT INTO runs VALUES ('run1', 'completed', '/lanes/lane/runs/full_1')")
+    for index, (session, role, context, attached, status, ref, created) in enumerate(SESSIONS):
+        events.execute(
+            "INSERT INTO run_sessions VALUES ('run1', ?, ?, ?, ?)",
+            (session, role, context, attached),
+        )
+        events.execute(
+            "INSERT INTO checkpoints VALUES (?, ?, 'session_complete', ?, ?, ?, ?, ?)",
+            (session, f"cp{index}", status, ref, 10, 100, created),
+        )
+    events.commit()
+    events.close()
+    return path
+
+
+def test_each_session_leaves_one_checkpoint_and_the_last_one_before_a_node_is_its_start(
+    tmp_path,
+) -> None:
+    found = read_checkpoints(_console(tmp_path), "run1")
+
+    assert [(item.node, item.role, item.ok) for item in found] == [
+        ("a", "executor", True),
+        ("a", "verifier", False),
+        ("b", "executor", True),
+        ("b", "verifier", True),
+        ("c", "executor", True),
+    ]
+    # 节点 a 的验证没拍成，所以节点 b 开始前的文件是 a 的执行结束时那张
+    assert [(item.node, item.git_ref, item.seconds_before) for item in node_starts(found)] == [
+        ("b", "r1", 40.0),
+        ("c", "r4", 5.0),
+    ]
+
+
+def test_a_console_without_the_checkpoint_table_reads_as_empty(tmp_path) -> None:
+    path = tmp_path / "events.db"
+    events = sqlite3.connect(path)
+    events.execute("CREATE TABLE run_sessions (run_id, session_id)")
+    events.close()
+
+    assert read_checkpoints(path) == []
+    assert read_checkpoints(tmp_path / "missing.db") == []
+    assert run_work_dir(_console(tmp_path), "run1") == "/lanes/lane/runs/full_1"
+
+
+def test_cli_lists_checkpoints_and_prints_the_source_of_one_node(tmp_path) -> None:
+    path = _console(tmp_path)
+
+    listing = CliRunner().invoke(
+        cli.exam, ["checkpoints", "--events-db", str(path), "--run-id", "run1"]
+    )
+    assert listing.exit_code == 0, listing.output
+    assert "检查点 5 个：拍成 4 个，没拍成 1 个" in listing.output
+    assert "| b | cp0 | 40.0 秒 | r1 |" in listing.output
+
+    source = CliRunner().invoke(
+        cli.exam,
+        ["checkpoints", "--events-db", str(path), "--run-id", "run1", "--node", "c"],
+    )
+    assert source.exit_code == 0, source.output
+    assert "git_ref: r4" in source.output
+    assert "snapshot_dir: /lanes/lane/runs/full_1/.workflow-controller/snapshots" in source.output
+
+    missing = CliRunner().invoke(
+        cli.exam, ["checkpoints", "--events-db", str(path), "--run-id", "run1", "--node", "a"]
+    )
+    assert missing.exit_code != 0
+    assert "没有找到节点 a 开始之前的检查点" in missing.output
+
+    without_run = CliRunner().invoke(
+        cli.exam, ["checkpoints", "--events-db", str(path), "--node", "c"]
+    )
+    assert without_run.exit_code != 0
+    assert "请同时写 --run-id" in without_run.output
+
+
+def test_commands_that_need_the_definition_say_so_when_it_is_missing(spec_file) -> None:
+    result = CliRunner().invoke(cli.exam, ["status"])
+
+    assert result.exit_code != 0
+    assert "请加上 --spec" in result.output
+
+
+@pytest.mark.usefixtures("spec_file")
+def test_prune_skips_a_run_directory_that_is_already_gone(spec_file, monkeypatch) -> None:
+    spec = load_spec(spec_file)
+    work = spec.lanes_root / "exam-a/runs/exam-gen-golden-exam-a_1"
+    Ledger(spec.ledger).upsert([replace(make_run(Condition.NO_CARD, 1), work_dir=str(work))])
+
+    result = CliRunner().invoke(cli.exam, ["--spec", str(spec_file), "prune", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "共 1 个目录" in result.output

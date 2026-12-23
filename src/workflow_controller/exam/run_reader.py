@@ -21,9 +21,12 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
+from workflow_controller.exam.delivery import delivered_in_log, delivered_in_view
 from workflow_controller.exam.model import NO_CARD, NO_VERDICT_LINE, Condition, ExamRun
 
 if TYPE_CHECKING:
@@ -61,6 +64,15 @@ def _parts(connection: sqlite3.Connection, session: str) -> list[dict[str, Any]]
     return items
 
 
+@dataclass(frozen=True)
+class Session:
+    """一次运行里的一个会话：执行还是验证，控制台自己的会话编号，助手那边的会话编号。"""
+
+    role: str
+    own: str
+    native: str
+
+
 class RunReader:
     """读一条考场线上控制台已经记下的运行。"""
 
@@ -70,6 +82,7 @@ class RunReader:
         self._lane = lane_spec
         self._home = spec.lanes_root / lane_spec.lane
         self._state_version = state_version
+        self._console = LaneConsole(spec, lane_spec)
 
     def read(self, known: dict[str, ExamRun] | None = None) -> list[ExamRun]:
         """读出这条线上的每一次运行。``known`` 是节点表里已有的行（按运行编号），用来认出每次运行是什么情况、用的哪张卡。"""
@@ -88,11 +101,14 @@ class RunReader:
                     "SELECT run_id, status, work_dir, params, created_at, finished_at FROM runs ORDER BY created_at"
                 ).fetchall()
                 labels = _labels(events)
-                sessions: dict[str, list[tuple[str, str]]] = {}
-                for run_id, role, native in events.execute(
-                    "SELECT run_id, role, native_session_id FROM run_sessions ORDER BY attached_at"
+                sessions: dict[str, list[Session]] = {}
+                for run_id, role, native, own in events.execute(
+                    "SELECT run_id, role, native_session_id, session_id FROM run_sessions"
+                    " ORDER BY attached_at"
                 ):
-                    sessions.setdefault(str(run_id), []).append((role or "", str(native)))
+                    sessions.setdefault(str(run_id), []).append(
+                        Session(role or "", str(own), str(native))
+                    )
             finally:
                 events.close()
             opencode = sqlite3.connect(str(scratch / "opencode.db"))
@@ -130,7 +146,7 @@ class RunReader:
         finished: str | None,
         label: str | None,
         known: dict[str, ExamRun],
-        sessions: dict[str, list[tuple[str, str]]],
+        sessions: dict[str, list[Session]],
     ) -> ExamRun | None:
         identity = known.get(run_id)
         condition, card = (identity.condition, identity.card) if identity else self._identity(label)
@@ -139,7 +155,9 @@ class RunReader:
         pit_counts = {pit.name: 0 for pit in self._spec.pits}
         calls = {"executor": 0, "verifier": 0}
         verdicts: list[str] = []
-        for role, native in sessions.get(run_id, []):
+        delivered: list[bool | None] = []
+        for session in sessions.get(run_id, []):
+            role, native = session.role, session.native
             items = _parts(opencode, native)
             said = [
                 str(part.get("text") or "")
@@ -151,6 +169,8 @@ class RunReader:
                     continue
                 calls[role] = calls.get(role, 0) + 1
                 self._count(pit_counts, str((part.get("state") or {}).get("output") or ""))
+            if role == "executor":
+                delivered.append(self._note_delivered(session, created, finished))
             if role == "verifier" and said:
                 found = VERDICT_LINE.findall(said[-1])
                 verdicts.append(found[-1] if found else NO_VERDICT_LINE)
@@ -165,12 +185,34 @@ class RunReader:
             started_at=created or "",
             finished_at=finished,
             status=status,
-            rounds=sum(1 for role, _native in sessions.get(run_id, []) if role == "executor"),
+            rounds=sum(1 for session in sessions.get(run_id, []) if session.role == "executor"),
             verdicts=tuple(verdicts),
             executor_tool_calls=calls["executor"],
             verifier_tool_calls=calls["verifier"],
             pit_counts=pit_counts,
             work_dir=work_dir,
+            note_delivered=_any_known(delivered),
+        )
+
+    def _note_delivered(
+        self, session: Session, created: str | None, finished: str | None
+    ) -> bool | None:
+        """节点开始的固定提示有没有送到这个会话里。
+
+        先问召回插件的记录；控制台不记得这个会话（或者问不到控制台）时，退而看控制台的访问日志。
+        """
+        try:
+            for key in (session.own, session.native):
+                view = self._console.recall_view(key)
+                if view is not None:
+                    return delivered_in_view(view)
+        except ConsoleUnavailableError:
+            pass
+        log = self._spec.console_log_for(self._lane)
+        if log is None or not log.is_file() or created is None:
+            return None
+        return delivered_in_log(
+            log.read_text(encoding="utf-8", errors="replace"), created, finished
         )
 
     def _identity(self, label: str | None) -> tuple[Condition | None, str]:
@@ -191,6 +233,15 @@ class RunReader:
 
 
 _LABEL_TO_CONDITION = {condition.label: condition.value for condition in Condition}
+
+
+def _any_known(answers: list[bool | None]) -> bool | None:
+    """几次会话的回答合成一个：有一次送到了就是送到了；都查不到才是查不到。"""
+    if any(answer is True for answer in answers):
+        return True
+    if any(answer is False for answer in answers):
+        return False
+    return None
 
 
 def _labels(events: sqlite3.Connection) -> dict[str, str]:

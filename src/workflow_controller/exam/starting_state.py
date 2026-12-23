@@ -14,19 +14,26 @@
 
 """考场的起始状态：每次运行从同一份起点出发。
 
-起始状态是一份快照。``take`` 把来源目录拍进一个快照仓，``prepare`` 把最新的一张
-快照取出来给一次运行用。
+起始状态是一份快照。``take`` 把起点拍进一个快照仓，``prepare`` 把最新的一张快照取出
+来给一次运行用。
+
+起点有两种来法（``Source``）：
+
+- 一个目录（``DirectorySource``）：例如某一次真实运行留下的目录。
+- 内核快照仓里的一个检查点（``CheckpointSource``）：完整流程跑到某个节点之前时，内核的
+  快照插件留下的那一份文件。用 ``workflow-controller-exam checkpoints`` 能查出哪个检查点
+  在哪个节点之前。
 
 拍快照分两步：
 
-1. 按定义里的 ``exclude`` 把要拍的文件从来源目录挑到快照仓旁边的暂存目录。这一步用
-   rsync，所以 ``exclude`` 的写法和 rsync 的 ``--exclude`` 一样（开头的 ``/`` 表示只在
-   最外层）。
+1. 按定义里的 ``exclude`` 把要拍的文件挑到快照仓旁边的暂存目录。这一步用 rsync，所以
+   ``exclude`` 的写法和 rsync 的 ``--exclude`` 一样（开头的 ``/`` 表示只在最外层）。
+   起点是检查点时，先用内核的快照引擎把检查点取出来，再同样用 rsync 挑一遍。
 2. 让内核的快照引擎（``SnapshotEngine``）把暂存目录存进快照仓。引擎存的方式是：每个
    检查点是快照仓里的一个提交，每次只存和上一个检查点不同的文件；取出一个检查点就是
    一条 ``git archive`` 命令。
 
-不直接让引擎去拍来源目录，是因为引擎自带的排除规则不认开头的 ``/``：要只排除最外层的
+不直接让引擎去拍起点，是因为引擎自带的排除规则不认开头的 ``/``：要只排除最外层的
 某个文件、保留里层的同名文件，只能先挑好再交给它。
 
 快照里只有文件：空的目录不进快照，文件的时间是取出的时间，权限只保留“能不能执行”。
@@ -45,6 +52,7 @@ from typing import TYPE_CHECKING, Protocol
 from workflow_controller.plugins.agent_traceback.snapshot_engine import SnapshotEngine
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from workflow_controller.exam.spec import StartingStateSpec
@@ -55,6 +63,8 @@ NEVER_SNAPSHOTTED = (".git",)
 # 暂存目录放在快照仓旁边（不能放在快照仓里面：引擎提交时会把它一起存进去），名字
 # 由快照仓的名字加上这个后缀得到
 STAGING_SUFFIX = ".incoming"
+# 起点是检查点时，取出来的文件先放在这个目录里（同样在快照仓旁边），再挑到暂存目录
+UNPACKED_SUFFIX = ".unpacked"
 # 一次拍快照最多等多少秒。起点里带着参考仓库时有十几万个文件、约 3G，考场不赶时间，
 # 给足余量。
 SNAPSHOT_TIMEOUT_SECONDS = 1800.0
@@ -62,6 +72,51 @@ SNAPSHOT_TIMEOUT_SECONDS = 1800.0
 
 class NoSnapshotError(RuntimeError):
     """快照仓里还没有快照。"""
+
+
+class Source(Protocol):
+    """考场的起点：把它的文件按 ``exclude`` 挑好，放进 ``staging``。"""
+
+    def fill(self, staging: Path, exclude: Sequence[str]) -> None: ...
+
+
+@dataclass(frozen=True)
+class DirectorySource:
+    """起点是一个目录。"""
+
+    path: Path
+
+    def fill(self, staging: Path, exclude: Sequence[str]) -> None:
+        if not self.path.is_dir():
+            raise FileNotFoundError(f"起始状态的来源目录不存在：{self.path}")
+        _rsync(f"{self.path}/", f"{staging}/", exclude)
+
+
+@dataclass(frozen=True)
+class CheckpointSource:
+    """起点是内核快照仓里的一个检查点：一次真实运行在某个时刻的全部文件。"""
+
+    repo: Path
+    git_ref: str
+
+    def fill(self, staging: Path, exclude: Sequence[str]) -> None:
+        if not _has_commit(self.repo, self.git_ref):
+            raise FileNotFoundError(f"快照仓里没有这个检查点：{self.repo} {self.git_ref}")
+        unpacked = staging.parent / (staging.name + UNPACKED_SUFFIX)
+        remove_tree(unpacked)
+        try:
+            engine = SnapshotEngine(
+                project_dir=staging,
+                snapshot_dir=self.repo,
+                enabled=True,
+                snapshot_git_state=False,
+            )
+            result = engine.restore(self.git_ref, unpacked)
+            if not result.ok:
+                raise RuntimeError(f"检查点没有取出来：{self.repo} {self.git_ref}")
+            _rsync(f"{unpacked}/", f"{staging}/", exclude)
+        finally:
+            remove_tree(unpacked)
 
 
 @dataclass(frozen=True)
@@ -91,7 +146,9 @@ class SnapshotState:
     def __init__(self, spec: StartingStateSpec) -> None:
         self._spec = spec
         self._repo = spec.snapshot_dir
-        self._staging = spec.snapshot_dir.parent / (spec.snapshot_dir.name + STAGING_SUFFIX)
+        parent, name = spec.snapshot_dir.parent, spec.snapshot_dir.name
+        self._staging = parent / (name + STAGING_SUFFIX)
+        self._unpacked = self._staging.with_name(self._staging.name + UNPACKED_SUFFIX)
 
     @property
     def has_snapshot(self) -> bool:
@@ -107,22 +164,11 @@ class SnapshotState:
         return f"snapshot:{tree}"
 
     def take(self) -> SnapshotInfo:
-        """把来源目录拍成一张新的快照。"""
-        source = self._spec.source
-        if not source.is_dir():
-            raise FileNotFoundError(f"起始状态的来源目录不存在：{source}")
+        """把起点拍成一张新的快照。"""
         self._clear_staging()
         self._staging.mkdir(parents=True)
         try:
-            command = ["nice", "-n", "19", "rsync", "-a", "--chmod=u+w"]
-            for item in self._spec.exclude:
-                command.extend(["--exclude", item])
-            subprocess.run(
-                [*command, f"{source}/", f"{self._staging}/"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            self._spec.source.fill(self._staging, self._spec.exclude)
             engine = self._engine()
             taken = asyncio.run(
                 engine.snapshot(
@@ -214,12 +260,37 @@ class SnapshotState:
         return result.stdout.strip() if result.returncode == 0 else None
 
     def _clear_staging(self) -> None:
-        """删掉上一次留下的暂存目录。"""
-        if self._staging.exists():
-            subprocess.run(
-                ["chmod", "-R", "u+w", str(self._staging)], check=False, capture_output=True
-            )
-            shutil.rmtree(self._staging)
+        """删掉上一次留下的暂存目录和取出的检查点。"""
+        remove_tree(self._staging)
+        remove_tree(self._unpacked)
+
+
+def _has_commit(repo: Path, git_ref: str) -> bool:
+    """快照仓里有没有这个检查点。"""
+    return (
+        subprocess.run(
+            ["git", "cat-file", "-e", f"{git_ref}^{{commit}}"],
+            cwd=repo,
+            check=False,
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def remove_tree(path: Path) -> None:
+    """删掉一个目录；里面的文件可能带着只读权限，先改成可写。"""
+    if path.exists():
+        subprocess.run(["chmod", "-R", "u+w", str(path)], check=False, capture_output=True)
+        shutil.rmtree(path)
+
+
+def _rsync(source: str, target: str, exclude: Sequence[str]) -> None:
+    """把 ``source`` 复制到 ``target``，去掉 ``exclude`` 列出的部分，并让副本可写。"""
+    command = ["nice", "-n", "19", "rsync", "-a", "--chmod=u+w"]
+    for item in exclude:
+        command.extend(["--exclude", item])
+    subprocess.run([*command, source, target], check=True, capture_output=True, text=True)
 
 
 def build_starting_state(spec: StartingStateSpec) -> StartingState:

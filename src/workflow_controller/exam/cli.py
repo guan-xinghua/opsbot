@@ -22,9 +22,22 @@ from pathlib import Path
 from typing import Any
 
 import click
+import yaml
 
+from workflow_controller.exam.checkpoints import (
+    DEFAULT_SNAPSHOT_DIR,
+    node_starts,
+    read_checkpoints,
+    run_work_dir,
+)
 from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
-from workflow_controller.exam.criteria import Answer, ManualChecks, format_verdict, judge
+from workflow_controller.exam.criteria import (
+    Answer,
+    Delivery,
+    ManualChecks,
+    format_verdict,
+    judge,
+)
 from workflow_controller.exam.lanes import Card, Lane, NoteNotRegisteredError
 from workflow_controller.exam.launcher import ExamLauncher, Launch
 from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
@@ -43,18 +56,19 @@ ANSWER_CHOICES = [item.value for item in Answer]
 @click.option(
     "--spec",
     "spec_path",
-    required=True,
     type=click.Path(path_type=Path, exists=True, dir_okay=False),
     help="考场定义文件（YAML）",
 )
 @click.pass_context
-def exam(ctx: click.Context, spec_path: Path) -> None:
+def exam(ctx: click.Context, spec_path: Path | None) -> None:
     """卡片考场：搭考场、发起运行、记表、出结论。"""
     ctx.ensure_object(dict)
-    ctx.obj["spec"] = load_spec(spec_path)
+    ctx.obj["spec"] = load_spec(spec_path) if spec_path is not None else None
 
 
 def _spec(ctx: click.Context) -> ExamSpec:
+    if ctx.obj["spec"] is None:
+        raise click.UsageError("这个命令要知道考场的定义：请加上 --spec <考场定义.yaml>")
     return ctx.obj["spec"]
 
 
@@ -217,7 +231,8 @@ def prune(ctx: click.Context, yes: bool) -> None:
         click.echo("这只是清单；确认后加 --yes 才删除")
         return
     for target in targets:
-        shutil.rmtree(target)
+        if target.is_dir():
+            shutil.rmtree(target)
 
 
 @exam.command("verdict")
@@ -241,6 +256,12 @@ def prune(ctx: click.Context, yes: bool) -> None:
     default="unchecked",
     help="人工核对：带无关的卡时代理有没有照无关的卡去做",
 )
+@click.option(
+    "--delivery",
+    type=click.Choice([item.value for item in Delivery]),
+    default=Delivery.RECALLED.value,
+    help="这张卡在正式运行里怎么送到代理手里：按报错召回，还是节点开始时推送",
+)
 @click.option("--out", type=click.Path(path_type=Path), help="把结论写到这个文件")
 @click.pass_context
 def verdict(
@@ -250,6 +271,7 @@ def verdict(
     recalled: str,
     followed_card: str,
     followed_irrelevant: str,
+    delivery: str,
     out: Path | None,
 ) -> None:
     """按六条标准给一张卡出结论；只用和现在的起始状态、模型一致的行。"""
@@ -261,12 +283,74 @@ def verdict(
         card,
         pit,
         ManualChecks(Answer(recalled), Answer(followed_card), Answer(followed_irrelevant)),
+        Delivery(delivery),
     )
     text = format_verdict(result)
     click.echo(text, nl=False)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8")
+
+
+@exam.command("checkpoints")
+@click.option(
+    "--events-db",
+    required=True,
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="控制台的事件库（<线目录>/console/.workflow-controller/events.db）",
+)
+@click.option("--run-id", help="只看这一次运行；不写就看这个控制台上的全部运行")
+@click.option(
+    "--node", help="只给出这个节点开始前的检查点，写成考场定义里 starting_state.source 的写法"
+)
+@click.pass_context
+def checkpoints(ctx: click.Context, events_db: Path, run_id: str | None, node: str | None) -> None:
+    """列出一次真实运行留下的检查点，以及每个节点开始前的那一张。"""
+    del ctx
+    found = read_checkpoints(events_db, run_id)
+    starts = node_starts(found)
+    if node is not None:
+        if run_id is None:
+            raise click.UsageError("要给出某个节点开始前的检查点，请同时写 --run-id")
+        chosen = [item for item in starts if item.node == node]
+        if not chosen:
+            raise click.ClickException(f"没有找到节点 {node} 开始之前的检查点")
+        work_dir = run_work_dir(events_db, run_id)
+        for item in chosen:
+            click.echo(
+                yaml.safe_dump(
+                    {
+                        "source": {
+                            "snapshot_dir": f"{work_dir}/{DEFAULT_SNAPSHOT_DIR}",
+                            "git_ref": item.git_ref,
+                        }
+                    },
+                    allow_unicode=True,
+                ).rstrip()
+            )
+        return
+    ok = sum(1 for item in found if item.ok)
+    click.echo(f"检查点 {len(found)} 个：拍成 {ok} 个，没拍成 {len(found) - ok} 个")
+    click.echo("| 时刻 | 会话 | 节点 | 检查点 | 状态 | 文件数 | 大小 MB | 编号 |")
+    click.echo("|---|---|---|---|---|---|---|---|")
+    for item in found:
+        click.echo(
+            f"| {_clock(item.created_at)} | {item.role or '—'} | {item.node or '—'} | {item.checkpoint_id} | "
+            f"{item.status} | {item.file_count} | {item.byte_size / 1024 / 1024:.0f} | {item.git_ref[:12] or '—'} |"
+        )
+    click.echo("\n各节点开始前的检查点（``starting_state.source`` 可以直接用）：")
+    click.echo("| 节点 | 检查点 | 拍完到节点开始 | 编号 |")
+    click.echo("|---|---|---|---|")
+    for item in starts:
+        click.echo(
+            f"| {item.node} | {item.checkpoint_id} | {item.seconds_before} 秒 | {item.git_ref[:12]} |"
+        )
+
+
+def _clock(moment: object) -> str:
+    """检查点的时刻，写成 ``12-23 06:29:00``。"""
+    shown = getattr(moment, "strftime", None)
+    return shown("%m-%d %H:%M:%S") if shown else "—"
 
 
 def _launched_row(spec: ExamSpec, state_version: str, launch: Launch) -> ExamRun:

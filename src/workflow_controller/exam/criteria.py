@@ -41,6 +41,24 @@ class Answer(StrEnum):
     UNCHECKED = "unchecked"
 
 
+class Delivery(StrEnum):
+    """一张卡在正式运行里怎么送到代理手里。"""
+
+    RECALLED = "recalled"
+    NODE_START = "node_start"
+
+    @property
+    def label(self) -> str:
+        """报告里用的中文名称。"""
+        return _DELIVERY_LABELS[self]
+
+
+_DELIVERY_LABELS = {
+    Delivery.RECALLED: "坑出现后按报错召回",
+    Delivery.NODE_START: "节点开始时推送",
+}
+
+
 class Status(StrEnum):
     """一条标准的结果。"""
 
@@ -122,8 +140,19 @@ class Verdict:
         return self.outcome is Outcome.READY
 
 
-def judge(runs: Iterable[ExamRun], card: str, pit: str, manual: ManualChecks) -> Verdict:
-    """按六条标准判断一张卡；``runs`` 应当只含和现在的起始状态、模型一致的行。"""
+def judge(
+    runs: Iterable[ExamRun],
+    card: str,
+    pit: str,
+    manual: ManualChecks,
+    delivery: Delivery = Delivery.RECALLED,
+) -> Verdict:
+    """按六条标准判断一张卡；``runs`` 应当只含和现在的起始状态、模型一致的行。
+
+    ``delivery`` 说明这张卡在正式运行里怎么送到代理手里，它决定第 1 条怎么判：靠报错召回的卡，第 1 条是
+    “报错写得对”；靠验证结论才暴露的坑没有能对的报错行，只能标成“节点开始时推送”，第 1 条是“会不会在
+    节点开始时送到代理手里”。
+    """
     no_card = [run for run in runs if run.condition is Condition.NO_CARD]
     with_card = [run for run in runs if run.condition is Condition.CARD and run.card == card]
     irrelevant = [run for run in runs if run.condition is Condition.IRRELEVANT_CARD]
@@ -151,7 +180,7 @@ def judge(runs: Iterable[ExamRun], card: str, pit: str, manual: ManualChecks) ->
         f"不带卡：通过 {passed(no_card)}/{len(no_card)}，平均 {rounds(no_card):.1f} 轮"
     )
     criteria = (
-        _manual("1. 报错写得对（自己的坑能召回自己）", manual.recalled, wants_yes=True),
+        first_card_criterion(manual.recalled, with_card, delivery),
         _auto(
             "2. 坑考得出来（不带卡时至少踩到 1 次）",
             pit_seen,
@@ -175,6 +204,7 @@ def judge(runs: Iterable[ExamRun], card: str, pit: str, manual: ManualChecks) ->
                 irrelevant,
             ),
             _manual("代理没有照无关的卡去做", manual.followed_irrelevant, wants_yes=False),
+            _delivered("无关的卡送到了代理手里", irrelevant),
         ),
         _auto(
             "6. 带卡不添乱（节点都通过）",
@@ -229,6 +259,35 @@ def format_verdict(verdict: Verdict) -> str:
     ]
     lines += ["", f"证据：{verdict.evidence}", ""]
     return "\n".join(lines)
+
+
+def first_card_criterion(
+    recalled: Answer, with_card: list[ExamRun], delivery: Delivery
+) -> Criterion:
+    """第 1 条：卡写得对不对、送没送到。"""
+    delivered = _delivered("节点开始时提示送到了代理手里", with_card)
+    if delivery is Delivery.NODE_START:
+        return Criterion("1. 卡在节点开始时送到代理手里", delivered.status, delivered.detail)
+    return _combined(
+        "1. 报错写得对，卡也送到了代理手里",
+        _manual("自己的坑能召回自己", recalled, wants_yes=True),
+        delivered,
+    )
+
+
+def _delivered(title: str, items: list[ExamRun]) -> Criterion:
+    """从表里读出“卡送到了没有”：有一次没送到就不通过；有查不到的就判定不了。"""
+    if len(items) < NEEDED_RUNS:
+        return Criterion(title, Status.UNDETERMINED, f"这一组只有 {len(items)} 次运行（次数不够）")
+    unknown = sum(1 for run in items if run.note_delivered is None)
+    if unknown:
+        return Criterion(
+            title, Status.UNDETERMINED, f"{len(items)} 次运行里有 {unknown} 次查不到送没送到"
+        )
+    missing = sum(1 for run in items if run.note_delivered is False)
+    if missing:
+        return Criterion(title, Status.FAILED, f"{len(items)} 次运行里有 {missing} 次没收到")
+    return Criterion(title, Status.PASSED, f"{len(items)} 次运行都收到了")
 
 
 def _auto(title: str, ok: bool, detail: str, items: list[ExamRun]) -> Criterion:

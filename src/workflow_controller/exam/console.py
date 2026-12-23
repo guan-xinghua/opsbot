@@ -130,10 +130,21 @@ class LaneConsole:
         """发起一次运行，返回控制台的应答。"""
         return self._request("POST", "/api/v1/runs", body)
 
-    def _get(self, path: str) -> Any:
+    def recall_view(self, session_id: str) -> dict[str, Any] | None:
+        """召回插件记得的一次会话（它推送过什么）；插件不记得这次会话时返回 None。"""
+        return self._get(f"/api/v1/plugins/crowdmemory/sessions/{session_id}", optional=True)
+
+    def _get(self, path: str, *, optional: bool = False) -> Any:
+        """问控制台要一份 JSON；``optional`` 表示控制台回答“没有这份东西”时返回 None。"""
         try:
             with _OPENER.open(f"{self.base_url}{path}", timeout=20) as response:
                 return json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            if optional and error.code == 404:
+                return None
+            raise ConsoleUnavailableError(
+                f"控制台接口出错（{self._lane.lane}）：{error.code} {path}"
+            ) from error
         except (urllib.error.URLError, OSError, ValueError) as error:
             raise ConsoleUnavailableError(
                 f"控制台接口没有应答（{self._lane.lane}）：{error}"

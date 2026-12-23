@@ -41,6 +41,7 @@ def make_run(
     pits: int = 0,
     rounds: int = 3,
     run_id: str | None = None,
+    delivered: bool | None = True,
 ) -> ExamRun:
     """造节点表里的一行。"""
     return ExamRun(
@@ -59,6 +60,7 @@ def make_run(
         verifier_tool_calls=5,
         pit_counts={PIT: pits},
         work_dir=f"/lanes/exam-g1-{number}/runs/exam-gen-golden-exam-g1-{number}_{number}",
+        note_delivered=delivered,
     )
 
 
@@ -144,6 +146,7 @@ def spec_file(tmp_path):
                     "stop": ["bash", "wc.sh", "{lane}", "stop"],
                     "status": ["bash", "wc.sh", "{lane}", "status"],
                 },
+                "console_log": "{lanes_root}/{lane}/logs/web.log",
             },
             allow_unicode=True,
         ),
@@ -164,7 +167,10 @@ def write_databases(
     events.execute(
         "CREATE TABLE runs (run_id, status, work_dir, params, created_at, finished_at, labels)"
     )
-    events.execute("CREATE TABLE run_sessions (run_id, role, native_session_id, attached_at)")
+    events.execute(
+        "CREATE TABLE run_sessions"
+        " (run_id, role, native_session_id, attached_at, session_id, context)"
+    )
     for index, run in enumerate(runs):
         events.execute(
             "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -183,8 +189,15 @@ def write_databases(
             ("verifier", f"{run['run_id']}-v"),
         ):
             events.execute(
-                "INSERT INTO run_sessions VALUES (?, ?, ?, ?)",
-                (run["run_id"], role, session, index),
+                "INSERT INTO run_sessions VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    run["run_id"],
+                    role,
+                    session,
+                    index,
+                    f"own-{session}",
+                    "node=gen-golden" + ("/verify" if role == "verifier" else ""),
+                ),
             )
     events.commit()
     events.close()

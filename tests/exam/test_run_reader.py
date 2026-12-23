@@ -14,6 +14,7 @@
 
 """从控制台记录和会话记录里读出一次运行的过程。"""
 
+from workflow_controller.exam.console import ConsoleUnavailableError
 from workflow_controller.exam.model import NO_CARD, Condition
 from workflow_controller.exam.run_reader import RunReader
 from workflow_controller.exam.spec import load_spec
@@ -99,3 +100,71 @@ def test_a_lane_that_has_never_run_reads_as_empty(spec_file) -> None:
     spec = load_spec(spec_file)
 
     assert RunReader(spec, spec.lanes[Condition.NO_CARD], "snapshot:current").read() == []
+
+
+def test_whether_the_note_arrived_is_read_from_the_plugin(spec_file, monkeypatch) -> None:
+    write_databases(
+        spec_file.parent / "lanes/exam-b",
+        [{"run_id": "r2", "label": "考场 · gen-golden · 带考卡 · 不要扫整个运行目录"}],
+        {"r2-e": [tool("ok")]},
+    )
+    spec = load_spec(spec_file)
+    views = {"own-r2-e": {"pushes": [{"where": "node_start", "fixed_note": True}]}}
+
+    def recall(self, session_id):
+        return views.get(session_id)
+
+    monkeypatch.setattr("workflow_controller.exam.run_reader.LaneConsole.recall_view", recall)
+
+    run = RunReader(spec, spec.lanes[Condition.CARD], "snapshot:current").read()[0]
+
+    assert run.note_delivered is True
+
+
+def test_when_the_plugin_forgets_the_session_the_console_log_answers(
+    spec_file, monkeypatch
+) -> None:
+    write_databases(
+        spec_file.parent / "lanes/exam-b",
+        [{"run_id": "r2", "label": "考场 · gen-golden · 带考卡 · 不要扫整个运行目录"}],
+        {"r2-e": [tool("ok")]},
+    )
+    spec = load_spec(spec_file)
+    monkeypatch.setattr(
+        "workflow_controller.exam.run_reader.LaneConsole.recall_view", lambda self, key: None
+    )
+    log = spec_file.parent / "lanes/exam-b/logs/web.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        '127.0.0.1 [23/Dec/2026:01:00:10 +0000] "POST /plugins/crowdmemory/after-tool HTTP/1.1"'
+        ' 200 6944 "-" "opencode/1.19.5"\n',
+        encoding="utf-8",
+    )
+
+    run = RunReader(spec, spec.lanes[Condition.CARD], "snapshot:current").read()[0]
+
+    assert run.note_delivered is True
+    log.unlink()
+    assert (
+        RunReader(spec, spec.lanes[Condition.CARD], "snapshot:current").read()[0].note_delivered
+        is None
+    )
+
+
+def test_a_console_that_does_not_answer_leaves_the_question_open(spec_file, monkeypatch) -> None:
+    write_databases(
+        spec_file.parent / "lanes/exam-b",
+        [{"run_id": "r2", "label": "考场 · gen-golden · 带考卡"}],
+        {},
+    )
+    spec = load_spec(spec_file)
+
+    def recall(self, session_id):
+        raise ConsoleUnavailableError("控制台接口没有应答")
+
+    monkeypatch.setattr("workflow_controller.exam.run_reader.LaneConsole.recall_view", recall)
+
+    assert (
+        RunReader(spec, spec.lanes[Condition.CARD], "snapshot:current").read()[0].note_delivered
+        is None
+    )

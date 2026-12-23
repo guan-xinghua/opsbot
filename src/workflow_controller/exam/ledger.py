@@ -36,8 +36,11 @@ MEASURED_FIELDS = (
     "executor_tool_calls",
     "verifier_tool_calls",
     "pit_counts",
+    "note_delivered",
     "work_dir",
 )
+# 这几项这次没查到（None）时，保留表里已有的值：控制台重启后插件不再记得早先的会话，不能把上一次查到的结果盖掉
+KEPT_WHEN_UNKNOWN = ("note_delivered",)
 
 
 class Ledger:
@@ -67,7 +70,12 @@ class Ledger:
                 rows[run.run_id] = run
                 added.append(run)
             else:
-                merged = replace(existing, **{name: getattr(run, name) for name in MEASURED_FIELDS})
+                measured = {
+                    name: getattr(run, name)
+                    for name in MEASURED_FIELDS
+                    if name not in KEPT_WHEN_UNKNOWN or getattr(run, name) is not None
+                }
+                merged = replace(existing, **measured)
                 rows[run.run_id] = merged
                 updated.append(merged)
         self.save(rows.values())
@@ -85,6 +93,13 @@ class Ledger:
             for run in self.load()
             if run.lane == lane and run_number(run) is not None
         }
+
+
+def delivered_label(run: ExamRun) -> str:
+    """节点表里“提示送到”一栏的文字。"""
+    if run.note_delivered is None:
+        return "查不到"
+    return "是" if run.note_delivered else "否"
 
 
 def run_number(run: ExamRun) -> int | None:
@@ -126,16 +141,16 @@ def to_markdown(node: str, runs: list[ExamRun], offset_hours: int) -> str:
         "",
         "每跑一次一行。不带卡、带无关的卡的行，同节点的各张卡共用。",
         "",
-        "| 开始 | 情况 | 用的卡 | 运行编号 | 节点过没过 | 轮数 | 用时 | 工具调用（执行 + 验证） | 验证结论 | "
+        "| 开始 | 情况 | 用的卡 | 运行编号 | 节点过没过 | 轮数 | 用时 | 工具调用（执行 + 验证） | 验证结论 | 提示送到 | "
         + " | ".join(pits)
         + " |",
-        "|---|---|---|---|---|---|---|---|---|" + "---|" * len(pits),
+        "|---|---|---|---|---|---|---|---|---|---|" + "---|" * len(pits),
     ]
     for run in sorted(runs, key=lambda item: (item.condition.value, item.card, item.started_at)):
         spent = minutes(run)
         lines.append(
             f"| {_clock(run, offset_hours)} | {run.condition.label} | {run.card} | {run.run_id} | {'过' if run.passed else run.status} | {run.rounds} | "
-            f"{spent} 分钟 | {run.executor_tool_calls} + {run.verifier_tool_calls} | {'、'.join(run.verdicts) or '—'} | "
+            f"{spent} 分钟 | {run.executor_tool_calls} + {run.verifier_tool_calls} | {'、'.join(run.verdicts) or '—'} | {delivered_label(run)} | "
             + " | ".join(str(run.pit_counts.get(name, 0)) for name in pits)
             + " |"
         )

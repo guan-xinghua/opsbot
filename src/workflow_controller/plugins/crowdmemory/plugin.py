@@ -115,6 +115,8 @@ NODE_HISTORY = "node_history"
 NODE_VERDICT_QUERY = "SELECT data FROM run_events WHERE run_id = ? AND event_type = ? ORDER BY id"
 # 节点的结论 → goal.changed 的 operation：passed 目标达成，failed 目标受阻；其余（skipped、stopped）不表达目标
 NODE_OPERATIONS = {"passed": "complete", "failed": "block"}
+RECALL_MODES = ("normal", "all", "none")
+ALWAYS_PUSH_MARKER = ".cm-recall-all"
 NODE_TERMINAL = ("passed", "failed", "skipped", "stopped")
 # 等节点结论：先等一小会儿再查，之后间隔渐长。复核可能很慢——op-develop 里“分析需求”的复核超过了半小时
 # （2026-12-04 实测）——所以上限放到 6 小时。节点终归会随运行结束拿到终态，上限只防运行卡死时会话永远不封存。
@@ -142,14 +144,17 @@ class BridgeSettings:
     history_event_logs: tuple[Path, ...]
     summary_provider: str
     review_failures: bool
+    recall_mode: str = "normal"
+    always_push_marker: str = ALWAYS_PUSH_MARKER
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any] | None) -> BridgeSettings:
         extra = extra or {}
+        recall_mode = _recall_mode(extra.get("recall_mode"))
         return cls(
             endpoint=_absolute(str(extra.get("endpoint") or "")),
             project=str(extra.get("project") or "work").strip()[:256] or "work",
-            inject=_flag(extra.get("inject"), default=True),
+            inject=_flag(extra.get("inject"), default=True) and recall_mode != "none",
             timeout=_positive_number(extra.get("timeout_seconds"), default=2.0),
             write_notes=_flag(extra.get("write_notes"), default=True),
             node_start_push=_flag(extra.get("node_start_push"), default=False),
@@ -162,6 +167,8 @@ class BridgeSettings:
             history_event_logs=_paths(extra.get("history_event_logs")),
             summary_provider=str(extra.get("summary_provider") or "").strip()[:64],
             review_failures=_flag(extra.get("review_failures"), default=False),
+            recall_mode=recall_mode,
+            always_push_marker=_marker_name(extra.get("always_push_marker")),
         )
 
 
@@ -416,6 +423,32 @@ def _flag(value: Any, *, default: bool) -> bool:
     return default
 
 
+def _recall_mode(value: Any) -> str:
+    """``recall_mode``: ``normal``、``all``、``none`` 之一（不分大小写）；其他写法按 ``normal``。"""
+    text = str(value or "").strip().lower()
+    return text if text in RECALL_MODES else "normal"
+
+
+def _marker_name(value: Any) -> str:
+    """``always_push_marker``：一个不带目录的文件名；不是文字、空或带目录的写法按默认值。"""
+    text = value.strip() if isinstance(value, str) else ""
+    if text and text not in {".", ".."} and "/" not in text and os.sep not in text:
+        return text
+    return ALWAYS_PUSH_MARKER
+
+
+def _declare_always_push(where: Path, marker: str) -> bool:
+    """Put the marker file of the ``all`` arm into a graph run's directory (once); False when it could not be written."""
+    path = where / marker
+    try:
+        if not path.exists():
+            path.touch()
+    except OSError:
+        logger.warning("召回方式为 all：标记文件写不进去：%s", path)
+        return False
+    return True
+
+
 def _metadata(session: Any) -> dict[str, Any] | None:
     """The session's plugin metadata store (plugins own their sub-keys); absent on stand-in objects."""
     value = getattr(session, "plugin_metadata", None)
@@ -532,6 +565,17 @@ class CrowdMemoryPlugin(Plugin):
             "endpoint": "记忆服务（Runtime）的 endpoint.json 路径，也可以填它所在的目录；留空则不接入，插件空转。",
             "project": "会话归属的项目，要与卡片适用范围里的 project 一致；卡片按项目隔离。",
             "inject": "命中经验卡时是否注入给 worker。false 是对照组：只上报失败与结局，不推送卡片。",
+            "recall_mode": (
+                "召回方式，三选一。normal：按正常的扣留机制处理（试推的卡掷硬币）。all：跳过扣留、全部下发——"
+                "graph 运行的会话开始时，在它的目录里放一个标记文件（always_push_marker），记忆服务据此对这次运行"
+                "的会话不扣留；记忆服务本机配置的 withhold.none_if_file 要写同一个文件名。每次推送几张、多少字符"
+                "仍由记忆服务的配置定。none：跳过扣留、全部不下发，就是对照组（只上报失败与结局，不推送卡片），"
+                "与 inject 为 false 相同。改了只对此后新开的会话生效。"
+            ),
+            "always_push_marker": (
+                "召回方式为 all 时放在运行目录里的标记文件名（不带目录）；要和记忆服务本机配置 "
+                "withhold.none_if_file 写的一致。"
+            ),
             "timeout_seconds": "单次调用记忆服务的超时（秒）；超时按这次没有召回处理，不影响会话。",
             "write_notes": (
                 "会话里出现“真实的命令失败 → 改了文件或执行了别的命令 → 同一条命令重跑通过”时，是否代写一条经验笔记"
@@ -603,6 +647,17 @@ class CrowdMemoryPlugin(Plugin):
                 "命中卡片时注入给 worker" if settings.inject else "对照组：只上报，不推送卡片",
             )
         )
+        if settings.recall_mode == "all":
+            lines.append(
+                (
+                    "全部下发",
+                    settings.inject,
+                    f"graph 运行的会话开始时在它的目录里放 {settings.always_push_marker}；"
+                    "记忆服务的 withhold.none_if_file 要写同一个文件名"
+                    if settings.inject
+                    else "inject 为 false：不问卡，全部下发不生效",
+                )
+            )
         if settings.node_start_push:
             lines.append(
                 (
@@ -1693,8 +1748,13 @@ class CrowdMemoryPlugin(Plugin):
             ],
             "adapter_version": f"opsbot-crowdmemory/{self.config.version}",
         }
-        if isinstance(cwd, str) and cwd.strip():
-            payload["workspace_root"] = str(Path(cwd).resolve())
+        # what the session reports as its working directory: a graph run's directory (with snapshots the node session
+        # itself works in a workspace of its own), any other session its own directory
+        root = self._work_dir(session)
+        if root is not None:
+            payload["workspace_root"] = str(root.resolve())
+            if self.settings.recall_mode == "all" and getattr(session.config, "run_id", None):
+                _declare_always_push(root.resolve(), self.settings.always_push_marker)
         # the task's dimension values (which operator, which paradigms, which NPU): the Runtime keeps a card with
         # other values out only when the task states the dimension too
         dimensions = read_dimensions(
@@ -1719,9 +1779,9 @@ class CrowdMemoryPlugin(Plugin):
         return True
 
     def _work_dir(self, session: Any) -> Path | None:
-        """Where the session's task runs: for a node of a graph run the run's work dir (the node session's own cwd is
-        not it — the graph engine hands the work dir to the node as a variable, not as a working directory); for any
-        other session its own directory."""
+        """Where the session's task runs: for a node of a graph run the run's work dir, looked up in the run record (with
+        snapshots the node session works in a workspace of its own; without them its own directory is the run's); for
+        any other session its own directory."""
         run_id = getattr(getattr(session, "config", None), "run_id", None)
         resolver = self._ctx.services.events_db_resolver
         if resolver is not None and run_id:

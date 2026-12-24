@@ -249,10 +249,9 @@ def judge(
     luck = (1.0 - rate) ** len(with_card) if no_card and with_card else 1.0
     evidence = f"不带卡 {len(no_card)} 次运行里 {stepped} 次踩了这个坑"
     if with_card:
-        evidence += (
-            f"；带这张卡 {len(with_card)} 次运行里 {stepped_in(with_card)} 次踩到"
-            f"（都没有踩的话，只是碰巧的概率约 {_chance(luck)}）"
-        )
+        evidence += f"；带这张卡 {len(with_card)} 次运行里 {stepped_in(with_card)} 次踩到"
+        if not stepped_in(with_card):
+            evidence += f"，都没有踩坑只是碰巧的概率约 {_chance(luck)}"
     if base_enough and rate < MIN_PIT_RATE:
         # 坑考不出来：不带卡的运行已经够数，踩到它的比例还是太低。这时补跑带卡的运行也没有用，按不通过处理
         outcome = Outcome.REVISE
@@ -345,7 +344,9 @@ def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:
 
 
 def _chance(value: float) -> str:
-    """概率写成百分数：不到 2% 的保留一位小数，免得“不到 1%”被写成“0%”。"""
+    """概率写成百分数：不到 2% 的保留一位小数，不到 0.1% 的直接写“不到 0.1%”，免得被写成“0%”。"""
+    if value < 0.001:
+        return "不到 0.1%"
     return f"{value:.1%}" if value < 0.02 else f"{value:.0%}"
 
 

@@ -213,4 +213,5 @@ def test_a_pit_nobody_steps_in_is_a_fail_even_before_the_card_runs_exist() -> No
 
 def test_a_tiny_chance_is_not_rounded_to_zero() -> None:
     assert _chance(1 / 6**3) == "0.5%"
+    assert _chance((1 / 6) ** 5) == "不到 0.1%"
     assert _chance(1 / 25) == "4%"

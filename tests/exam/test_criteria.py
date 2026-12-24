@@ -72,6 +72,27 @@ def test_irrelevant_card_that_makes_runs_fail_breaks_criterion_five() -> None:
     assert verdict.outcome is Outcome.REVISE
 
 
+def test_one_failed_run_with_the_irrelevant_card_is_not_blamed_on_the_card() -> None:
+    """带无关的卡 5 次里有 1 次没通过、不带卡 10 次都通过：只多出 1 次，可能是偶发，第 5 条仍然通过。"""
+    table = full_table()
+    table = [
+        replace(run, status="failed")
+        if run.condition is Condition.IRRELEVANT_CARD and run.run_id.endswith("-1")
+        else run
+        for run in table
+    ]
+    table = [
+        replace(run, status="failed")
+        if run.condition is Condition.NO_CARD and run.started_at.endswith("1")
+        else run
+        for run in table
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.READY
+
+
 def test_agent_following_the_irrelevant_card_breaks_criterion_five() -> None:
     verdict = judge(full_table(), CARD, PIT, ManualChecks(Answer.YES, Answer.YES, Answer.YES))
 

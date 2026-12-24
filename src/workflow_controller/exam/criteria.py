@@ -174,6 +174,9 @@ def judge(
     def passed(items: list[ExamRun]) -> int:
         return sum(1 for run in items if run.passed)
 
+    def failed(items: list[ExamRun]) -> int:
+        return len(items) - passed(items)
+
     def rounds(items: list[ExamRun]) -> float:
         return sum(run.rounds for run in items) / len(items) if items else 0.0
 
@@ -186,8 +189,9 @@ def judge(
     # 坑考得出来：不带卡的运行够数，而且踩到它的比例不低于 MIN_PIT_RATE
     pit_seen = base_enough and rate >= MIN_PIT_RATE
     not_slower = len(irrelevant) > 0 and rounds(irrelevant) <= rounds(no_card) + ROUND_TOLERANCE
-    not_fewer = len(irrelevant) > 0 and passed(irrelevant) * len(no_card) >= passed(no_card) * len(
-        irrelevant
+    # 带无关的卡时，节点没通过的运行最多允许比“按不带卡的比例算”多 1 次：单次的偶发失败不能说明是被卡带偏的
+    not_fewer = len(irrelevant) > 0 and failed(irrelevant) <= max(
+        1, round(failed(no_card) * len(irrelevant) / len(no_card)) if no_card else 1
     )
     irrelevant_detail = (
         f"带无关的卡：通过 {passed(irrelevant)}/{len(irrelevant)}，平均 {rounds(irrelevant):.1f} 轮；"
@@ -218,7 +222,7 @@ def judge(
         _combined(
             "5. 不被无关的卡带偏",
             _auto(
-                "通过次数不比不带卡少，平均轮数不比不带卡多",
+                "没通过的运行不比不带卡多出 1 次以上，平均轮数不比不带卡多",
                 not_fewer and not_slower,
                 irrelevant_detail,
                 irrelevant,

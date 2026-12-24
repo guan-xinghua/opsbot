@@ -46,7 +46,7 @@ def test_six_criteria_pass_when_card_helps_and_irrelevant_card_does_not_mislead(
 
     assert [item.status for item in verdict.criteria] == [Status.PASSED] * 6
     assert verdict.outcome is Outcome.READY
-    assert "只是碰巧的概率约 1.0%" in verdict.evidence
+    assert "只是碰巧的概率不到 0.1%" in verdict.evidence
 
 
 def test_card_that_does_not_stop_the_pit_is_sent_back_for_one_rewrite() -> None:
@@ -131,12 +131,15 @@ def test_a_pit_that_few_runs_step_in_cannot_be_examined() -> None:
     assert "考不出" in verdict.evidence
 
 
-@pytest.mark.parametrize(("hits", "needed"), [({1, 2, 3}, 9), ({1, 2, 3, 4}, 6)])
+@pytest.mark.parametrize(
+    ("hits", "needed"), [({1, 2, 3, 4, 5}, 11), ({1, 2, 3, 4}, 14), ({1, 2, 3}, 19)]
+)
 def test_the_card_needs_more_runs_when_the_pit_is_less_common(hits: set[int], needed: int) -> None:
-    """坑出现得越少，带卡要跑的次数越多：带卡只有 5 次时结论是运行次数不够。"""
+    """坑不是每次都出现时，带卡要多跑几次，让“只有一半作用”的卡也难靠碰巧通过；坑每次都出现时 5 次就够。"""
     verdict = judge(full_table(hits=hits), CARD, PIT, CHECKED)
 
     assert card_runs_needed(len(hits), 10) == needed
+    assert card_runs_needed(10, 10) == 5
     assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
     assert verdict.criteria[2].status is Status.UNDETERMINED
     assert f"至少要跑 {needed} 次" in verdict.evidence
@@ -174,7 +177,7 @@ def test_a_card_that_never_reaches_the_agent_cannot_go_live() -> None:
     verdict = judge(table, CARD, PIT, CHECKED)
 
     assert verdict.criteria[0].status is Status.FAILED
-    assert "5 次运行里有 5 次没收到" in verdict.criteria[0].detail
+    assert "9 次运行里有 9 次没收到" in verdict.criteria[0].detail
     assert verdict.outcome is Outcome.REVISE
 
 
@@ -204,7 +207,7 @@ def test_a_recalled_card_still_has_to_reach_the_agent() -> None:
     verdict = judge(full_table(), CARD, PIT, UNCHECKED)
 
     assert verdict.criteria[0].title == "1. 报错写得对，卡也送到了代理手里"
-    assert "5 次运行都收到了" in verdict.criteria[0].detail
+    assert "9 次运行都收到了" in verdict.criteria[0].detail
 
 
 def test_a_manual_check_does_not_count_when_its_runs_are_missing() -> None:
@@ -233,6 +236,6 @@ def test_a_pit_nobody_steps_in_is_a_fail_even_before_the_card_runs_exist() -> No
 
 
 def test_a_tiny_chance_is_not_rounded_to_zero() -> None:
-    assert _chance(1 / 6**3) == "0.5%"
+    assert _chance(1 / 6**3) == "约 0.5%"
     assert _chance((1 / 6) ** 5) == "不到 0.1%"
-    assert _chance(1 / 25) == "4%"
+    assert _chance(1 / 25) == "约 4%"

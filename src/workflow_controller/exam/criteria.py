@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 BASE_RUNS = 10
 # 带考卡、带无关的卡，每种情况至少要有这么多次运行
 NEEDED_RUNS = 5
+# 一张“只有一半作用”的卡，会让踩到这个坑的运行比例降到原来的多少
+HALF_EFFECT = 0.5
 # 不带卡时踩到这个坑的运行比例不到这个数，这个坑就考不出来
 MIN_PIT_RATE = 0.30
 # 带卡没踩坑“只是碰巧”的概率，最多允许这么大
@@ -211,12 +213,15 @@ def judge(
             no_card,
             needed=BASE_RUNS,
         ),
-        _auto(
+        Criterion(
             "3. 带卡不踩坑",
-            hit(with_card) == 0,
-            f"带这张卡 {len(with_card)} 次运行里踩到 {stepped_in(with_card)} 次",
-            with_card,
-            needed=need_card,
+            _card_status(with_card, need_card, pit),
+            f"带这张卡 {len(with_card)} 次运行里踩到 {stepped_in(with_card)} 次"
+            + (
+                f"（一次都没踩到；按这个坑出现的比例，至少要跑 {need_card} 次才能说明不是碰巧）"
+                if _card_status(with_card, need_card, pit) is Status.UNDETERMINED
+                else ""
+            ),
         ),
         _manual_over_runs("4. 代理照卡做", manual.followed_card, wants_yes=True, items=with_card),
         _combined(
@@ -255,7 +260,7 @@ def judge(
     if with_card:
         evidence += f"；带这张卡 {len(with_card)} 次运行里 {stepped_in(with_card)} 次踩到"
         if not stepped_in(with_card):
-            evidence += f"，都没有踩坑只是碰巧的概率约 {_chance(luck)}"
+            evidence += f"，都没有踩坑只是碰巧的概率{_chance(luck)}"
     if base_enough and rate < MIN_PIT_RATE:
         # 坑考不出来：不带卡的运行已经够数，踩到它的比例还是太低。这时补跑带卡的运行也没有用，按不通过处理
         outcome = Outcome.REVISE
@@ -330,12 +335,27 @@ def _auto(
     return Criterion(title, Status.PASSED if ok else Status.FAILED, detail)
 
 
+def _card_status(with_card: list[ExamRun], need_card: int, pit: str) -> Status:
+    """第 3 条的结果：带卡踩到过一次就不通过，不用等跑够次数；一次都没踩到时，要跑够 ``need_card`` 次才算通过。"""
+    if not with_card:
+        return Status.UNDETERMINED
+    if any(run.pit_counts.get(pit, 0) for run in with_card):
+        return Status.FAILED
+    return Status.PASSED if len(with_card) >= need_card else Status.UNDETERMINED
+
+
 def card_runs_needed(stepped: int, base: int) -> int:
-    """带这张卡至少要跑几次，才能让“都没踩坑只是碰巧”的概率不超过 CHANCE_LIMIT；按不带卡时踩到的比例算。"""
+    """带这张卡至少要跑几次，才能让下面两种卡靠碰巧通过的概率都不超过 CHANCE_LIMIT；按不带卡时踩到的比例算。
+
+    一种是完全没用的卡：踩坑的比例和不带卡一样。另一种是只有一半作用的卡：踩坑的比例减半。
+    坑不带卡时每次都出现的话，带卡只要踩到一次就不通过，所以仍然只要 NEEDED_RUNS 次。
+    """
     rate = stepped / base if base else 0.0
     if rate <= 0.0 or rate >= 1.0:
         return NEEDED_RUNS
-    return max(NEEDED_RUNS, math.ceil(math.log(CHANCE_LIMIT) / math.log(1.0 - rate)))
+    useless = math.ceil(math.log(CHANCE_LIMIT) / math.log(1.0 - rate))
+    half = math.ceil(math.log(CHANCE_LIMIT) / math.log(1.0 - rate * (1.0 - HALF_EFFECT)))
+    return max(NEEDED_RUNS, useless, half)
 
 
 def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:
@@ -348,10 +368,10 @@ def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:
 
 
 def _chance(value: float) -> str:
-    """概率写成百分数：不到 2% 的保留一位小数，不到 0.1% 的直接写“不到 0.1%”，免得被写成“0%”。"""
+    """概率写成“约 3%”这样的说法：不到 2% 的保留一位小数，不到 0.1% 的直接写“不到 0.1%”，免得被写成“0%”。"""
     if value < 0.001:
         return "不到 0.1%"
-    return f"{value:.1%}" if value < 0.02 else f"{value:.0%}"
+    return f"约 {value:.1%}" if value < 0.02 else f"约 {value:.0%}"
 
 
 def _manual_over_runs(

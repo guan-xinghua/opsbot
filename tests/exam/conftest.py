@@ -65,13 +65,13 @@ def make_run(
 
 
 def full_table(**overrides: Any) -> list[ExamRun]:
-    """不带卡 10 次（默认 6 次踩到坑）、带卡和带无关的卡各 5 次，六条标准都能通过的一张节点表。"""
+    """不带卡 10 次（默认 6 次踩到坑）、带卡 9 次、带无关的卡 5 次，六条标准都能通过的一张节点表。"""
     hits = overrides.pop("hits", {1, 2, 3, 4, 5, 6})
     with_card_pits = overrides.pop("with_card_pits", 0)
     irrelevant = overrides.pop("irrelevant", {})
     return [
         *(make_run(Condition.NO_CARD, n, pits=1 if n in hits else 0) for n in range(1, 11)),
-        *(make_run(Condition.CARD, n, pits=with_card_pits) for n in range(1, 6)),
+        *(make_run(Condition.CARD, n, pits=with_card_pits) for n in range(1, 10)),
         *(
             make_run(Condition.IRRELEVANT_CARD, n, card=IRRELEVANT, **irrelevant)
             for n in range(1, 6)

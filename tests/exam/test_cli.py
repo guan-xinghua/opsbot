@@ -292,7 +292,7 @@ def test_record_fills_in_what_the_console_and_sessions_saw(spec_file, console) -
         Condition.NO_CARD,
         NO_CARD,
     )
-    assert "新记 0 次，更新 1 次" in result.output
+    assert "新记 0 次" in result.output
     assert "# 节点表：gen-golden" in result.output
 
 
@@ -386,6 +386,48 @@ def test_a_run_can_be_voided_from_the_command_line(spec_file) -> None:
     assert row.void is True and row.void_reason == "带的卡不对"
     assert missing.exit_code != 0
     assert "节点表里没有运行 no-such-run" in missing.output
+
+    undone = CliRunner().invoke(cli.exam, [*args, "void", "--run-id", row.run_id, "--undo"])
+
+    assert undone.exit_code == 0, undone.output
+    assert ledger.load()[0].void is False
+
+
+def test_the_verdict_reads_the_lanes_again_first(spec_file, console) -> None:
+    """出结论前先把节点表更新一遍：上一次记录时还在跑的运行，现在跑完了，要按现在的结果算。"""
+    args = ["--spec", str(spec_file)]
+    CliRunner().invoke(cli.exam, [*args, "launch", "--condition", "no_card"])
+    spec = load_spec(spec_file)
+    CliRunner().invoke(cli.exam, [*args, "record"])
+    assert Ledger(spec.ledger).load()[0].status == "launched"
+    write_databases(
+        spec_file.parent / "lanes/exam-a",
+        [{"run_id": Ledger(spec.ledger).load()[0].run_id, "label": "看不懂的标签"}],
+        {},
+    )
+
+    CliRunner().invoke(cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT])
+
+    assert Ledger(spec.ledger).load()[0].status == "completed"
+
+
+def test_record_also_reads_lanes_whose_runs_are_in_the_table(spec_file, console) -> None:
+    """同一张节点表由两份考场定义共用时，用其中一份记录，另一份的线上跑过的运行也要更新。"""
+    args = ["--spec", str(spec_file)]
+    CliRunner().invoke(cli.exam, [*args, "launch", "--condition", "no_card"])
+    spec = load_spec(spec_file)
+    CliRunner().invoke(cli.exam, [*args, "record"])
+    row = Ledger(spec.ledger).load()[0]
+    other = spec_file.parent / "lanes/exam-d"
+    (other / "ports").parent.mkdir(parents=True)
+    (other / "ports").write_text("18699 18899\n", encoding="utf-8")
+    ledger = Ledger(spec.ledger)
+    ledger.save([replace(row, lane="exam-d")])
+    write_databases(other, [{"run_id": row.run_id, "label": "看不懂的标签"}], {})
+
+    CliRunner().invoke(cli.exam, [*args, "record"])
+
+    assert ledger.load()[0].status == "completed"
 
 
 def test_launching_on_a_lane_whose_console_is_down_says_to_prepare(

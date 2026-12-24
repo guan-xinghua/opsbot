@@ -31,7 +31,11 @@ from workflow_controller.exam.checkpoints import (
     read_checkpoints,
     run_work_dir,
 )
-from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
+from workflow_controller.exam.console import (
+    FINISHED_RUN_STATUSES,
+    ConsoleUnavailableError,
+    LaneConsole,
+)
 from workflow_controller.exam.criteria import (
     Answer,
     Delivery,
@@ -44,7 +48,7 @@ from workflow_controller.exam.launcher import ExamLauncher, Launch
 from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
 from workflow_controller.exam.model import Condition, ExamRun
 from workflow_controller.exam.run_reader import RunReader
-from workflow_controller.exam.spec import ExamSpec, load_spec
+from workflow_controller.exam.spec import ExamSpec, LaneSpec, load_spec
 from workflow_controller.exam.starting_state import build_starting_state
 
 # 发起后、还没读到过程数据时，节点表里这一行的状态
@@ -71,6 +75,33 @@ def _spec(ctx: click.Context) -> ExamSpec:
     if ctx.obj["spec"] is None:
         raise click.UsageError("这个命令要知道考场的定义：请加上 --spec <考场定义.yaml>")
     return ctx.obj["spec"]
+
+
+def refresh(spec: ExamSpec) -> int:
+    """把各条线上跑过的运行重新读进节点表，返回还没跑完的运行次数。
+
+    除了考场定义里的线，节点表里已有的行所在的线也读：同一张节点表可以由几份定义共用（比如给同一节点多配一条线），用其中一份定义记录时，别的线上的行也要跟着更新。
+    """
+    ledger = Ledger(spec.ledger)
+    known = {run.run_id: run for run in ledger.load()}
+    state = build_starting_state(spec.starting_state)
+    state_version = state.version if state.has_snapshot else ""
+    lanes = dict(spec.lanes)
+    named = {item.lane for item in lanes.values()}
+    for name in sorted({run.lane for run in known.values() if run.lane} - named):
+        ports_file = spec.lanes_root / name / "ports"
+        if not ports_file.is_file():
+            click.echo(f"节点表里有 {name} 上的运行，但找不到 {ports_file}，这些行没有更新")
+            continue
+        web_port, hook_port = (int(item) for item in ports_file.read_text().split()[:2])
+        lanes[name] = LaneSpec(lane=name, web_port=web_port, hook_port=hook_port)
+    found: list[ExamRun] = []
+    for lane_spec in lanes.values():
+        found += RunReader(spec, lane_spec, state_version).read(known)
+    _, updated = ledger.upsert(found)
+    if updated:
+        click.echo(f"节点表更新了 {len(updated)} 次运行")
+    return sum(1 for run in ledger.load() if run.status not in FINISHED_RUN_STATUSES)
 
 
 @exam.command("prepare")
@@ -205,17 +236,13 @@ def status(ctx: click.Context) -> None:
 @exam.command("record")
 @click.pass_context
 def record(ctx: click.Context) -> None:
-    """把三条线上的运行读进节点表，并打印节点表。"""
+    """把各条线上的运行读进节点表，并打印节点表。"""
     spec = _spec(ctx)
     ledger = Ledger(spec.ledger)
-    known = {run.run_id: run for run in ledger.load()}
-    state = build_starting_state(spec.starting_state)
-    state_version = state.version if state.has_snapshot else ""
-    found: list[ExamRun] = []
-    for lane_spec in spec.lanes.values():
-        found += RunReader(spec, lane_spec, state_version).read(known)
-    added, updated = ledger.upsert(found)
-    click.echo(f"新记 {len(added)} 次，更新 {len(updated)} 次，表里共 {len(ledger.load())} 次")
+    before = len(ledger.load())
+    refresh(spec)
+    after = ledger.load()
+    click.echo(f"新记 {len(after) - before} 次，表里共 {len(after)} 次")
     click.echo(to_markdown(spec.node, ledger.load(), spec.display_utc_offset_hours), nl=False)
 
 
@@ -279,12 +306,15 @@ def verdict(
     delivery: str,
     out: Path | None,
 ) -> None:
-    """按六条标准给一张卡出结论；只用和现在的起始状态、模型一致的行。"""
+    """按六条标准给一张卡出结论；先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。"""
     spec = _spec(ctx)
     state = build_starting_state(spec.starting_state)
+    unfinished = refresh(spec)
+    if unfinished:
+        click.echo(f"有 {unfinished} 次运行还没跑完，没有算进去。")
     runs = current_runs(Ledger(spec.ledger).load(), state.version, spec.run.model)
     result = judge(
-        runs,
+        [run for run in runs if run.status in FINISHED_RUN_STATUSES],
         card,
         pit,
         ManualChecks(Answer(recalled), Answer(followed_card), Answer(followed_irrelevant)),
@@ -299,22 +329,28 @@ def verdict(
 
 @exam.command("void")
 @click.option("--run-id", required=True, help="要作废的运行的编号")
-@click.option("--reason", required=True, help="为什么作废，写进节点表")
+@click.option("--reason", help="为什么作废，写进节点表")
+@click.option("--undo", is_flag=True, help="撤销作废：作废错了的时候用")
 @click.pass_context
-def void(ctx: click.Context, run_id: str, reason: str) -> None:
+def void(ctx: click.Context, run_id: str, reason: str | None, undo: bool) -> None:
     """把一次运行标成作废：出结论时不算它。控制台仍然记得这次运行，所以不能靠删掉节点表里的行来去掉它。"""
     spec = _spec(ctx)
     ledger = Ledger(spec.ledger)
     rows = ledger.load()
     marked = False
+    if undo:
+        if reason:
+            raise click.UsageError("--undo 和 --reason 只能选一个")
+    elif not reason:
+        raise click.UsageError("作废要写原因：--reason")
     for index, run in enumerate(rows):
         if run.run_id == run_id:
-            rows[index] = replace(run, void=True, void_reason=reason)
+            rows[index] = replace(run, void=not undo, void_reason="" if undo else reason)
             marked = True
     if not marked:
         raise click.ClickException(f"节点表里没有运行 {run_id}")
     ledger.save(rows)
-    click.echo(f"运行 {run_id} 已标成作废：{reason}")
+    click.echo(f"运行 {run_id} 已撤销作废" if undo else f"运行 {run_id} 已标成作废：{reason}")
 
 
 @exam.command("checkpoints")

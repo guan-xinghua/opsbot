@@ -133,6 +133,11 @@ class Lane:
         self.note_path.write_text(text, encoding="utf-8")
         return self.note_path
 
+    def note_is_registered(self) -> bool:
+        """这条线的插件配置里登记的是不是“这个节点读这条线的提示文件”。只看，不改。"""
+        _, config = self._read_plugin_config()
+        return config.get("node_start_notes_by_tag") == {self.spec.node: str(self.note_path)}
+
     def register_note(self) -> bool:
         """把“这个节点读这条线的提示文件”登记到这条线的插件配置里；登记变了才写文件，返回有没有改。
 

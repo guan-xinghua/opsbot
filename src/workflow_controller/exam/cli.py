@@ -113,18 +113,25 @@ def prepare(ctx: click.Context) -> None:
         f"工作流：{ExamLauncher(spec, build_starting_state(spec.starting_state)).prepare_workflow()}"
     )
     for lane_spec in spec.lanes.values():
-        changed = Lane(spec, lane_spec).register_note()
         console = LaneConsole(spec, lane_spec)
+        lane = Lane(spec, lane_spec)
+        if console.healthy() and console.unfinished_runs():
+            # 这条线上还有运行在跑：控制台不能重启，登记也不能改。改了的话，这条线上正在跑的运行和
+            # 原来的考场就对不上（12 月 24 日出过一次：给别的节点登记时，把这条线原来登记的提示
+            # 换掉了，原来的考场在这条线上就发不起运行）。
+            if lane.note_is_registered():
+                click.echo(f"{lane_spec.lane}：有运行还没结束，控制台没有重启")
+            else:
+                click.echo(
+                    f"{lane_spec.lane}：有运行还没结束，控制台没有重启，这条线的提示登记也没有改；"
+                    "等它结束后再运行一次 prepare"
+                )
+            continue
+        changed = lane.register_note()
         if not console.healthy():
             click.echo(console.start())
             ready = console.wait_ready()
             click.echo(f"{lane_spec.lane}：控制台{'已就绪' if ready else '没有就绪'}")
-        elif console.unfinished_runs():
-            if changed:
-                raise click.ClickException(
-                    f"{lane_spec.lane} 上有运行还没结束，控制台不能重启，新的提示登记要等它结束后再运行一次 prepare 才生效"
-                )
-            click.echo(f"{lane_spec.lane}：有运行还没结束，控制台没有重启")
         else:
             console.stop()
             click.echo(console.start())

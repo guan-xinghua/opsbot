@@ -190,25 +190,38 @@ def test_prepare_leaves_a_console_with_unfinished_runs_alone(spec_file, monkeypa
     assert result.output.count("控制台没有重启") == 3
 
 
-def test_prepare_refuses_a_changed_registration_on_a_lane_with_unfinished_runs(
+def test_prepare_leaves_the_registration_of_a_lane_with_unfinished_runs_alone(
     spec_file, monkeypatch
 ) -> None:
     spec = load_spec(spec_file)
+    for lane_spec in spec.lanes.values():
+        each = cli.Lane(spec, lane_spec)
+        each.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+        each.plugin_config.write_text("enabled: true\n", encoding="utf-8")
     lane = cli.Lane(spec, spec.lanes[Condition.NO_CARD])
-    lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
-    lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
     monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
     monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
-    monkeypatch.setattr(cli.LaneConsole, "unfinished_runs", lambda self: [{"status": "running"}])
+    busy = spec.lanes[Condition.NO_CARD].lane
+    monkeypatch.setattr(
+        cli.LaneConsole,
+        "unfinished_runs",
+        lambda self: [{"status": "running"}] if self._lane.lane == busy else [],
+    )
     touched = []
     monkeypatch.setattr(cli.LaneConsole, "stop", lambda self: touched.append("stop"))
     monkeypatch.setattr(cli.LaneConsole, "start", lambda self: touched.append("start"))
 
     result = CliRunner().invoke(cli.exam, ["--spec", str(spec_file), "prepare"])
 
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output
     assert "等它结束后再运行一次 prepare" in result.output
-    assert touched == []
+    # 有运行的那条线不动；另外两条线照常重启
+    assert touched == ["stop", "start", "stop", "start"]
+    # 正在跑的运行还按原来的登记走：这条线的登记没有被换成别的考场的
+    assert yaml.safe_load(lane.plugin_config.read_text(encoding="utf-8")) == {"enabled": True}
+    # 别的线上没有运行，照常登记
+    other = cli.Lane(spec, spec.lanes[Condition.CARD])
+    assert other.note_is_registered()
 
 
 def test_launch_starts_each_condition_with_its_own_card_and_a_fresh_state(

@@ -25,6 +25,7 @@ from workflow_controller.exam.criteria import (
     Outcome,
     Status,
     _chance,
+    card_runs_needed,
     format_verdict,
     judge,
 )
@@ -45,7 +46,7 @@ def test_six_criteria_pass_when_card_helps_and_irrelevant_card_does_not_mislead(
 
     assert [item.status for item in verdict.criteria] == [Status.PASSED] * 6
     assert verdict.outcome is Outcome.READY
-    assert "只是碰巧的概率约 4%" in verdict.evidence
+    assert "只是碰巧的概率约 1.0%" in verdict.evidence
 
 
 def test_card_that_does_not_stop_the_pit_is_sent_back_for_one_rewrite() -> None:
@@ -67,7 +68,7 @@ def test_irrelevant_card_that_makes_runs_fail_breaks_criterion_five() -> None:
     verdict = judge(full_table(irrelevant={"passed": False}), CARD, PIT, CHECKED)
 
     assert verdict.criteria[4].status is Status.FAILED
-    assert "通过 0/3" in verdict.criteria[4].detail
+    assert "通过 0/5" in verdict.criteria[4].detail
     assert verdict.outcome is Outcome.REVISE
 
 
@@ -100,11 +101,24 @@ def test_an_empty_table_says_so_instead_of_talking_about_luck() -> None:
     assert "没有和现在的起始状态、模型一致的行" in verdict.evidence
 
 
-def test_weak_evidence_is_pointed_out_but_the_card_can_still_go_live() -> None:
+def test_a_pit_that_few_runs_step_in_cannot_be_examined() -> None:
+    """不带卡的运行够数了，踩到这个坑的还不到 30%：考不出来，按不通过处理。"""
     verdict = judge(full_table(hits={3}), CARD, PIT, CHECKED)
 
-    assert verdict.outcome is Outcome.READY
-    assert "证据薄弱" in verdict.evidence
+    assert verdict.outcome is Outcome.REVISE
+    assert verdict.criteria[1].status is Status.FAILED
+    assert "考不出" in verdict.evidence
+
+
+@pytest.mark.parametrize(("hits", "needed"), [({1, 2, 3}, 9), ({1, 2, 3, 4}, 6)])
+def test_the_card_needs_more_runs_when_the_pit_is_less_common(hits: set[int], needed: int) -> None:
+    """坑出现得越少，带卡要跑的次数越多：带卡只有 5 次时结论是运行次数不够。"""
+    verdict = judge(full_table(hits=hits), CARD, PIT, CHECKED)
+
+    assert card_runs_needed(len(hits), 10) == needed
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert verdict.criteria[2].status is Status.UNDETERMINED
+    assert f"至少要跑 {needed} 次" in verdict.evidence
 
 
 def test_other_cards_in_the_same_table_are_ignored() -> None:
@@ -139,7 +153,7 @@ def test_a_card_that_never_reaches_the_agent_cannot_go_live() -> None:
     verdict = judge(table, CARD, PIT, CHECKED)
 
     assert verdict.criteria[0].status is Status.FAILED
-    assert "3 次运行里有 3 次没收到" in verdict.criteria[0].detail
+    assert "5 次运行里有 5 次没收到" in verdict.criteria[0].detail
     assert verdict.outcome is Outcome.REVISE
 
 
@@ -169,7 +183,7 @@ def test_a_recalled_card_still_has_to_reach_the_agent() -> None:
     verdict = judge(full_table(), CARD, PIT, UNCHECKED)
 
     assert verdict.criteria[0].title == "1. 报错写得对，卡也送到了代理手里"
-    assert "3 次运行都收到了" in verdict.criteria[0].detail
+    assert "5 次运行都收到了" in verdict.criteria[0].detail
 
 
 def test_a_manual_check_does_not_count_when_its_runs_are_missing() -> None:

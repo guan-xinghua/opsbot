@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -25,10 +26,14 @@ from workflow_controller.exam.model import Condition, ExamRun
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-# 每种情况至少要有几次运行才能判定
-NEEDED_RUNS = 3
-# 带卡不踩坑“只是碰巧”的概率超过这个数，提示证据薄弱（仍然可以上线，留到以后打磨）
-WEAK_EVIDENCE = 0.20
+# 不带卡的运行至少要有这么多次，才能量准“这个坑多常出现”
+BASE_RUNS = 10
+# 带考卡、带无关的卡，每种情况至少要有这么多次运行
+NEEDED_RUNS = 5
+# 不带卡时踩到这个坑的运行比例不到这个数，这个坑就考不出来
+MIN_PIT_RATE = 0.30
+# 带卡没踩坑“只是碰巧”的概率，最多允许这么大
+CHANCE_LIMIT = 0.05
 # 带无关的卡时，平均轮数允许比不带卡多这么多
 ROUND_TOLERANCE = 1.0
 
@@ -101,7 +106,10 @@ _OUTCOME_LABELS = {
 _OUTCOME_ADVICE = {
     Outcome.READY: "卡在考场里通过了。",
     Outcome.REVISE: "退回改一次卡，再考一次；再不过就不出这张卡。",
-    Outcome.INSUFFICIENT_RUNS: f"每种情况至少要有 {NEEDED_RUNS} 次运行，补跑后再出结论。",
+    Outcome.INSUFFICIENT_RUNS: (
+        f"不带卡至少 {BASE_RUNS} 次，带考卡至少 {NEEDED_RUNS} 次（按这个坑出现的比例可能还要多），"
+        f"带无关的卡至少 {NEEDED_RUNS} 次；补跑后再出结论。"
+    ),
     Outcome.UNDETERMINED: "把还没有人工核对的条目核对完，再出结论。",
 }
 
@@ -156,7 +164,6 @@ def judge(
     no_card = [run for run in runs if run.condition is Condition.NO_CARD]
     with_card = [run for run in runs if run.condition is Condition.CARD and run.card == card]
     irrelevant = [run for run in runs if run.condition is Condition.IRRELEVANT_CARD]
-    enough = all(len(items) >= NEEDED_RUNS for items in (no_card, with_card, irrelevant))
 
     def hit(items: list[ExamRun]) -> int:
         return sum(run.pit_counts.get(pit, 0) for run in items)
@@ -170,7 +177,14 @@ def judge(
     def rounds(items: list[ExamRun]) -> float:
         return sum(run.rounds for run in items) / len(items) if items else 0.0
 
-    pit_seen = hit(no_card) >= 1
+    stepped = stepped_in(no_card)
+    # 不带卡时踩到这个坑的运行比例
+    rate = stepped / len(no_card) if no_card else 0.0
+    need_card = card_runs_needed(stepped, len(no_card))
+    base_enough = len(no_card) >= BASE_RUNS
+
+    # 坑考得出来：不带卡的运行够数，而且踩到它的比例不低于 MIN_PIT_RATE
+    pit_seen = base_enough and rate >= MIN_PIT_RATE
     not_slower = len(irrelevant) > 0 and rounds(irrelevant) <= rounds(no_card) + ROUND_TOLERANCE
     not_fewer = len(irrelevant) > 0 and passed(irrelevant) * len(no_card) >= passed(no_card) * len(
         irrelevant
@@ -182,17 +196,23 @@ def judge(
     criteria = (
         first_card_criterion(manual.recalled, with_card, delivery),
         _auto(
-            "2. 坑考得出来（不带卡时至少踩到 1 次）",
+            "2. 坑考得出来（不带卡时至少 30% 的运行会踩到）",
             pit_seen,
-            f"不带卡 {len(no_card)} 次运行里踩到 {stepped_in(no_card)} 次，共出现 {hit(no_card)} 处"
-            + ("" if pit_seen else "；这个坑不带卡都没人踩，考不出这张卡有没有用"),
+            f"不带卡 {len(no_card)} 次运行里踩到 {stepped} 次，共出现 {hit(no_card)} 处"
+            + (
+                ""
+                if pit_seen
+                else f"；踩到的运行不到 {MIN_PIT_RATE:.0%}，这个坑考不出这张卡有没有用"
+            ),
             no_card,
+            needed=BASE_RUNS,
         ),
         _auto(
             "3. 带卡不踩坑",
-            len(with_card) > 0 and hit(with_card) == 0,
+            hit(with_card) == 0,
             f"带这张卡 {len(with_card)} 次运行里踩到 {stepped_in(with_card)} 次",
             with_card,
+            needed=need_card,
         ),
         _manual_over_runs("4. 代理照卡做", manual.followed_card, wants_yes=True, items=with_card),
         _combined(
@@ -226,23 +246,21 @@ def judge(
             Outcome.INSUFFICIENT_RUNS,
             "节点表里没有和现在的起始状态、模型一致的行",
         )
-    stepped = sum(1 for run in no_card if run.pit_counts.get(pit, 0))
-    luck = (
-        ((len(no_card) - stepped) / len(no_card)) ** len(with_card)
-        if no_card and with_card
-        else 1.0
-    )
+    luck = (1.0 - rate) ** len(with_card) if no_card and with_card else 1.0
     evidence = f"不带卡 {len(no_card)} 次运行里 {stepped} 次踩了这个坑"
     if with_card:
-        evidence += f"；带这张卡 {len(with_card)} 次运行都没踩坑，只是碰巧的概率约 {_chance(luck)}"
-    if luck > WEAK_EVIDENCE and all(item.status is Status.PASSED for item in criteria):
-        evidence += "。证据薄弱：不带卡时踩坑的人本来就少，这次通过可能只是碰巧（仍然可以上线，留到以后打磨）"
-    if len(no_card) >= NEEDED_RUNS and not pit_seen:
-        # 坑考不出来：不带卡的运行已经够数，都没有人踩。这时补跑带卡的运行也没有用，按不通过处理
+        evidence += (
+            f"；带这张卡 {len(with_card)} 次运行里 {stepped_in(with_card)} 次踩到"
+            f"（都没有踩的话，只是碰巧的概率约 {_chance(luck)}）"
+        )
+    if base_enough and rate < MIN_PIT_RATE:
+        # 坑考不出来：不带卡的运行已经够数，踩到它的比例还是太低。这时补跑带卡的运行也没有用，按不通过处理
         outcome = Outcome.REVISE
-        evidence += "。这个坑不带卡都没人踩，考不出这张卡有没有用，按不通过处理"
-    elif not enough:
+        evidence += "。这个坑不带卡时很少有人踩，考不出这张卡有没有用，按不通过处理"
+    elif not base_enough or len(with_card) < need_card or len(irrelevant) < NEEDED_RUNS:
         outcome = Outcome.INSUFFICIENT_RUNS
+        if base_enough and len(with_card) < need_card:
+            evidence += f"。按这个坑出现的比例，带这张卡至少要跑 {need_card} 次"
     elif any(item.status is Status.UNDETERMINED for item in criteria):
         outcome = Outcome.UNDETERMINED
     elif any(item.status is Status.FAILED for item in criteria):
@@ -298,11 +316,23 @@ def _delivered(title: str, items: list[ExamRun]) -> Criterion:
     return Criterion(title, Status.PASSED, f"{len(items)} 次运行都收到了")
 
 
-def _auto(title: str, ok: bool, detail: str, items: list[ExamRun]) -> Criterion:
-    """从表里算出来的一条标准；这一组的运行次数不够时不判定。"""
-    if len(items) < NEEDED_RUNS:
-        return Criterion(title, Status.UNDETERMINED, f"{detail}（这一组运行次数不够）")
+def _auto(
+    title: str, ok: bool, detail: str, items: list[ExamRun], *, needed: int = NEEDED_RUNS
+) -> Criterion:
+    """从表里算出来的一条标准；这一组的运行次数不到 ``needed`` 时不判定。"""
+    if len(items) < needed:
+        return Criterion(
+            title, Status.UNDETERMINED, f"{detail}（这一组运行次数不够，至少 {needed} 次）"
+        )
     return Criterion(title, Status.PASSED if ok else Status.FAILED, detail)
+
+
+def card_runs_needed(stepped: int, base: int) -> int:
+    """带这张卡至少要跑几次，才能让“都没踩坑只是碰巧”的概率不超过 CHANCE_LIMIT；按不带卡时踩到的比例算。"""
+    rate = stepped / base if base else 0.0
+    if rate <= 0.0 or rate >= 1.0:
+        return NEEDED_RUNS
+    return max(NEEDED_RUNS, math.ceil(math.log(CHANCE_LIMIT) / math.log(1.0 - rate)))
 
 
 def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:

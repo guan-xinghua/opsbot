@@ -333,7 +333,7 @@ def test_verdict_needs_the_runs_and_the_manual_checks(spec_file, console, tmp_pa
         [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--recalled", "yes"],
     )
     assert (
-        "| 通过 | 自己的坑能召回自己：人工核对：是；节点开始时提示送到了代理手里：3 次运行都收到了 |"
+        "| 通过 | 自己的坑能召回自己：人工核对：是；节点开始时提示送到了代理手里：5 次运行都收到了 |"
         in arrived.output
     )
 

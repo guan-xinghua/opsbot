@@ -1498,7 +1498,9 @@ def _timeline(exposures, sessions, cards, notes, pits, shared: set[str]) -> list
                 # a recall helped when it was this card's pit (a card with signatures is matched by one only it
                 # claims), the agent got out of it and the same error did not come straight back
                 out = pit.get("recovered") if pit else None
-                on_target = bool(_identifying(card, shared) & set(pit["signatures"]))
+                # no pit at that moment (its record has not arrived, or this session's cannot be read): nothing
+                # to match the card against and no way out to time, so the recall is told as neither help nor harm
+                on_target = bool(pit and _identifying(card, shared) & set(pit["signatures"]))
                 event.update(
                     kind="recall",
                     recovered_in=round(out - pit["at"]) if out else None,

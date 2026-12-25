@@ -215,6 +215,17 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
         "endpoint": "记忆服务（Runtime）的 endpoint.json 路径，也可以填它所在的目录；留空则不接入，插件空转。",
         "project": "会话归属的项目，要与卡片适用范围里的 project 一致；卡片按项目隔离。",
         "inject": "命中经验卡时是否注入给 worker。false 是对照组：只上报失败与结局，不推送卡片。",
+        "recall_mode": (
+            "召回方式，三选一。normal：按正常的扣留机制处理（试推的卡掷硬币）。all：跳过扣留、全部下发——"
+            "graph 运行的会话开始时，在它的目录里放一个标记文件（always_push_marker），记忆服务据此对这次运行"
+            "的会话不扣留；记忆服务本机配置的 withhold.none_if_file 要写同一个文件名。每次推送几张、多少字符"
+            "仍由记忆服务的配置定。none：跳过扣留、全部不下发，就是对照组（只上报失败与结局，不推送卡片），"
+            "与 inject 为 false 相同。改了只对此后新开的会话生效。"
+        ),
+        "always_push_marker": (
+            "召回方式为 all 时放在运行目录里的标记文件名（不带目录）；要和记忆服务本机配置 "
+            "withhold.none_if_file 写的一致。"
+        ),
         "timeout_seconds": "单次调用记忆服务的超时（秒）；超时按这次没有召回处理，不影响会话。",
         "write_notes": (
             "会话里出现“真实的命令失败 → 改了文件或执行了别的命令 → 同一条命令重跑通过”时，是否代写一条经验笔记"

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime
 import shutil
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -196,6 +197,7 @@ def launch(
     state = build_starting_state(spec.starting_state)
     if not state.has_snapshot:
         raise click.UsageError("起始状态还没有快照：先运行 workflow-controller-exam snapshot")
+    require_free_space(spec)
     launcher = ExamLauncher(spec, state)
     for condition in chosen:
         taken = ledger.taken_numbers(spec.lanes[condition].lane)
@@ -214,6 +216,51 @@ def launch(
                 f"{result.condition.label} 第 {result.number} 次：运行 {result.run_id or '（控制台没有返回编号）'}，"
                 f"目录 {result.work_dir}"
             )
+
+
+def require_free_space(spec: ExamSpec) -> None:
+    """考场线所在的磁盘剩下的空间不到考场定义里的 ``min_free_gb`` 时，不发起运行。"""
+    free_gb = shutil.disk_usage(spec.lanes_root).free / 1024**3
+    if free_gb < spec.min_free_gb:
+        raise click.ClickException(
+            f"考场线所在的磁盘（{spec.lanes_root}）只剩 {free_gb:.0f} G，不到 {spec.min_free_gb:.0f} G，不发起运行。"
+            "先用 workflow-controller-exam prune 清理已经记进节点表的运行目录，或者等空间回来"
+        )
+
+
+@exam.command("wait")
+@click.option("--timeout", default=240.0, show_default=True, help="最多等多少分钟")
+@click.option("--interval", default=30.0, show_default=True, help="隔多少秒看一次")
+@click.pass_context
+def wait(ctx: click.Context, timeout: float, interval: float) -> None:
+    """等这个考场的三条线上没有没结束的运行，最后把节点表更新一遍。"""
+    spec = _spec(ctx)
+    deadline = time.monotonic() + timeout * 60
+    shown: int | None = None
+    while True:
+        unfinished = unfinished_runs(spec)
+        if sum(unfinished.values()) == 0:
+            click.echo(f"{time.strftime('%H:%M:%S')} 都跑完了；节点表更新了 {refresh(spec)} 次运行")
+            return
+        if shown != sum(unfinished.values()):
+            shown = sum(unfinished.values())
+            click.echo(
+                f"{time.strftime('%H:%M:%S')} 还有 {shown} 次运行没结束："
+                + "，".join(f"{lane} {count} 次" for lane, count in unfinished.items() if count)
+            )
+        if time.monotonic() >= deadline:
+            raise click.ClickException(f"等了 {timeout:.0f} 分钟，还有 {shown} 次运行没结束")
+        time.sleep(interval)
+
+
+def unfinished_runs(spec: ExamSpec) -> dict[str, int]:
+    """每条考场线上还没结束的运行数；控制台没在运行的线算 0 次。"""
+    counts = {}
+    for lane_spec in spec.lanes.values():
+        console = LaneConsole(spec, lane_spec)
+        if console.healthy():
+            counts[lane_spec.lane] = len(console.unfinished_runs())
+    return counts
 
 
 @exam.command("status")

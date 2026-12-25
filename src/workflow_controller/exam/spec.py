@@ -100,6 +100,9 @@ class ExamSpec:
     console_log: str | None = None
     display_utc_offset_hours: int = 8
     tmp_dir: Path | None = None
+    # 发起运行以前，考场线所在磁盘至少要剩下这么多空间（单位 G）。考场数据盘是多人共用的，
+    # 空间不够时发起的运行会写到一半失败
+    min_free_gb: float = 40.0
 
     @property
     def workflow_path(self) -> Path:
@@ -160,7 +163,7 @@ def load_spec(path: Path) -> ExamSpec:
     console_raw: dict[str, Any] = raw["console"]
     state_raw: dict[str, Any] = raw["starting_state"]
     run_raw: dict[str, Any] = raw["run"]
-    return ExamSpec(
+    spec = ExamSpec(
         node=str(raw["node"]),
         lanes_root=lanes_root,
         ledger=local(raw["ledger"]),
@@ -194,4 +197,31 @@ def load_spec(path: Path) -> ExamSpec:
         console_log=_log_template(raw.get("console_log"), base, lanes_root),
         display_utc_offset_hours=int(raw.get("display_utc_offset_hours", 8)),
         tmp_dir=local(raw["tmp_dir"]) if raw.get("tmp_dir") else None,
+        min_free_gb=float(raw.get("min_free_gb", 40.0)),
     )
+    check_lane_ports(spec.lanes, spec.lanes_root)
+    return spec
+
+
+def check_lane_ports(lanes: dict[Condition, LaneSpec], lanes_root: Path) -> None:
+    """考场定义里每条线写的端口，要和这条线的目录里 ``ports`` 文件记的一致。
+
+    线的目录还没建的时候（``ports`` 文件不存在）不检查。复用一份定义给另一组线时，容易只改了线的名字、
+    没改端口，结果提示登记到了别的线的控制台上；所以两处对不上时直接报错。
+    """
+    for lane in lanes.values():
+        ports_file = lanes_root / lane.lane / "ports"
+        if not ports_file.is_file():
+            continue
+        try:
+            recorded = tuple(
+                int(item) for item in ports_file.read_text(encoding="utf-8").split()[:2]
+            )
+        except ValueError as error:
+            raise ValueError(f"{ports_file} 里不是两个数字（控制台端口、钩子端口）") from error
+        if recorded != (lane.web_port, lane.hook_port):
+            raise ValueError(
+                f"考场线 {lane.lane} 的端口对不上：定义里写的是 {lane.web_port}、{lane.hook_port}，"
+                f"{ports_file} 里记的是 {'、'.join(str(item) for item in recorded)}。"
+                "复用别的考场线的定义时，线的名字和端口要一起改"
+            )

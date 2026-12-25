@@ -460,3 +460,80 @@ def test_launching_on_a_lane_whose_console_is_down_says_to_prepare(
     assert done.exit_code != 0
     assert "这条考场线的控制台没在运行，先运行 workflow-controller-exam prepare" in done.output
     assert "Traceback" not in done.output
+
+
+def test_launch_refuses_when_the_disk_is_nearly_full(spec_file, console, monkeypatch) -> None:
+    """考场线所在的磁盘剩得不多时不发起运行，并说明剩了多少。"""
+    monkeypatch.setattr(
+        cli.shutil,
+        "disk_usage",
+        lambda path: type("Usage", (), {"free": 12 * 1024**3})(),
+    )
+
+    result = CliRunner().invoke(
+        cli.exam, ["--spec", str(spec_file), "launch", "--condition", "no_card"]
+    )
+
+    assert result.exit_code != 0
+    assert "只剩 12 G，不到 40 G，不发起运行" in result.output
+    assert console == []
+
+
+def test_launch_goes_ahead_when_the_disk_has_enough_space(spec_file, console) -> None:
+    """剩下的空间够时照常发起；考场定义里可以改这个线。"""
+    result = CliRunner().invoke(
+        cli.exam, ["--spec", str(spec_file), "launch", "--condition", "no_card"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(console) == 1
+
+
+def test_wait_returns_when_every_run_has_finished_and_refreshes_the_table(
+    spec_file, monkeypatch
+) -> None:
+    monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
+    monkeypatch.setattr(cli.LaneConsole, "unfinished_runs", lambda self: [])
+    refreshed = []
+    monkeypatch.setattr(cli, "refresh", lambda spec: refreshed.append(spec.node) or 3)
+
+    result = CliRunner().invoke(cli.exam, ["--spec", str(spec_file), "wait"])
+
+    assert result.exit_code == 0, result.output
+    assert "都跑完了" in result.output and "节点表更新了 3 次运行" in result.output
+    assert refreshed == ["gen-golden"]
+
+
+def test_wait_reports_what_is_still_running_and_gives_up_after_the_timeout(
+    spec_file, monkeypatch
+) -> None:
+    busy = "exam-b"
+    monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
+    monkeypatch.setattr(
+        cli.LaneConsole,
+        "unfinished_runs",
+        lambda self: [{"status": "running"}] * 2 if self._lane.lane == busy else [],
+    )
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+
+    result = CliRunner().invoke(
+        cli.exam, ["--spec", str(spec_file), "wait", "--timeout", "0", "--interval", "0"]
+    )
+
+    assert result.exit_code != 0
+    assert "还有 2 次运行没结束：exam-b 2 次" in result.output
+    assert "等了 0 分钟" in result.output
+
+
+def test_a_spec_whose_lane_ports_disagree_with_the_lane_directory_is_rejected(spec_file) -> None:
+    """复用别的线的定义时只改了名字、没改端口：读定义时就报错。"""
+    ports = spec_file.parent / "lanes/exam-b/ports"
+    ports.write_text("19999 18861\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"考场线 exam-b 的端口对不上.*19999"):
+        load_spec(spec_file)
+
+
+def test_lane_ports_are_checked_only_when_the_lane_directory_records_them(spec_file) -> None:
+    """线的目录里没有 ports 文件时不检查，线还没建好的环境里也能读定义。"""
+    load_spec(spec_file)

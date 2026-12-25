@@ -317,7 +317,7 @@ history_event_logs: "" # 运行页“此前 N 次运行”的对照要读的别�
 
 `node_start_notes_file` 默认留空，即不插入固定提示。它不依赖 `node_start_push`，也不依赖卡库；填的是绝对路径，每次用到时现读，所以改了文件内容不用重启，改路径则保存后生效。
 
-`dimension_sources` 默认留空，即不报任务维度。填了之后，插件在每次创建 Runtime 会话时从运行目录读几个文件，把读到的值放进 `session.start` 的 `dimensions`。运行目录是 graph 运行的工作目录（从运行记录里查；节点会话自己的 cwd 是空的，工作目录是以变量交给节点的），不在 graph 运行里的会话才用它自己的 cwd：
+`dimension_sources` 默认留空，即不报任务维度。填了之后，插件在每次创建 Runtime 会话时从运行目录读几个文件，把读到的值放进 `session.start` 的 `dimensions`。运行目录是 graph 运行的工作目录（从运行记录里查：不带快照时节点会话自己的 cwd 就是它，带快照时节点会话在自己的工作区里干活、cwd 不是它），不在 graph 运行里的会话才用它自己的 cwd：
 
 ```yaml
 operator: {file: spec/spec.yaml, path: op.name}       # 标量：正在开发的算子
@@ -339,6 +339,12 @@ npu_arch: {file: npu-arch.json, path: [npu_arch, arch]}  # 标量：跑测试的
 
 
 设置页里改这几项并保存后立即生效（内核保存后会调用插件的 `apply_config()`），不需要停用再启用插件；换 `endpoint` 或 `timeout_seconds` 时插件会换一个新的连接。`inject` 从 true 改成 false 对已在跑的会话也立即生效；从 false 改成 true 只对此后新开的会话生效，因为 Runtime 会话能否接收注入是在它开始时就定下的。
+
+**召回方式（`recall_mode`），三选一。** `normal`：按正常的扣留机制处理，试推的卡掷硬币。`all`：跳过扣留、全部下发——graph 运行的会话开始时，插件在运行目录里放一个标记文件（`always_push_marker`，默认 `.cm-recall-all`），并在 `session.start` 里把这个目录报给记忆服务；记忆服务的本机配置 `withhold.none_if_file` 写同一个文件名时，这次运行的会话就不被扣留。每次推送几张、多少字符仍由记忆服务的配置定，候选卡多于名额时要把它调大。`none`：跳过扣留、全部不下发，就是对照组，与 `inject: false` 相同。它是这条控制台的设置，改了只对此后新开的会话生效；只想让某一次运行全部下发时，在起跑前往那个运行目录里放同一个标记文件即可，不用改这里。
+
+
+graph 会话在 `session.start` 里报的工作目录是运行目录（不带快照时也是它自己的 cwd；带快照时它自己的 cwd 是工作区目录，所以一律从运行记录里查）；本插件不声明 `workspace_snapshot`，记忆服务不会因此给这些会话拍快照。
+
 
 `endpoint.json` 每次请求重新读取，Runtime 重启（换 socket 或 token）无需重启 Workflow Controller。端点信任规则与官方客户端相同：`endpoint.json` 与 token 文件都是本用户所有的普通文件，前者不可被组或其他用户写，后者仅本用户可读，且 token 文件必须落在 `endpoint.json` 所在目录内。Runtime 与 Workflow Controller 需同 UID 运行（Runtime 校验 UDS 对端 UID）。
 

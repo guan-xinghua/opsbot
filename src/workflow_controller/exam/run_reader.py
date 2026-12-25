@@ -21,6 +21,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,9 +29,10 @@ from typing import TYPE_CHECKING, Any
 from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
 from workflow_controller.exam.delivery import delivered_in_log, delivered_in_view
 from workflow_controller.exam.model import NO_CARD, NO_VERDICT_LINE, Condition, ExamRun
+from workflow_controller.plugins.crowdmemory.failures import observe
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterator
 
     from workflow_controller.exam.spec import ExamSpec, LaneSpec
 
@@ -66,6 +68,14 @@ def _parts(connection: sqlite3.Connection, session: str) -> list[dict[str, Any]]
     return items
 
 
+# 助手那边每次工具调用后，钩子会向插件报告的工具
+TRACKED_TOOLS = frozenset(
+    {"bash", "shell", "edit", "write", "multiedit", "applypatch", "apply_patch", "notebookedit"}
+)
+# 一次工具调用在会话记录里的编号；旧一点的记录写法不同
+CALL_ID_KEYS = ("callID", "call_id")
+
+
 @dataclass(frozen=True)
 class Session:
     """一次运行里的一个会话：执行还是验证，控制台自己的会话编号，助手那边的会话编号。"""
@@ -81,6 +91,16 @@ class Trace:
 
     prompt: str
     steps: tuple[dict[str, str], ...]
+
+
+@dataclass(frozen=True)
+class FailedCall:
+    """一次运行里一次失败的工具调用：插件会把它报给经验服务的那一段输出（``tail``）。"""
+
+    role: str
+    tool: str
+    command: str
+    tail: str
 
 
 class RunReader:
@@ -151,39 +171,98 @@ class RunReader:
         ``steps`` 里每一项是一个工具调用（``tool``、``input``、``output``）或者代理说的一段话（``said``）。
         会话记录已经不在了的运行不在结果里。
         """
+        found: dict[str, Trace] = {}
+        with self._opened(run_ids) as opened:
+            if opened is None:
+                return {}
+            opencode, sessions = opened
+            for run_id, by_role in sessions.items():
+                natives = [item.native for item in by_role if item.role == "executor"]
+                if natives:
+                    found[run_id] = self._trace(opencode, natives)
+        return found
+
+    def failed_calls(self, run_ids: Collection[str], pattern: str) -> dict[str, list[FailedCall]]:
+        """几次运行里，输出里搜得到 ``pattern``、并且失败了的工具调用：经验服务会收到这些失败。
+
+        哪次调用算失败，和插件收到钩子的报告后认定的完全一样（``failures.observe``）。
+        会话记录已经不在了的运行不在结果里。
+        """
+        found: dict[str, list[FailedCall]] = {}
+        with self._opened(run_ids) as opened:
+            if opened is None:
+                return {}
+            opencode, sessions = opened
+            for run_id, by_role in sessions.items():
+                # 会话记录还在的运行都给出一项，哪怕这一次失败也没有：调用方靠它分清“没有失败”和“记录找不到了”
+                found[run_id] = [
+                    call
+                    for session in by_role
+                    for call in self._failed_calls(opencode, session, pattern)
+                ]
+            return found
+
+    @contextmanager
+    def _opened(
+        self, run_ids: Collection[str]
+    ) -> Iterator[tuple[sqlite3.Connection, dict[str, list[Session]]] | None]:
+        """把这条线的两个库拷到临时目录后打开，给出会话库和这些运行各自的会话；库拷不到时给出 ``None``。"""
         if not run_ids:
-            return {}
+            yield None
+            return
         self._spec.scratch_dir.mkdir(parents=True, exist_ok=True)
-        scratch = Path(tempfile.mkdtemp(prefix="exam-trace-", dir=self._spec.scratch_dir))
+        scratch = Path(tempfile.mkdtemp(prefix="exam-read-", dir=self._spec.scratch_dir))
         try:
             if not _copy_database(
                 self._home / "console/.workflow-controller/events.db", scratch / "events.db"
             ):
-                return {}
+                yield None
+                return
             if not _copy_database(
                 self._home / "xdg/data/opencode/opencode.db", scratch / "opencode.db"
             ):
-                return {}
+                yield None
+                return
             events = sqlite3.connect(str(scratch / "events.db"))
             try:
                 wanted = set(run_ids)
-                sessions: dict[str, list[str]] = {}
-                for run_id, role, native in events.execute(
-                    "SELECT run_id, role, native_session_id FROM run_sessions ORDER BY attached_at"
+                sessions: dict[str, list[Session]] = {}
+                for run_id, role, native, own in events.execute(
+                    "SELECT run_id, role, native_session_id, session_id FROM run_sessions"
+                    " ORDER BY attached_at"
                 ):
-                    if str(run_id) in wanted and role == "executor":
-                        sessions.setdefault(str(run_id), []).append(str(native))
+                    if str(run_id) in wanted:
+                        sessions.setdefault(str(run_id), []).append(
+                            Session(role or "", str(own), str(native))
+                        )
             finally:
                 events.close()
             opencode = sqlite3.connect(str(scratch / "opencode.db"))
             try:
-                return {
-                    run_id: self._trace(opencode, natives) for run_id, natives in sessions.items()
-                }
+                yield opencode, sessions
             finally:
                 opencode.close()
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
+
+    def _failed_calls(
+        self, opencode: sqlite3.Connection, session: Session, pattern: str
+    ) -> list[FailedCall]:
+        calls = []
+        for index, part in enumerate(_parts(opencode, session.native)):
+            if part.get("type") != "tool":
+                continue
+            state = part.get("state") or {}
+            output = str(state.get("output") or "")
+            tool = str(part.get("tool") or "").lower()
+            if tool not in TRACKED_TOOLS or not re.search(pattern, output):
+                continue
+            seen = observe(_hook_body(part, index), iteration=0)
+            if seen is not None and not seen.ok and seen.error_tail:
+                calls.append(
+                    FailedCall(session.role, seen.tool, seen.command or "", seen.error_tail)
+                )
+        return calls
 
     def _trace(self, opencode: sqlite3.Connection, natives: list[str]) -> Trace:
         prompt = ""
@@ -309,6 +388,21 @@ class RunReader:
 
 
 _LABEL_TO_CONDITION = {condition.label: condition.value for condition in Condition}
+
+
+def _hook_body(part: dict[str, Any], index: int) -> dict[str, Any]:
+    """把会话记录里的一次工具调用，写成钩子向插件报告时的样子（``opencode_recall.ts``）。"""
+    state = part.get("state") or {}
+    exit_code = (state.get("metadata") or {}).get("exit")
+    call_id = next((str(part.get(key)) for key in CALL_ID_KEYS if part.get(key)), "")
+    return {
+        "tool": str(part.get("tool") or "").lower(),
+        "call_id": call_id or f"part-{index}",
+        "args": state.get("input") or {},
+        "exit": exit_code if isinstance(exit_code, int) else None,
+        "output": str(state.get("output") or "")[-8000:],
+        "error": str(state["error"])[:2000] if state.get("error") else None,
+    }
 
 
 def _looks_like_prompt(said: str) -> bool:

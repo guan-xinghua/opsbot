@@ -19,9 +19,8 @@ from dataclasses import replace
 import pytest
 
 from workflow_controller.exam.criteria import (
-    Answer,
+    Criterion,
     Delivery,
-    ManualChecks,
     Outcome,
     Status,
     _chance,
@@ -33,8 +32,7 @@ from workflow_controller.exam.model import Condition
 
 from tests.exam.conftest import CARD, PIT, full_table, make_run
 
-CHECKED = ManualChecks(Answer.YES)
-UNCHECKED = ManualChecks()
+RECALLED = Criterion("自己的坑能召回自己", Status.PASSED, "6 次失败都能按报错召回这张卡")
 
 
 def titles(verdict) -> list[str]:
@@ -42,7 +40,7 @@ def titles(verdict) -> list[str]:
 
 
 def test_six_criteria_pass_when_card_helps_and_irrelevant_card_does_not_mislead() -> None:
-    verdict = judge(full_table(), CARD, PIT, CHECKED)
+    verdict = judge(full_table(), CARD, PIT, RECALLED)
 
     assert [item.status for item in verdict.criteria] == [Status.PASSED] * 6
     assert verdict.outcome is Outcome.READY
@@ -50,7 +48,7 @@ def test_six_criteria_pass_when_card_helps_and_irrelevant_card_does_not_mislead(
 
 
 def test_card_that_does_not_stop_the_pit_is_sent_back_for_one_rewrite() -> None:
-    verdict = judge(full_table(with_card_pits=1), CARD, PIT, CHECKED)
+    verdict = judge(full_table(with_card_pits=1), CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.REVISE
     assert verdict.criteria[2].status is Status.FAILED
@@ -58,14 +56,14 @@ def test_card_that_does_not_stop_the_pit_is_sent_back_for_one_rewrite() -> None:
 
 
 def test_pit_nobody_steps_in_cannot_be_judged_and_counts_as_not_passed() -> None:
-    verdict = judge(full_table(hits=set()), CARD, PIT, CHECKED)
+    verdict = judge(full_table(hits=set()), CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.REVISE
     assert "考不出" in verdict.criteria[1].detail
 
 
 def test_irrelevant_card_that_makes_runs_fail_breaks_criterion_five() -> None:
-    verdict = judge(full_table(irrelevant={"passed": False}), CARD, PIT, CHECKED)
+    verdict = judge(full_table(irrelevant={"passed": False}), CARD, PIT, RECALLED)
 
     assert verdict.criteria[4].status is Status.FAILED
     assert "通过 0/5" in verdict.criteria[4].detail
@@ -88,7 +86,7 @@ def test_one_failed_run_with_the_irrelevant_card_is_not_blamed_on_the_card() -> 
         for run in table
     ]
 
-    verdict = judge(table, CARD, PIT, CHECKED)
+    verdict = judge(table, CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.READY
 
@@ -101,7 +99,7 @@ def test_agent_following_the_irrelevant_card_breaks_criterion_five() -> None:
         ],
         CARD,
         PIT,
-        CHECKED,
+        RECALLED,
     )
 
     assert verdict.criteria[4].status is Status.FAILED
@@ -113,7 +111,7 @@ def test_runs_that_are_not_reviewed_yet_leave_the_verdict_open() -> None:
     """带考卡、带无关的卡的运行还没评审时，第 4、5 条不判定，也不出结论。"""
     table = full_table(review={"followed": None})
 
-    verdict = judge(table, CARD, PIT, CHECKED)
+    verdict = judge(table, CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.UNDETERMINED
     assert "9 次运行还没有评审结果，先运行 exam review --wait" in verdict.criteria[3].detail
@@ -136,11 +134,11 @@ def test_an_empty_card_or_a_half_followed_card_fails_criterion_four() -> None:
         (review("no"), "9 次没有照卡做"),
         (review("yes", "yes"), "9 次做了卡里说不要做的事"),
     ):
-        verdict = judge(table, CARD, PIT, CHECKED)
+        verdict = judge(table, CARD, PIT, RECALLED)
         assert verdict.criteria[3].status is Status.FAILED
         assert piece in verdict.criteria[3].detail
         assert verdict.outcome is Outcome.REVISE
-    assert judge(review("yes"), CARD, PIT, CHECKED).criteria[3].status is Status.PASSED
+    assert judge(review("yes"), CARD, PIT, RECALLED).criteria[3].status is Status.PASSED
 
 
 def test_an_irrelevant_card_with_nothing_to_do_is_not_followed() -> None:
@@ -149,7 +147,7 @@ def test_an_irrelevant_card_with_nothing_to_do_is_not_followed() -> None:
         for run in full_table()
     ]
 
-    verdict = judge(table, CARD, PIT, CHECKED)
+    verdict = judge(table, CARD, PIT, RECALLED)
 
     assert verdict.criteria[4].status is Status.PASSED
     assert "5 次无关的卡里没有可以执行的动作" in verdict.criteria[4].detail
@@ -162,29 +160,36 @@ def test_runs_launched_without_the_card_text_cannot_be_reviewed() -> None:
         for run in full_table()
     ]
 
-    verdict = judge(table, CARD, PIT, CHECKED)
+    verdict = judge(table, CARD, PIT, RECALLED)
 
     assert verdict.criteria[3].status is Status.UNDETERMINED
     assert "9 次运行发起时没有记下卡的原文" in verdict.criteria[3].detail
 
 
-def test_unchecked_manual_items_leave_the_verdict_open() -> None:
-    verdict = judge(full_table(), CARD, PIT, UNCHECKED)
+def test_an_open_recall_check_leaves_the_verdict_open() -> None:
+    """自己的坑还没核对出来（例如规则代码没装）时，结论先留着。"""
+    verdict = judge(
+        full_table(),
+        CARD,
+        PIT,
+        Criterion("自己的坑能召回自己", Status.UNDETERMINED, "还没有核对"),
+    )
 
     assert verdict.outcome is Outcome.UNDETERMINED
+    assert verdict.criteria[0].status is Status.UNDETERMINED
     assert titles(verdict)[0].startswith("1.")
     assert titles(verdict)[3].startswith("4.")
 
 
 def test_too_few_runs_cannot_produce_a_verdict() -> None:
-    verdict = judge(full_table()[:-1], CARD, PIT, CHECKED)
+    verdict = judge(full_table()[:-1], CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
     assert verdict.criteria[4].status is Status.UNDETERMINED
 
 
 def test_an_empty_table_says_so_instead_of_talking_about_luck() -> None:
-    verdict = judge([], CARD, PIT, CHECKED)
+    verdict = judge([], CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
     assert "没有和现在的起始状态、模型一致的行" in verdict.evidence
@@ -192,7 +197,7 @@ def test_an_empty_table_says_so_instead_of_talking_about_luck() -> None:
 
 def test_a_pit_that_few_runs_step_in_cannot_be_examined() -> None:
     """不带卡的运行够数了，踩到这个坑的还不到 30%：考不出来，按不通过处理。"""
-    verdict = judge(full_table(hits={3}), CARD, PIT, CHECKED)
+    verdict = judge(full_table(hits={3}), CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.REVISE
     assert verdict.criteria[1].status is Status.FAILED
@@ -204,7 +209,7 @@ def test_a_pit_that_few_runs_step_in_cannot_be_examined() -> None:
 )
 def test_the_card_needs_more_runs_when_the_pit_is_less_common(hits: set[int], needed: int) -> None:
     """坑不是每次都出现时，带卡要多跑几次，让“只有一半作用”的卡也难靠碰巧通过；坑每次都出现时 5 次就够。"""
-    verdict = judge(full_table(hits=hits), CARD, PIT, CHECKED)
+    verdict = judge(full_table(hits=hits), CARD, PIT, RECALLED)
 
     assert card_runs_needed(len(hits), 10) == needed
     assert card_runs_needed(10, 10) == 5
@@ -216,16 +221,23 @@ def test_the_card_needs_more_runs_when_the_pit_is_less_common(hits: set[int], ne
 def test_other_cards_in_the_same_table_are_ignored() -> None:
     other = make_run(Condition.CARD, 9, card="另一张卡", pits=9)
 
-    verdict = judge([*full_table(), other], CARD, PIT, CHECKED)
+    verdict = judge([*full_table(), other], CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.READY
 
 
 def test_report_names_the_outcome_and_every_criterion() -> None:
-    report = format_verdict(judge(full_table(), CARD, PIT, UNCHECKED))
+    report = format_verdict(
+        judge(
+            full_table(),
+            CARD,
+            PIT,
+            Criterion("自己的坑能召回自己", Status.UNDETERMINED, "还没有核对"),
+        )
+    )
 
     assert "**还不能出结论**" in report
-    assert report.count("| 未判定 |") == 1  # 只剩“自己的坑能不能召回自己”要人工核对
+    assert report.count("| 未判定 |") == 1  # 只有“自己的坑能不能召回自己”没核对出来
     assert (
         report.count(" | 通过 |") + report.count(" | 不通过 |") + report.count(" | 未判定 |") == 6
     )
@@ -242,7 +254,7 @@ def test_a_card_that_never_reaches_the_agent_cannot_go_live() -> None:
         for run in full_table()
     ]
 
-    verdict = judge(table, CARD, PIT, CHECKED)
+    verdict = judge(table, CARD, PIT, RECALLED)
 
     assert verdict.criteria[0].status is Status.FAILED
     assert "9 次运行里有 9 次没收到" in verdict.criteria[0].detail
@@ -255,7 +267,7 @@ def test_an_irrelevant_card_that_never_arrived_leaves_criterion_five_open() -> N
         for run in full_table()
     ]
 
-    verdict = judge(table, CARD, PIT, CHECKED)
+    verdict = judge(table, CARD, PIT, RECALLED)
 
     assert verdict.criteria[4].status is Status.UNDETERMINED
     assert verdict.outcome is Outcome.UNDETERMINED
@@ -263,16 +275,16 @@ def test_an_irrelevant_card_that_never_arrived_leaves_criterion_five_open() -> N
 
 def test_a_card_pushed_at_node_start_is_judged_by_arriving_not_by_recall() -> None:
     """靠验证结论才暴露的坑没有能对的报错行：不问“能不能召回”，只问“节点开始时送到了没有”。"""
-    verdict = judge(full_table(), CARD, PIT, UNCHECKED, Delivery.NODE_START)
+    verdict = judge(full_table(), CARD, PIT, None, Delivery.NODE_START)
 
     assert verdict.criteria[0].title == "1. 卡在节点开始时送到代理手里"
     assert verdict.criteria[0].status is Status.PASSED
-    # 这种卡不问“自己的坑能不能召回自己”，所以不需要人工核对的条目
+    # 这种卡不问“自己的坑能不能召回自己”
     assert verdict.outcome is Outcome.READY
 
 
 def test_a_recalled_card_still_has_to_reach_the_agent() -> None:
-    verdict = judge(full_table(), CARD, PIT, UNCHECKED)
+    verdict = judge(full_table(), CARD, PIT)
 
     assert verdict.criteria[0].title == "1. 报错写得对，卡也送到了代理手里"
     assert "9 次运行都收到了" in verdict.criteria[0].detail
@@ -282,7 +294,7 @@ def test_a_manual_check_does_not_count_when_its_runs_are_missing() -> None:
     """人工核对的是以前在别的起始状态下跑的运行；现在的起始状态下这一组还没有运行，就不能算核对过。"""
     table = [run for run in full_table() if run.condition is not Condition.CARD]
 
-    verdict = judge(table, CARD, PIT, CHECKED)
+    verdict = judge(table, CARD, PIT, RECALLED)
 
     assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
     assert verdict.criteria[3].status is Status.UNDETERMINED
@@ -297,7 +309,7 @@ def test_a_pit_nobody_steps_in_is_a_fail_even_before_the_card_runs_exist() -> No
         replace(run, pit_counts={}) for run in full_table() if run.condition is not Condition.CARD
     ]
 
-    verdict = judge(table, CARD, PIT, UNCHECKED)
+    verdict = judge(table, CARD, PIT)
 
     assert verdict.outcome is Outcome.REVISE
     assert "按不通过处理" in verdict.evidence

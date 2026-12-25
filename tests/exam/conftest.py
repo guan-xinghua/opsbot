@@ -24,6 +24,8 @@ import yaml
 
 import workflow_controller.exam.cli as cli
 from workflow_controller.exam.model import NO_CARD, Condition, ExamRun
+from workflow_controller.exam.recall import Match, Moment, RecallCheck
+from workflow_controller.exam.run_reader import FailedCall
 from workflow_controller.exam.spec import load_spec
 
 PIT = "UnicodeDecodeError"
@@ -249,11 +251,29 @@ def text(said: str) -> dict[str, Any]:
     return {"type": "text", "text": said}
 
 
+def call(
+    output: str, exit_code: int | None = 1, command: str = "python3 -c check"
+) -> dict[str, Any]:
+    """一次命令调用在会话记录里的样子；``exit_code`` 写成 0 是跑成功的命令。"""
+    return {
+        "type": "tool",
+        "tool": "bash",
+        "callID": "call-1",
+        "state": {
+            "status": "completed",
+            "input": {"command": command},
+            "output": output,
+            "metadata": {"exit": exit_code, "output": output},
+        },
+    }
+
+
 __all__ = [
     "CARD",
     "IRRELEVANT",
     "PIT",
     "PIT_LINE",
+    "call",
     "full_table",
     "load_spec",
     "make_run",
@@ -262,6 +282,28 @@ __all__ = [
     "tool",
     "write_databases",
 ]
+
+
+@pytest.fixture
+def recall_passed(monkeypatch):
+    """“自己的坑能召回自己”在出结论的命令里当作通过：别的条目的测试不关心它怎么对（见 test_recall.py）。"""
+    checked = RecallCheck(
+        stated=(PIT_LINE,),
+        unstated="",
+        moments=(
+            Moment(
+                FailedCall("executor", "bash", "python3 -c check", PIT_LINE),
+                (PIT_LINE,),
+                Match("签名相同", ""),
+            ),
+        ),
+        unreadable=(),
+        unreported=0,
+        algorithm="test",
+    )
+    monkeypatch.setattr(cli, "load_rules", lambda: None)
+    monkeypatch.setattr(cli, "check_recall", lambda *args: checked)
+    return checked
 
 
 class FakeState:

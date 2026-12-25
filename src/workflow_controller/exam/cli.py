@@ -37,17 +37,12 @@ from workflow_controller.exam.console import (
     ConsoleUnavailableError,
     LaneConsole,
 )
-from workflow_controller.exam.criteria import (
-    Answer,
-    Delivery,
-    ManualChecks,
-    format_verdict,
-    judge,
-)
+from workflow_controller.exam.criteria import Criterion, Delivery, Status, format_verdict, judge
 from workflow_controller.exam.lanes import Card, Lane, NoteNotRegisteredError
 from workflow_controller.exam.launcher import ExamLauncher, Launch
 from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
 from workflow_controller.exam.model import Condition, ExamRun
+from workflow_controller.exam.recall import RulesUnavailableError, check_recall, load_rules
 from workflow_controller.exam.review import (
     Batch,
     add_batch,
@@ -68,8 +63,6 @@ from workflow_controller.exam.starting_state import build_starting_state
 
 # 发起后、还没读到过程数据时，节点表里这一行的状态
 LAUNCHED_STATUS = "launched"
-# 人工核对条目能填的回答
-ANSWER_CHOICES = [item.value for item in Answer]
 
 
 @click.group()
@@ -339,51 +332,78 @@ def prune(ctx: click.Context, yes: bool) -> None:
 @click.option("--card", required=True, help="考卡的名字，和发起时 --card-name 一致")
 @click.option("--pit", required=True, help="坑的名字，和考场定义里一致")
 @click.option(
-    "--recalled",
-    type=click.Choice(ANSWER_CHOICES),
-    default="unchecked",
-    help="人工核对：自己的坑能不能召回自己",
-)
-@click.option(
     "--delivery",
     type=click.Choice([item.value for item in Delivery]),
     default=Delivery.RECALLED.value,
     help="这张卡在正式运行里怎么送到代理手里：按报错召回，还是节点开始时推送",
 )
 @click.option("--out", type=click.Path(path_type=Path), help="把结论写到这个文件")
+@click.option("--evidence", is_flag=True, help="列出“自己的坑能不能召回自己”的每一次核对")
 @click.pass_context
 def verdict(
     ctx: click.Context,
     card: str,
     pit: str,
-    recalled: str,
     delivery: str,
     out: Path | None,
+    evidence: bool,
 ) -> None:
     """按六条标准给一张卡出结论；先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。
 
-    “代理照卡做”“没照无关的卡做”用的是大模型评审的结果（exam review）；带考卡、带无关的卡还有运行没评审时不出结论。
+    “自己的坑能不能召回自己”“代理照卡做”“没照无关的卡做”都不用人工核对：第一项当场用经验服务的规则
+    对出来，后两项用大模型评审的结果（exam review）；带考卡、带无关的卡还有运行没评审时不出结论。
     """
     spec = _spec(ctx)
     state = build_starting_state(spec.starting_state)
+    state_version = state.version
     refresh(spec)
     unfinished = unfinished_runs(spec)
     if sum(unfinished.values()):
         click.echo(f"有 {sum(unfinished.values())} 次运行还没跑完，没有算进去。")
     _collect_review(spec)
-    runs = current_runs(Ledger(spec.ledger).load(), state.version, spec.run.model)
-    result = judge(
-        [run for run in runs if run.status in FINISHED_RUN_STATUSES],
-        card,
-        pit,
-        ManualChecks(Answer(recalled)),
-        Delivery(delivery),
-    )
-    text = format_verdict(result)
+    runs = [
+        run
+        for run in current_runs(Ledger(spec.ledger).load(), state_version, spec.run.model)
+        if run.status in FINISHED_RUN_STATUSES
+    ]
+    recall = None
+    if Delivery(delivery) is Delivery.RECALLED:
+        recall = _recall_criterion(spec, runs, card, pit, state_version, evidence)
+    text = format_verdict(judge(runs, card, pit, recall, Delivery(delivery)))
     click.echo(text, nl=False)
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8")
+
+
+def _recall_criterion(
+    spec: ExamSpec,
+    runs: list[ExamRun],
+    card: str,
+    pit: str,
+    state_version: str,
+    evidence: bool,
+) -> Criterion:
+    """“自己的坑能召回自己”这一部分：用节点表里记下的卡原文和不带卡的运行当场核对；核对不了时说明原因。"""
+    wanted = next((item for item in spec.pits if item.name == pit), None)
+    if wanted is None:
+        raise click.UsageError(f"考场定义里没有叫 {pit} 的坑")
+    text = next((run.card_text for run in runs if run.card == card and run.card_text), "")
+    if not text:
+        return Criterion(
+            "自己的坑能召回自己",
+            Status.UNDETERMINED,
+            "节点表里没有记下这张卡的原文（这张卡的带卡运行还没有发起过），没法核对",
+        )
+    try:
+        rules = load_rules()
+    except RulesUnavailableError as error:
+        return Criterion("自己的坑能召回自己", Status.UNDETERMINED, str(error))
+    checked = check_recall(spec, rules, runs, text, wanted, state_version)
+    if evidence:
+        click.echo("\n".join(checked.evidence()))
+        click.echo()
+    return checked.criterion()
 
 
 @exam.command("review")

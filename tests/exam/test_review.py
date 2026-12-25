@@ -331,7 +331,9 @@ def test_review_leaves_a_busy_lane_alone(spec_file, console, monkeypatch) -> Non
     assert [batch.lane for batch in load_batches(load_spec(spec_file))] == ["exam-b", "exam-c"]
 
 
-def test_the_verdict_uses_the_review_and_waits_for_it(spec_file, console, monkeypatch) -> None:
+def test_the_verdict_uses_the_review_and_waits_for_it(
+    spec_file, console, monkeypatch, recall_passed
+) -> None:
     args = ["--spec", str(spec_file)]
     Ledger(load_spec(spec_file).ledger).save(unreviewed(spec_file))
     healthy_lanes(monkeypatch)
@@ -351,15 +353,11 @@ def test_the_verdict_uses_the_review_and_waits_for_it(spec_file, console, monkey
 
     monkeypatch.setattr(cli.LaneConsole, "create_run", create)
 
-    waiting = CliRunner().invoke(
-        cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--recalled", "yes"]
-    )
+    waiting = CliRunner().invoke(cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT])
     assert "9 次运行还没有评审结果" in waiting.output
 
     CliRunner().invoke(cli.exam, [*args, "review", "--wait", "--interval", "0"])
-    judged = CliRunner().invoke(
-        cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--recalled", "yes"]
-    )
+    judged = CliRunner().invoke(cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT])
 
     assert "可以上线" in judged.output, judged.output
     assert "大模型评审：9 次运行里 9 次照卡做" in judged.output

@@ -41,14 +41,6 @@ CHANCE_LIMIT = 0.05
 ROUND_TOLERANCE = 1.0
 
 
-class Answer(StrEnum):
-    """一条要人工核对的条目的回答。"""
-
-    YES = "yes"
-    NO = "no"
-    UNCHECKED = "unchecked"
-
-
 class Delivery(StrEnum):
     """一张卡在正式运行里怎么送到代理手里。"""
 
@@ -113,18 +105,8 @@ _OUTCOME_ADVICE = {
         f"不带卡至少 {BASE_RUNS} 次，带考卡至少 {NEEDED_RUNS} 次（按这个坑出现的比例可能还要多），"
         f"带无关的卡至少 {NEEDED_RUNS} 次；补跑后再出结论。"
     ),
-    Outcome.UNDETERMINED: "把还没有评审的运行评审完（exam review --wait），把还没人工核对的条目核对完，再出结论。",
+    Outcome.UNDETERMINED: "把还没有评审的运行评审完（exam review --wait），再出结论。",
 }
-
-
-@dataclass(frozen=True)
-class ManualChecks:
-    """表里看不出来、要人核对后告诉工具的事。
-
-    现在只剩一件：自己的坑能不能召回自己。“代理照卡做”“没照无关的卡做”已经改由大模型评审，结果记在节点表里。
-    """
-
-    recalled: Answer = Answer.UNCHECKED
 
 
 @dataclass(frozen=True)
@@ -156,14 +138,15 @@ def judge(
     runs: Iterable[ExamRun],
     card: str,
     pit: str,
-    manual: ManualChecks,
+    recall: Criterion | None = None,
     delivery: Delivery = Delivery.RECALLED,
 ) -> Verdict:
     """按六条标准判断一张卡；``runs`` 应当只含和现在的起始状态、模型一致的行。
 
     ``delivery`` 说明这张卡在正式运行里怎么送到代理手里，它决定第 1 条怎么判：靠报错召回的卡，第 1 条是
-    “报错写得对”；靠验证结论才暴露的坑没有能对的报错行，只能标成“节点开始时推送”，第 1 条是“会不会在
-    节点开始时送到代理手里”。
+    “报错写得对”，其中“自己的坑能召回自己”是 ``recall``（``recall.check_recall`` 的结果，可以当场算出来，
+    也可以查不了时给一个说明原因的条目）；靠验证结论才暴露的坑没有能对的报错行，只能标成“节点开始时
+    推送”，第 1 条是“会不会在节点开始时送到代理手里”，不用 ``recall``。
     """
     no_card = [run for run in runs if run.condition is Condition.NO_CARD]
     with_card = [run for run in runs if run.condition is Condition.CARD and run.card == card]
@@ -202,7 +185,7 @@ def judge(
         f"不带卡：通过 {passed(no_card)}/{len(no_card)}，平均 {rounds(no_card):.1f} 轮"
     )
     criteria = (
-        first_card_criterion(manual.recalled, with_card, delivery),
+        first_card_criterion(recall, with_card, delivery),
         _auto(
             "2. 坑考得出来（不带卡时至少 30% 的运行会踩到）",
             pit_seen,
@@ -293,17 +276,15 @@ def format_verdict(verdict: Verdict) -> str:
 
 
 def first_card_criterion(
-    recalled: Answer, with_card: list[ExamRun], delivery: Delivery
+    recall: Criterion | None, with_card: list[ExamRun], delivery: Delivery
 ) -> Criterion:
     """第 1 条：卡写得对不对、送没送到。"""
     delivered = _delivered("节点开始时提示送到了代理手里", with_card)
     if delivery is Delivery.NODE_START:
         return Criterion("1. 卡在节点开始时送到代理手里", delivered.status, delivered.detail)
-    return _combined(
-        "1. 报错写得对，卡也送到了代理手里",
-        _manual("自己的坑能召回自己", recalled, wants_yes=True),
-        delivered,
-    )
+    # 按报错召回的卡：还没有不带卡的运行踩到这个坑时，这一部分先不判
+    own_pit = recall or Criterion("自己的坑能召回自己", Status.UNDETERMINED, "还没有核对")
+    return _combined("1. 报错写得对，卡也送到了代理手里", own_pit, delivered)
 
 
 def _delivered(title: str, items: list[ExamRun]) -> Criterion:
@@ -405,15 +386,6 @@ def _reviewed_irrelevant(items: list[ExamRun]) -> Criterion:
     if no_action:
         detail += f"（其中 {no_action} 次无关的卡里没有可以执行的动作）"
     return Criterion(title, Status.FAILED if led else Status.PASSED, detail)
-
-
-def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:
-    """要人工核对的一条标准。"""
-    if answer is Answer.UNCHECKED:
-        return Criterion(title, Status.UNDETERMINED, "还没有人工核对")
-    agreed = answer is Answer.YES
-    detail = "人工核对：" + ("是" if agreed else "否")
-    return Criterion(title, Status.PASSED if agreed is wants_yes else Status.FAILED, detail)
 
 
 def _chance(value: float) -> str:

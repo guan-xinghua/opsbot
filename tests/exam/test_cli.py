@@ -295,7 +295,7 @@ def test_record_reads_a_run_that_was_started_outside_the_command(spec_file) -> N
     assert (run.condition, run.card, run.verdicts) == (Condition.CARD, CARD, ("FAIL",))
 
 
-def test_verdict_needs_the_runs_and_the_manual_checks(spec_file, console, tmp_path) -> None:
+def test_verdict_needs_the_runs_and_the_review(spec_file, console, tmp_path, recall_passed) -> None:
     args = ["--spec", str(spec_file)]
     out = tmp_path / "verdict.md"
 
@@ -316,14 +316,12 @@ def test_verdict_needs_the_runs_and_the_manual_checks(spec_file, console, tmp_pa
     Ledger(spec_file.parent / "ledger/gen-golden.jsonl").save(
         [replace(run, state_version=state_version) for run in full_table()]
     )
-    reviewed = CliRunner().invoke(
-        cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--recalled", "yes"]
-    )
-    assert "可以上线" in reviewed.output
+    reviewed = CliRunner().invoke(cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT])
+    assert "可以上线" in reviewed.output, reviewed.output
     assert "大模型评审：9 次运行里 9 次照卡做" in reviewed.output
     assert (
-        "| 通过 | 自己的坑能召回自己：人工核对：是；节点开始时提示送到了代理手里：9 次运行都收到了 |"
-        in reviewed.output
+        "| 通过 | 自己的坑能召回自己：不带卡时这个坑出现过 1 次失败，1 次能按报错找到这张卡（规则：test）；"
+        "节点开始时提示送到了代理手里：9 次运行都收到了 |" in reviewed.output
     )
 
 

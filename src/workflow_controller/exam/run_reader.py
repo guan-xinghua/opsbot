@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Collection, Iterator
 
     from workflow_controller.exam.spec import ExamSpec, LaneSpec
+    from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
 # 验证会话最后一段话里单独一行的 PASS/FAIL
 VERDICT_LINE = re.compile(r"^\s*(PASS|FAIL)\s*$", re.M)
@@ -95,12 +96,23 @@ class Trace:
 
 @dataclass(frozen=True)
 class FailedCall:
-    """一次运行里一次失败的工具调用：插件会把它报给经验服务的那一段输出（``tail``）。"""
+    """一次运行里一次失败的工具调用，按插件把它报给经验服务时的样子（``observation``）。"""
 
     role: str
-    tool: str
-    command: str
-    tail: str
+    observation: ToolObservation
+
+    @property
+    def tool(self) -> str:
+        return self.observation.tool
+
+    @property
+    def command(self) -> str:
+        return self.observation.command or ""
+
+    @property
+    def tail(self) -> str:
+        """插件会报给经验服务的那一段输出。"""
+        return self.observation.error_tail or ""
 
 
 class RunReader:
@@ -259,9 +271,7 @@ class RunReader:
                 continue
             seen = observe(_hook_body(part, index), iteration=0)
             if seen is not None and not seen.ok and seen.error_tail:
-                calls.append(
-                    FailedCall(session.role, seen.tool, seen.command or "", seen.error_tail)
-                )
+                calls.append(FailedCall(session.role, seen))
         return calls
 
     def _trace(self, opencode: sqlite3.Connection, natives: list[str]) -> Trace:

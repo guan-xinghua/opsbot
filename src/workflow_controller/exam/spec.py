@@ -81,6 +81,14 @@ class ConsoleCommands:
 
 
 @dataclass(frozen=True)
+class ReplaySpec:
+    """核对“自己的坑能不能召回自己”时，用什么起一个重放用的经验服务。"""
+
+    # 装着经验服务（CrowdMemory 的 memory-runtime）的 Python；和考场命令自己的环境分开
+    python: Path
+
+
+@dataclass(frozen=True)
 class ExamSpec:
     """一个节点的考场定义。"""
 
@@ -96,6 +104,8 @@ class ExamSpec:
     starting_state: StartingStateSpec
     run: RunSpec
     console: ConsoleCommands
+    # 没有配置时，“自己的坑能不能召回自己”核对不了（按报错召回的卡因此出不了结论）
+    replay: ReplaySpec | None = None
     # 这条考场线的控制台访问日志，写成只剩 ``{lane}`` 要替换的样子；没有写时为 None。用来核对固定提示送到了没有
     console_log: str | None = None
     display_utc_offset_hours: int = 8
@@ -161,6 +171,9 @@ def load_spec(path: Path) -> ExamSpec:
             f"lanes 必须正好包含三种情况：{sorted(condition.value for condition in Condition)}"
         )
     console_raw: dict[str, Any] = raw["console"]
+    replay_raw: dict[str, Any] = raw.get("replay") or {}
+    if replay_raw and not isinstance(replay_raw.get("python"), str):
+        raise ValueError("replay 一节里要写 python：装着经验服务（CrowdMemory）的 Python 在哪里")
     state_raw: dict[str, Any] = raw["starting_state"]
     run_raw: dict[str, Any] = raw["run"]
     spec = ExamSpec(
@@ -194,6 +207,7 @@ def load_spec(path: Path) -> ExamSpec:
             opencode_provider=dict(run_raw.get("opencode_provider", {})),
         ),
         console=ConsoleCommands(*(tuple(console_raw[key]) for key in ("start", "stop", "status"))),
+        replay=(ReplaySpec(local(replay_raw["python"])) if replay_raw.get("python") else None),
         console_log=_log_template(raw.get("console_log"), base, lanes_root),
         display_utc_offset_hours=int(raw.get("display_utc_offset_hours", 8)),
         tmp_dir=local(raw["tmp_dir"]) if raw.get("tmp_dir") else None,

@@ -23,10 +23,13 @@ import pytest
 import yaml
 
 import workflow_controller.exam.cli as cli
+from workflow_controller.exam.card_note import published_note
 from workflow_controller.exam.model import NO_CARD, Condition, ExamRun
-from workflow_controller.exam.recall import Match, Moment, RecallCheck
+from workflow_controller.exam.recall import Moment, RecallCheck
+from workflow_controller.exam.replay import Answer
 from workflow_controller.exam.run_reader import FailedCall
 from workflow_controller.exam.spec import load_spec
+from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
 PIT = "UnicodeDecodeError"
 # 工具输出里坑的样子，能被考场定义里的正则搜到
@@ -246,6 +249,20 @@ def tool(output: str) -> dict[str, Any]:
     return {"type": "tool", "state": {"output": output}}
 
 
+def failed_call(tool: str, command: str, tail: str) -> ToolObservation:
+    """一次失败的工具调用，按插件把它报给经验服务时的样子。"""
+    return ToolObservation(
+        call_ref="call-1",
+        tool=tool,
+        ok=False,
+        source="hook",
+        iteration=0,
+        command=command,
+        exit_code=1,
+        error_tail=tail,
+    )
+
+
 def text(said: str) -> dict[str, Any]:
     """一段话的记录。"""
     return {"type": "text", "text": said}
@@ -288,20 +305,18 @@ __all__ = [
 def recall_passed(monkeypatch):
     """“自己的坑能召回自己”在出结论的命令里当作通过：别的条目的测试不关心它怎么对（见 test_recall.py）。"""
     checked = RecallCheck(
-        stated=(PIT_LINE,),
-        unstated="",
+        note=published_note(
+            "## 测试用的卡\n\n- 会遇到什么：`" + PIT_LINE + "`\n- 怎么做：换个做法"
+        ),
         moments=(
             Moment(
-                FailedCall("executor", "bash", "python3 -c check", PIT_LINE),
-                (PIT_LINE,),
-                Match("签名相同", ""),
+                FailedCall("executor", failed_call("bash", "python3 -c check", PIT_LINE)),
+                Answer("pushed", True, False, {}),
             ),
         ),
         unreadable=(),
         unreported=0,
-        algorithm="test",
     )
-    monkeypatch.setattr(cli, "load_rules", lambda: None)
     monkeypatch.setattr(cli, "check_recall", lambda *args: checked)
     return checked
 

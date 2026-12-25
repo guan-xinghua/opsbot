@@ -42,7 +42,8 @@ from workflow_controller.exam.lanes import Card, Lane, NoteNotRegisteredError
 from workflow_controller.exam.launcher import ExamLauncher, Launch
 from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
 from workflow_controller.exam.model import Condition, ExamRun
-from workflow_controller.exam.recall import RulesUnavailableError, check_recall, load_rules
+from workflow_controller.exam.recall import check_recall
+from workflow_controller.exam.replay import ReplayUnavailableError
 from workflow_controller.exam.review import (
     Batch,
     add_batch,
@@ -384,7 +385,7 @@ def _recall_criterion(
     state_version: str,
     evidence: bool,
 ) -> Criterion:
-    """“自己的坑能召回自己”这一部分：用节点表里记下的卡原文和不带卡的运行当场核对；核对不了时说明原因。"""
+    """“自己的坑能召回自己”这一部分：用节点表里记下的卡原文和不带卡的运行当场问经验服务；问不了时说明原因。"""
     wanted = next((item for item in spec.pits if item.name == pit), None)
     if wanted is None:
         raise click.UsageError(f"考场定义里没有叫 {pit} 的坑")
@@ -396,10 +397,9 @@ def _recall_criterion(
             "节点表里没有记下这张卡的原文（这张卡的带卡运行还没有发起过），没法核对",
         )
     try:
-        rules = load_rules()
-    except RulesUnavailableError as error:
+        checked = check_recall(spec, runs, text, card, wanted, state_version)
+    except ReplayUnavailableError as error:
         return Criterion("自己的坑能召回自己", Status.UNDETERMINED, str(error))
-    checked = check_recall(spec, rules, runs, text, wanted, state_version)
     if evidence:
         click.echo("\n".join(checked.evidence()))
         click.echo()

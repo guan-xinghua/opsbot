@@ -320,7 +320,7 @@ def test_verdict_needs_the_runs_and_the_review(spec_file, console, tmp_path, rec
     assert "可以上线" in reviewed.output, reviewed.output
     assert "大模型评审：9 次运行里 9 次照卡做" in reviewed.output
     assert (
-        "| 通过 | 自己的坑能召回自己：不带卡时这个坑出现过 1 次失败，1 次能按报错找到这张卡（规则：test）；"
+        "| 通过 | 自己的坑能召回自己：不带卡时这个坑出现过 1 次失败，1 次经验服务把这张卡送了出来；"
         "节点开始时提示送到了代理手里：9 次运行都收到了 |" in reviewed.output
     )
 

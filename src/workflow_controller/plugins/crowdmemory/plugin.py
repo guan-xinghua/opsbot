@@ -1564,8 +1564,11 @@ class CrowdMemoryPlugin(Plugin):
     def _card_labels(inject: dict[str, Any]) -> str:
         """``<ref> <title>`` for every injected card, for the log line that says which cards went in."""
         hits = inject.get("hits") if isinstance(inject.get("hits"), list) else []
-        labels = [f"{str(hit.get('record_ref') or '?')[:20]} {str(hit.get('title') or '')[:60]}" for hit in hits
-                  if isinstance(hit, dict)]
+        labels = [
+            f"{str(hit.get('record_ref') or '?')[:20]} {str(hit.get('title') or '')[:60]}"
+            for hit in hits
+            if isinstance(hit, dict)
+        ]
         return "; ".join(labels) or "no record"
 
     async def _recall_before_step(
@@ -1659,7 +1662,9 @@ class CrowdMemoryPlugin(Plugin):
         state.remember_asked(failure)
         inject, recall = await self._recall_before_step(state, session, step)
         held = int(recall.get("withheld") or 0)
-        verdict = "recall_hit" if inject is not None else "recall_withheld" if held else "recall_miss"
+        verdict = (
+            "recall_hit" if inject is not None else "recall_withheld" if held else "recall_miss"
+        )
         self.totals[verdict] += 1
         state.counts[verdict] += 1
         return inject

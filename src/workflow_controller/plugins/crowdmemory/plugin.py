@@ -136,6 +136,7 @@ class BridgeSettings:
     write_notes: bool
     node_start_push: bool
     node_start_notes_file: Path | None
+    node_start_notes_by_tag: dict[str, Path]
     dimension_sources: str
     write_summary: bool
     summary_endpoint: str
@@ -159,6 +160,7 @@ class BridgeSettings:
             write_notes=_flag(extra.get("write_notes"), default=True),
             node_start_push=_flag(extra.get("node_start_push"), default=False),
             node_start_notes_file=_absolute(str(extra.get("node_start_notes_file") or "")),
+            node_start_notes_by_tag=parse_notes_by_tag(extra.get("node_start_notes_by_tag")),
             dimension_sources=str(extra.get("dimension_sources") or ""),
             write_summary=_flag(extra.get("write_summary"), default=False),
             summary_endpoint=str(extra.get("summary_endpoint") or "").strip()[:1024],
@@ -170,6 +172,23 @@ class BridgeSettings:
             recall_mode=recall_mode,
             always_push_marker=_marker_name(extra.get("always_push_marker")),
         )
+
+
+def parse_notes_by_tag(value: Any) -> dict[str, Path]:
+    """The ``node_start_notes_by_tag`` setting as ``{tag: file}`` (a mapping, or that mapping as YAML or JSON text):
+    a node whose tags list one of these tags reads that file in place of ``node_start_notes_file``; other entries are left out."""
+    if isinstance(value, str):
+        try:
+            value = yaml.safe_load(value) if value.strip() else {}
+        except yaml.YAMLError:
+            return {}
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(tag).strip(): _absolute(str(path))
+        for tag, path in value.items()
+        if str(tag).strip() and str(path or "").strip()
+    }
 
 
 # 一个维度值文件（spec、平台信息这类小文件）最多读这么多
@@ -520,6 +539,11 @@ def node_tags(name: str) -> list[str]:
     return [graph, leaf] if not re.fullmatch(r"branch-\d+", leaf) else [graph]
 
 
+def _session_name(session: Any) -> str:
+    """The name of the session's config, when it has one."""
+    return str(getattr(getattr(session, "config", None), "name", "") or "")
+
+
 def _with_start(start: dict[str, Any] | None, answer: dict[str, Any]) -> dict[str, Any]:
     """The hook takes one injection per call: the node's opening cards come first, then the card for a first call
     that failed."""
@@ -593,6 +617,12 @@ class CrowdMemoryPlugin(Plugin):
                 "节点开始的固定提示：一个文本文件的路径。graph 工作流每个节点（执行者和复核）的第一条工具调用之后，"
                 "把文件里的文字固定插入一次，不经过记忆服务、不会被试验扣留、不占卡片名额。"
                 "用来放这台机器上的固定信息，例如工作流点名的技能在哪些目录。留空则不插入；inject 为 false 时也不插入。"
+            ),
+            "node_start_notes_by_tag": (
+                "按节点给的固定提示：写成“节点标签: 文件路径”，YAML 或 JSON。节点的标签是子图名和去掉分支号的节点名"
+                "（kernel-impl:branch-1-run-20pct 的标签是 kernel-impl 和 run-20pct）。节点的标签在这里出现时，"
+                "读对应的文件，代替上面的 node_start_notes_file；没出现的节点仍读 node_start_notes_file。"
+                "适合把一类节点的做法只发给这类节点。"
             ),
             "dimension_sources": (
                 "任务维度：从运行目录（graph 运行的工作目录）的文件里读出这次任务的维度值（哪个算子、哪些范式、"
@@ -693,6 +723,23 @@ class CrowdMemoryPlugin(Plugin):
                     else f"文件可读（{len(note)} 字符），每个节点的第一条工具调用之后插入一次"
                     if note is not None
                     else f"文件读不到、是空的或超过 {MAX_FIXED_NOTE_CHARS} 字符：{settings.node_start_notes_file}",
+                )
+            )
+        if settings.node_start_notes_by_tag:
+            unreadable = [
+                f"{tag} ← {path}"
+                for tag, path in sorted(settings.node_start_notes_by_tag.items())
+                if read_fixed_note(path) is None
+            ]
+            lines.append(
+                (
+                    "按节点的固定提示",
+                    settings.inject and not unreadable,
+                    "inject 为 false：读得到也不插入"
+                    if not unreadable and not settings.inject
+                    else "、".join(unreadable)
+                    if unreadable
+                    else f"{len(settings.node_start_notes_by_tag)} 个节点的文件都可读，各在第一条工具调用之后插入一次",
                 )
             )
         if settings.review_failures and any(
@@ -1142,6 +1189,9 @@ class CrowdMemoryPlugin(Plugin):
         if session is None:
             self.totals["hook_untracked"] += 1
             return {}
+        if self.client is None:
+            # Nothing to report and no card to ask for: the hook only hands a graph node its fixed note.
+            return await self._open_node(self._state_for(session.id, session), session) or {}
         state = self._state_for(session.id, session)
         observation = observe(body, iteration=state.iteration or 1)
         if observation is None:
@@ -1212,32 +1262,38 @@ class CrowdMemoryPlugin(Plugin):
 
     def _fixed_note(self, state: RecallSession, session: Any) -> str | None:
         """The configured fixed note of a graph node's session, once per Runtime session; None when the node gets none."""
-        if (
-            state.note_given
-            or not self.settings.inject
-            or self.settings.node_start_notes_file is None
-        ):
+        path = self._notes_file(session)
+        if path is None or state.note_given or not self.settings.inject:
             return None
         state.note_given = True
-        if not node_tags(str(getattr(getattr(session, "config", None), "name", "") or "")):
-            return None
-        text = read_fixed_note(self.settings.node_start_notes_file)
+        text = read_fixed_note(path)
         if text is None:
             # one complaint per session: the file is looked at again at the next node, and the settings check names it
             state.note_error(
                 "fixed_note",
                 "notes_file_unreadable",
-                f"读不到固定提示 {self.settings.node_start_notes_file}",
+                f"读不到固定提示 {path}",
             )
             self.totals["fixed_note_failed"] += 1
             logger.warning(
                 "crowdmemory: fixed note for %s not inserted: %s unreadable, empty or too long",
                 session.id[:12],
-                self.settings.node_start_notes_file,
+                path,
             )
             return None
         self.totals["node_start_notes_injected"] += 1
         return fixed_note(text, reviewer=state.reviewer)
+
+    def _notes_file(self, session: Any) -> Path | None:
+        """The fixed note a graph node's session reads: the file listed for one of its tags, else the one file for every
+        node; None when the node gets none (a session outside the graph, or nothing configured)."""
+        tags = node_tags(_session_name(session))
+        if not tags:
+            return None
+        by_tag = self.settings.node_start_notes_by_tag
+        return next(
+            (by_tag[tag] for tag in tags if tag in by_tag), self.settings.node_start_notes_file
+        )
 
     async def _open_node(self, state: RecallSession, session: Any) -> dict[str, Any] | None:
         """What the hook inserts right after a graph node's first tool call: the fixed note (when configured) and the
@@ -1552,6 +1608,9 @@ class CrowdMemoryPlugin(Plugin):
                 found = self._worker(session.id) or self._verifier(session.id)
                 if found is not None:
                     return found
+                if self.client is None and node_tags(_session_name(session)):
+                    # no Runtime to talk to: the hook still serves the node's fixed note
+                    return session
         return None
 
     # ---- sequencing ----
@@ -1866,7 +1925,11 @@ class CrowdMemoryPlugin(Plugin):
         fixed note); None when the verifier gets nothing and stays out of the plugin."""
         if self.client is None or not self.settings.inject:
             return None
-        if not self.settings.node_start_push and self.settings.node_start_notes_file is None:
+        if (
+            not self.settings.node_start_push
+            and self.settings.node_start_notes_file is None
+            and not self.settings.node_start_notes_by_tag
+        ):
             return None
         session = self._ctx.services.find_session(session_id)
         if (
@@ -1926,6 +1989,10 @@ class CrowdMemoryPlugin(Plugin):
                 if self.settings.node_start_notes_file is not None
                 else None
             ),
+            "node_start_notes_by_tag": {
+                tag: str(path)
+                for tag, path in sorted(self.settings.node_start_notes_by_tag.items())
+            },
             "dimension_sources": self.settings.dimension_sources,
             "write_summary": self.settings.write_summary,
             "summary_model": self.settings.summary_model,

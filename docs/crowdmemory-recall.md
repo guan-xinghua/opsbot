@@ -315,6 +315,8 @@ history_event_logs: "" # 运行页“此前 N 次运行”的对照要读的别�
 
 `node_start_push` 默认关闭，因为它要另外两样东西才对题：Runtime 侧的 `session_start` 推送策略配成“必须命中符号”（Runtime 启动参数 `--push-config` 指向的文件里写 `{"session_start": {"enabled": true, "max_items": 4, "max_chars": 6000, "min_score": 0.30, "require": ["code_symbol"]}}`；`min_score` 不要高于 0.35，否则只命中一个标签的卡会被滤掉），以及卡库里有用反引号列出适用节点的卡。缺前者时每个节点都会被推得分最高的前三张。`inject: false` 时即使开着也不问。保存后立即生效：还没问过的会话从下一次钩子回调起开始问，已经问过的不补问。
 
+`node_start_notes_by_tag`（默认空）按节点给固定提示：写成“节点标签: 文件路径”（YAML 或 JSON）。节点的标签（子图名、去掉分支号的节点名）在这里出现时读对应的文件，代替 `node_start_notes_file`；没出现的节点仍读 `node_start_notes_file`。适合把一类节点的做法只发给这类节点。固定提示不依赖记忆服务：没有配 `endpoint` 时，钩子只做这一件事。
+
 `node_start_notes_file` 默认留空，即不插入固定提示。它不依赖 `node_start_push`，也不依赖卡库；填的是绝对路径，每次用到时现读，所以改了文件内容不用重启，改路径则保存后生效。
 
 `dimension_sources` 默认留空，即不报任务维度。填了之后，插件在每次创建 Runtime 会话时从运行目录读几个文件，把读到的值放进 `session.start` 的 `dimensions`。运行目录是 graph 运行的工作目录（从运行记录里查：不带快照时节点会话自己的 cwd 就是它，带快照时节点会话在自己的工作区里干活、cwd 不是它），不在 graph 运行里的会话才用它自己的 cwd：

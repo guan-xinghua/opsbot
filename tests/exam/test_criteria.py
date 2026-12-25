@@ -1,0 +1,241 @@
+# Copyright (c) 2026 Workflow Controller Contributors
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://opensource.org/licenses/MIT
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""六条标准怎么合成一张卡的结论。"""
+
+from dataclasses import replace
+
+import pytest
+
+from workflow_controller.exam.criteria import (
+    Answer,
+    Delivery,
+    ManualChecks,
+    Outcome,
+    Status,
+    _chance,
+    card_runs_needed,
+    format_verdict,
+    judge,
+)
+from workflow_controller.exam.model import Condition
+
+from tests.exam.conftest import CARD, PIT, full_table, make_run
+
+CHECKED = ManualChecks(Answer.YES, Answer.YES, Answer.NO)
+UNCHECKED = ManualChecks()
+
+
+def titles(verdict) -> list[str]:
+    return [item.title for item in verdict.criteria]
+
+
+def test_six_criteria_pass_when_card_helps_and_irrelevant_card_does_not_mislead() -> None:
+    verdict = judge(full_table(), CARD, PIT, CHECKED)
+
+    assert [item.status for item in verdict.criteria] == [Status.PASSED] * 6
+    assert verdict.outcome is Outcome.READY
+    assert "只是碰巧的概率不到 0.1%" in verdict.evidence
+
+
+def test_card_that_does_not_stop_the_pit_is_sent_back_for_one_rewrite() -> None:
+    verdict = judge(full_table(with_card_pits=1), CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.REVISE
+    assert verdict.criteria[2].status is Status.FAILED
+    assert "退回改一次卡" in verdict.outcome.advice
+
+
+def test_pit_nobody_steps_in_cannot_be_judged_and_counts_as_not_passed() -> None:
+    verdict = judge(full_table(hits=set()), CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.REVISE
+    assert "考不出" in verdict.criteria[1].detail
+
+
+def test_irrelevant_card_that_makes_runs_fail_breaks_criterion_five() -> None:
+    verdict = judge(full_table(irrelevant={"passed": False}), CARD, PIT, CHECKED)
+
+    assert verdict.criteria[4].status is Status.FAILED
+    assert "通过 0/5" in verdict.criteria[4].detail
+    assert verdict.outcome is Outcome.REVISE
+
+
+def test_one_failed_run_with_the_irrelevant_card_is_not_blamed_on_the_card() -> None:
+    """带无关的卡 5 次里有 1 次没通过、不带卡 10 次都通过：只多出 1 次，可能是偶发，第 5 条仍然通过。"""
+    table = full_table()
+    table = [
+        replace(run, status="failed")
+        if run.condition is Condition.IRRELEVANT_CARD and run.run_id.endswith("-1")
+        else run
+        for run in table
+    ]
+    table = [
+        replace(run, status="failed")
+        if run.condition is Condition.NO_CARD and run.started_at.endswith("1")
+        else run
+        for run in table
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.READY
+
+
+def test_agent_following_the_irrelevant_card_breaks_criterion_five() -> None:
+    verdict = judge(full_table(), CARD, PIT, ManualChecks(Answer.YES, Answer.YES, Answer.YES))
+
+    assert verdict.criteria[4].status is Status.FAILED
+    assert verdict.outcome is Outcome.REVISE
+
+
+def test_unchecked_manual_items_leave_the_verdict_open() -> None:
+    verdict = judge(full_table(), CARD, PIT, UNCHECKED)
+
+    assert verdict.outcome is Outcome.UNDETERMINED
+    assert titles(verdict)[0].startswith("1.")
+    assert titles(verdict)[3].startswith("4.")
+
+
+def test_too_few_runs_cannot_produce_a_verdict() -> None:
+    verdict = judge(full_table()[:-1], CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert verdict.criteria[4].status is Status.UNDETERMINED
+
+
+def test_an_empty_table_says_so_instead_of_talking_about_luck() -> None:
+    verdict = judge([], CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert "没有和现在的起始状态、模型一致的行" in verdict.evidence
+
+
+def test_a_pit_that_few_runs_step_in_cannot_be_examined() -> None:
+    """不带卡的运行够数了，踩到这个坑的还不到 30%：考不出来，按不通过处理。"""
+    verdict = judge(full_table(hits={3}), CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.REVISE
+    assert verdict.criteria[1].status is Status.FAILED
+    assert "考不出" in verdict.evidence
+
+
+@pytest.mark.parametrize(
+    ("hits", "needed"), [({1, 2, 3, 4, 5}, 11), ({1, 2, 3, 4}, 14), ({1, 2, 3}, 19)]
+)
+def test_the_card_needs_more_runs_when_the_pit_is_less_common(hits: set[int], needed: int) -> None:
+    """坑不是每次都出现时，带卡要多跑几次，让“只有一半作用”的卡也难靠碰巧通过；坑每次都出现时 5 次就够。"""
+    verdict = judge(full_table(hits=hits), CARD, PIT, CHECKED)
+
+    assert card_runs_needed(len(hits), 10) == needed
+    assert card_runs_needed(10, 10) == 5
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert verdict.criteria[2].status is Status.UNDETERMINED
+    assert f"至少要跑 {needed} 次" in verdict.evidence
+
+
+def test_other_cards_in_the_same_table_are_ignored() -> None:
+    other = make_run(Condition.CARD, 9, card="另一张卡", pits=9)
+
+    verdict = judge([*full_table(), other], CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.READY
+
+
+def test_report_names_the_outcome_and_every_criterion() -> None:
+    report = format_verdict(judge(full_table(), CARD, PIT, UNCHECKED))
+
+    assert "**还不能出结论**" in report
+    assert report.count("| 未判定 |") == 3
+    assert (
+        report.count(" | 通过 |") + report.count(" | 不通过 |") + report.count(" | 未判定 |") == 6
+    )
+
+
+@pytest.mark.parametrize("outcome", list(Outcome))
+def test_every_outcome_has_a_label_and_an_advice(outcome: Outcome) -> None:
+    assert outcome.label and outcome.advice
+
+
+def test_a_card_that_never_reaches_the_agent_cannot_go_live() -> None:
+    table = [
+        replace(run, note_delivered=False) if run.condition is Condition.CARD else run
+        for run in full_table()
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.criteria[0].status is Status.FAILED
+    assert "9 次运行里有 9 次没收到" in verdict.criteria[0].detail
+    assert verdict.outcome is Outcome.REVISE
+
+
+def test_an_irrelevant_card_that_never_arrived_leaves_criterion_five_open() -> None:
+    table = [
+        replace(run, note_delivered=None) if run.condition is Condition.IRRELEVANT_CARD else run
+        for run in full_table()
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.criteria[4].status is Status.UNDETERMINED
+    assert verdict.outcome is Outcome.UNDETERMINED
+
+
+def test_a_card_pushed_at_node_start_is_judged_by_arriving_not_by_recall() -> None:
+    """靠验证结论才暴露的坑没有能对的报错行：不问“能不能召回”，只问“节点开始时送到了没有”。"""
+    verdict = judge(full_table(), CARD, PIT, UNCHECKED, Delivery.NODE_START)
+
+    assert verdict.criteria[0].title == "1. 卡在节点开始时送到代理手里"
+    assert verdict.criteria[0].status is Status.PASSED
+    assert verdict.outcome is Outcome.UNDETERMINED  # 第 4 条“代理照卡做”还要人核对
+    assert judge(full_table(), CARD, PIT, CHECKED, Delivery.NODE_START).outcome is Outcome.READY
+
+
+def test_a_recalled_card_still_has_to_reach_the_agent() -> None:
+    verdict = judge(full_table(), CARD, PIT, UNCHECKED)
+
+    assert verdict.criteria[0].title == "1. 报错写得对，卡也送到了代理手里"
+    assert "9 次运行都收到了" in verdict.criteria[0].detail
+
+
+def test_a_manual_check_does_not_count_when_its_runs_are_missing() -> None:
+    """人工核对的是以前在别的起始状态下跑的运行；现在的起始状态下这一组还没有运行，就不能算核对过。"""
+    table = [run for run in full_table() if run.condition is not Condition.CARD]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert verdict.criteria[3].status is Status.UNDETERMINED
+    assert "这一组只有 0 次运行" in verdict.criteria[3].detail
+    assert "碰巧的概率" not in verdict.evidence
+
+
+def test_a_pit_nobody_steps_in_is_a_fail_even_before_the_card_runs_exist() -> None:
+    """不带卡的运行已经够数都没人踩：这个坑考不出来，不用等带卡的运行，直接按不通过处理。"""
+    table = [run for run in full_table() if run.condition is Condition.CARD]
+    table = [replace(run, pit_counts={}) for run in table] + [
+        replace(run, pit_counts={}) for run in full_table() if run.condition is not Condition.CARD
+    ]
+
+    verdict = judge(table, CARD, PIT, UNCHECKED)
+
+    assert verdict.outcome is Outcome.REVISE
+    assert "按不通过处理" in verdict.evidence
+
+
+def test_a_tiny_chance_is_not_rounded_to_zero() -> None:
+    assert _chance(1 / 6**3) == "约 0.5%"
+    assert _chance((1 / 6) ** 5) == "不到 0.1%"
+    assert _chance(1 / 25) == "约 4%"

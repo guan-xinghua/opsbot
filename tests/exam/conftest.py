@@ -1,0 +1,240 @@
+# Copyright (c) 2026 Workflow Controller Contributors
+#
+# Licensed under the MIT License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://opensource.org/licenses/MIT
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""考场测试共用的东西：一份考场定义、一次运行的造法。"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+import yaml
+
+from workflow_controller.exam.model import NO_CARD, Condition, ExamRun
+from workflow_controller.exam.spec import load_spec
+
+PIT = "UnicodeDecodeError"
+# 工具输出里坑的样子，能被考场定义里的正则搜到
+PIT_LINE = "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xb5"
+CARD = "不要扫整个运行目录"
+IRRELEVANT = "无关卡:相对导入"
+
+
+def make_run(
+    condition: Condition,
+    number: int = 1,
+    *,
+    card: str = "",
+    passed: bool = True,
+    pits: int = 0,
+    rounds: int = 3,
+    run_id: str | None = None,
+    delivered: bool | None = True,
+) -> ExamRun:
+    """造节点表里的一行。"""
+    return ExamRun(
+        run_id=run_id or f"{condition.value}-{number}",
+        lane=f"exam-g1-{number}",
+        condition=condition,
+        card=card or (NO_CARD if condition is Condition.NO_CARD else CARD),
+        state_version="copy:run-1",
+        model="model-a",
+        started_at="2026-12-23T01:00:00+00:00",
+        finished_at="2026-12-23T01:20:00+00:00",
+        status="completed" if passed else "failed",
+        rounds=rounds,
+        verdicts=("PASS",),
+        executor_tool_calls=10,
+        verifier_tool_calls=5,
+        pit_counts={PIT: pits},
+        work_dir=f"/lanes/exam-g1-{number}/runs/exam-gen-golden-exam-g1-{number}_{number}",
+        note_delivered=delivered,
+    )
+
+
+def full_table(**overrides: Any) -> list[ExamRun]:
+    """不带卡 10 次（默认 6 次踩到坑）、带卡 9 次、带无关的卡 5 次，六条标准都能通过的一张节点表。"""
+    hits = overrides.pop("hits", {1, 2, 3, 4, 5, 6})
+    with_card_pits = overrides.pop("with_card_pits", 0)
+    irrelevant = overrides.pop("irrelevant", {})
+    return [
+        *(make_run(Condition.NO_CARD, n, pits=1 if n in hits else 0) for n in range(1, 11)),
+        *(make_run(Condition.CARD, n, pits=with_card_pits) for n in range(1, 10)),
+        *(
+            make_run(Condition.IRRELEVANT_CARD, n, card=IRRELEVANT, **irrelevant)
+            for n in range(1, 6)
+        ),
+    ]
+
+
+@pytest.fixture
+def spec_file(tmp_path):
+    """一份能用的考场定义；三条线的目录也建好。"""
+    lanes = tmp_path / "lanes"
+    for name in ("exam-a", "exam-b", "exam-c"):
+        config = lanes / name / "settings/plugins/crowdmemory/config.yaml"
+        config.parent.mkdir(parents=True)
+        config.write_text("enabled: true\n", encoding="utf-8")
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "cards").mkdir()
+    (tmp_path / "notes/common.md").write_text("共用的说明", encoding="utf-8")
+    (tmp_path / "cards/irrelevant.md").write_text("要用相对导入", encoding="utf-8")
+    (tmp_path / "cards/card.md").write_text("不要扫整个运行目录", encoding="utf-8")
+    (tmp_path / "full.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "workflow": "op",
+                "defaults": {"model": "x"},
+                "nodes": [
+                    {"id": "prepare", "prompt": "a"},
+                    {"id": "gen-golden", "depends_on": ["prepare"], "prompt": "b"},
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "exam.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "node": "gen-golden",
+                "lanes_root": "lanes",
+                "ledger": "ledger/gen-golden.jsonl",
+                "generated_dir": "generated",
+                "workflow": "full.yaml",
+                "common_note": "notes/common.md",
+                "irrelevant_card": "cards/irrelevant.md",
+                "lanes": {
+                    condition.value: {
+                        "lane": name,
+                        "web_port": 18660 + index,
+                        "hook_port": 18860 + index,
+                    }
+                    for index, (condition, name) in enumerate(
+                        (
+                            (Condition.NO_CARD, "exam-a"),
+                            (Condition.CARD, "exam-b"),
+                            (Condition.IRRELEVANT_CARD, "exam-c"),
+                        )
+                    )
+                },
+                "pits": [{"name": PIT, "pattern": "UnicodeDecodeError: 'utf-8' codec"}],
+                "starting_state": {
+                    "source": "source/run-1",
+                    "snapshot_dir": "snapshots/gen-golden",
+                    "exclude": [".opencode"],
+                },
+                "run": {
+                    "model": "model-a",
+                    "params": {"runtime": "opencode", "max_iterations": 3},
+                    "hook_plugin": "hook.ts",
+                    "opencode_provider": {
+                        "vendor": {"models": {"model-a": {"options": {"thinking": "off"}}}}
+                    },
+                },
+                "console": {
+                    "start": ["bash", "{lanes_root}/../bin/wc.sh", "{lane}", "start"],
+                    "stop": ["bash", "wc.sh", "{lane}", "stop"],
+                    "status": ["bash", "wc.sh", "{lane}", "status"],
+                },
+                "console_log": "{lanes_root}/{lane}/logs/web.log",
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    return tmp_path / "exam.yaml"
+
+
+def write_databases(
+    lane_home, runs: list[dict[str, Any]], parts: dict[str, list[dict[str, Any]]]
+) -> None:
+    """按控制台和会话记录的样子造两个库。"""
+    import sqlite3
+
+    (lane_home / "console/.workflow-controller").mkdir(parents=True)
+    (lane_home / "xdg/data/opencode").mkdir(parents=True)
+    events = sqlite3.connect(lane_home / "console/.workflow-controller/events.db")
+    events.execute(
+        "CREATE TABLE runs (run_id, status, work_dir, params, created_at, finished_at, labels)"
+    )
+    events.execute(
+        "CREATE TABLE run_sessions"
+        " (run_id, role, native_session_id, attached_at, session_id, context)"
+    )
+    for index, run in enumerate(runs):
+        events.execute(
+            "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                run["run_id"],
+                run.get("status", "completed"),
+                run.get("work_dir", ""),
+                json.dumps({"model": run.get("model", "model-a")}),
+                "2026-12-23T01:00:00+00:00",
+                "2026-12-23T01:20:00+00:00",
+                json.dumps({"name": run.get("label", "")}),
+            ),
+        )
+        for role, session in (
+            ("executor", f"{run['run_id']}-e"),
+            ("verifier", f"{run['run_id']}-v"),
+        ):
+            events.execute(
+                "INSERT INTO run_sessions VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    run["run_id"],
+                    role,
+                    session,
+                    index,
+                    f"own-{session}",
+                    "node=gen-golden" + ("/verify" if role == "verifier" else ""),
+                ),
+            )
+    events.commit()
+    events.close()
+    sessions = sqlite3.connect(lane_home / "xdg/data/opencode/opencode.db")
+    sessions.execute("CREATE TABLE part (session_id, data)")
+    for session, items in parts.items():
+        for item in items:
+            sessions.execute(
+                "INSERT INTO part VALUES (?, ?)", (session, json.dumps(item, ensure_ascii=False))
+            )
+    sessions.commit()
+    sessions.close()
+
+
+def tool(output: str) -> dict[str, Any]:
+    """一次工具调用的记录。"""
+    return {"type": "tool", "state": {"output": output}}
+
+
+def text(said: str) -> dict[str, Any]:
+    """一段话的记录。"""
+    return {"type": "text", "text": said}
+
+
+__all__ = [
+    "CARD",
+    "IRRELEVANT",
+    "PIT",
+    "PIT_LINE",
+    "full_table",
+    "load_spec",
+    "make_run",
+    "spec_file",
+    "text",
+    "tool",
+    "write_databases",
+]

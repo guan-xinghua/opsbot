@@ -204,6 +204,7 @@ defineExpose({ open })
         v-model="form"
         :project-config-loaded="projectConfigLoaded"
         :disabled-runtimes="['claude_sdk']"
+        :disable-subscriptions="true"
       />
 
       <n-flex>

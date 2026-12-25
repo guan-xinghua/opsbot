@@ -1,4 +1,4 @@
-"""插件配置接口：配置项说明（``config_hints``）与配置检查（``check_config``），都是控制台的增量字段。"""
+"""插件配置项的说明与检查（``config_hints``、``check_config``）：控制台自有路由，插件类取自组合根交进来的发现函数。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from workflow_controller.plugin.base import Plugin
-from workflow_controller.web.routes.plugins_routes import router
+from workflow_controller.web.plugin_settings import build_router
 
 from tests.crowdmemory.conftest import make_plugin
 
@@ -75,56 +75,81 @@ class _Garbage:
         return "all good"
 
 
-def _client(classes: dict[str, type], *, with_orchestrator: bool = True) -> TestClient:
-    """A console app whose plugin discovery returns one entry per ``(name, class)``."""
+FIELDS_OF = FIELDS
+
+
+def _client(classes: dict[str, type], *, with_discovery: bool = True) -> TestClient:
+    """A console app whose plugin discovery returns one entry per ``(name, class)``.
+
+    The kernel's config route is stood in for: it answers with the fields only (the kernel
+    knows nothing of hints or checks), so that the tests see the two faces apart.
+    """
     app = FastAPI()
-    app.state.api = SimpleNamespace(
-        plugin=SimpleNamespace(read_config=lambda name: {"name": name, "fields": dict(FIELDS)})
-    )
-    if with_orchestrator:
-        app.state.orchestrator = SimpleNamespace(
-            discover_plugins=lambda: [
-                (SimpleNamespace(name=name), None, plugin_cls)
-                for name, plugin_cls in classes.items()
-            ]
-        )
-    app.include_router(router, prefix="/api/v1")
+    if with_discovery:
+        discover = lambda: [  # noqa: E731 - test stand-in
+            (SimpleNamespace(name=name), None, plugin_cls) for name, plugin_cls in classes.items()
+        ]
+    else:
+        discover = None
+    app.include_router(build_router(discover), prefix="/api/v1")
+
+    @app.get("/api/v1/plugins/{name}/config")
+    async def config(name: str) -> dict:
+        return {"name": name, "fields": dict(FIELDS_OF)}
+
     return TestClient(app)
 
 
-def test_hints_travel_with_the_config_as_text_under_their_keys() -> None:
-    response = _client({"described": _Described}).get("/api/v1/plugins/described/config")
+def test_hints_are_given_as_text_under_their_keys() -> None:
+    response = _client({"described": _Described}).get("/api/v1/plugins/described/settings")
 
     assert response.status_code == 200
-    body = response.json()
-    assert body["fields"] == FIELDS
-    assert body["hints"] == {
-        "endpoint": "去哪儿找服务",
-        "inject": "要不要注入",
-        "3": "数字键也转成文字",
+    # only the explanations and the check flag: the values themselves are the kernel's face
+    assert response.json() == {
+        "name": "described",
+        "hints": {
+            "endpoint": "去哪儿找服务",
+            "inject": "要不要注入",
+            "3": "数字键也转成文字",
+        },
+        "checkable": True,
     }
-    assert body["checkable"] is True
 
 
-def test_a_plugin_without_hints_an_unknown_one_or_an_app_without_an_orchestrator_gets_an_empty_table() -> (
+def test_a_plugin_without_hints_an_unknown_one_or_an_app_without_discovery_gets_an_empty_table() -> (
     None
 ):
-    for classes, with_orchestrator in (
-        ({"plain": _Plain}, True),
-        ({"described": _Described}, False),
-        ({"broken": _Broken}, True),
+    for classes, with_discovery, name, checkable in (
+        ({"plain": _Plain}, True, "plain", False),
+        ({"described": _Described}, False, "described", False),
+        ({"broken": _Broken}, True, "broken", True),
+        ({"described": _Described}, True, "never-heard-of", False),
     ):
-        body = (
-            _client(classes, with_orchestrator=with_orchestrator)
-            .get(f"/api/v1/plugins/{next(iter(classes))}/config")
-            .json()
+        body = _client(classes, with_discovery=with_discovery).get(
+            f"/api/v1/plugins/{name}/settings"
         )
-        assert body["hints"] == {}
+        assert body.status_code == 200
+        assert body.json() == {"name": name, "hints": {}, "checkable": checkable}
+
+
+def test_a_discovery_that_raises_is_an_empty_table_not_a_500(caplog) -> None:
+    def broken() -> list:
+        raise RuntimeError("discovery fell over")
+
+    app = FastAPI()
+    app.include_router(build_router(broken), prefix="/api/v1")
+    with caplog.at_level("WARNING"):
+        response = TestClient(app).get("/api/v1/plugins/described/settings")
+
+    assert response.status_code == 200
+    assert response.json() == {"name": "described", "hints": {}, "checkable": False}
+    assert "plugin discovery raised" in caplog.text
 
 
 def test_checkable_is_false_for_a_plugin_that_cannot_be_checked() -> None:
     assert (
-        _client({"plain": _Plain}).get("/api/v1/plugins/plain/config").json()["checkable"] is False
+        _client({"plain": _Plain}).get("/api/v1/plugins/plain/settings").json()["checkable"]
+        is False
     )
 
 
@@ -176,12 +201,12 @@ def test_a_check_that_fails_or_returns_nothing_usable_still_gets_a_shown_conclus
     }
 
 
-def test_a_plugin_without_a_check_or_an_app_without_an_orchestrator_is_a_404() -> None:
+def test_a_plugin_without_a_check_or_an_app_without_discovery_is_a_404() -> None:
     assert (
         _client({"plain": _Plain}).post("/api/v1/plugins/plain/check", json={}).status_code == 404
     )
-    no_orchestrator = _client({"described": _Described}, with_orchestrator=False)
-    assert no_orchestrator.post("/api/v1/plugins/described/check", json={}).status_code == 404
+    no_discovery = _client({"described": _Described}, with_discovery=False)
+    assert no_discovery.post("/api/v1/plugins/described/check", json={}).status_code == 404
 
 
 def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
@@ -236,9 +261,9 @@ def test_the_crowdmemory_plugin_explains_and_checks_its_own_settings() -> None:
     }
     # the same lookups the routes perform, on the real plugin class through real discovery
     client = _client({"crowdmemory": type(plugin)})
-    config = client.get("/api/v1/plugins/crowdmemory/config").json()
-    assert config["checkable"] is True
-    assert config["hints"] == plugin.config_hints()
+    settings = client.get("/api/v1/plugins/crowdmemory/settings").json()
+    assert settings["checkable"] is True
+    assert settings["hints"] == plugin.config_hints()
     checked = client.post("/api/v1/plugins/crowdmemory/check", json={"fields": {}}).json()
     assert checked["ok"] is False
     assert checked["lines"][0]["label"] == "project"

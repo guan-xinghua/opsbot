@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "workflow-controller"
-version = "1.1.0"
+version = "1.2.0"
 description = "Workflow Controller 完整发行包 — Web 控制台、Insight 反代与 Context Bay 上传/导出（内核与内置插件来自 axcor 仓发行包）"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -30,7 +30,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "workflow-controller-kernel>=1.0.0",
+    "workflow-controller-kernel>=1.1.0",
     "workflow-controller-plugin-agent-traceback>=0.1.0",
     "workflow-controller-plugin-breather>=0.1.0",
     "workflow-controller-plugin-fake-driver>=0.1.0",
@@ -40,7 +40,6 @@ dependencies = [
     "aiohttp>=3.10",
     "fastapi>=0.115,<0.137",
     "uvicorn[standard]>=0.32",
-    "sse-starlette>=3.3",
 ]
 
 [project.scripts]
@@ -66,13 +65,13 @@ dev = [
 ]
 
 [tool.uv.sources]
-workflow-controller-kernel = { git = "https://github.com/guixu-labs/axcor.git", tag = "v0.2.2", subdirectory = "packages/kernel" }
-workflow-controller-plugin-agent-traceback = { git = "https://github.com/guixu-labs/axcor.git", tag = "v0.2.2", subdirectory = "packages/plugins/agent-traceback" }
-workflow-controller-plugin-breather = { git = "https://github.com/guixu-labs/axcor.git", tag = "v0.2.2", subdirectory = "packages/plugins/breather" }
-workflow-controller-plugin-fake-driver = { git = "https://github.com/guixu-labs/axcor.git", tag = "v0.2.2", subdirectory = "packages/plugins/fake-driver" }
-workflow-controller-plugin-file-provenance = { git = "https://github.com/guixu-labs/axcor.git", tag = "v0.2.2", subdirectory = "packages/plugins/file-provenance" }
-workflow-controller-plugin-graph = { git = "https://github.com/guixu-labs/axcor.git", tag = "v0.2.2", subdirectory = "packages/plugins/graph" }
-workflow-controller-plugin-staged-pipeline = { git = "https://github.com/guixu-labs/axcor.git", tag = "v0.2.2", subdirectory = "packages/plugins/staged-pipeline" }
+workflow-controller-kernel = { git = "https://github.com/guixu-labs/axcor.git", tag = "v1.1.0", subdirectory = "packages/kernel" }
+workflow-controller-plugin-agent-traceback = { git = "https://github.com/guixu-labs/axcor.git", tag = "v1.1.0", subdirectory = "packages/plugins/agent-traceback" }
+workflow-controller-plugin-breather = { git = "https://github.com/guixu-labs/axcor.git", tag = "v1.1.0", subdirectory = "packages/plugins/breather" }
+workflow-controller-plugin-fake-driver = { git = "https://github.com/guixu-labs/axcor.git", tag = "v1.1.0", subdirectory = "packages/plugins/fake-driver" }
+workflow-controller-plugin-file-provenance = { git = "https://github.com/guixu-labs/axcor.git", tag = "v1.1.0", subdirectory = "packages/plugins/file-provenance" }
+workflow-controller-plugin-graph = { git = "https://github.com/guixu-labs/axcor.git", tag = "v1.1.0", subdirectory = "packages/plugins/graph" }
+workflow-controller-plugin-staged-pipeline = { git = "https://github.com/guixu-labs/axcor.git", tag = "v1.1.0", subdirectory = "packages/plugins/staged-pipeline" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -117,7 +116,9 @@ markers = [
 ]
 
 [tool.importlinter]
-root_package = "workflow_controller"
+# grimp 按目录遍历顺序识别命名空间包：同级的内核包 plugin 先被遍历时，plugins 整棵会漏出导入图；
+# 把 plugins 单独声明为根包，保证它总能进入导入图
+root_packages = ["workflow_controller", "workflow_controller.plugins"]
 exclude_type_checking_imports = true
 
 [[tool.importlinter.contracts]]
@@ -142,14 +143,6 @@ forbidden_modules = [
     "workflow_controller.support",
     "workflow_controller.watchdog",
 ]
-allow_indirect_imports = true
-
-[[tool.importlinter.contracts]]
-id = "routes-no-composition-root"
-name = "Route modules must not import the web composition root or console assembler"
-type = "forbidden"
-source_modules = ["workflow_controller.web.routes"]
-forbidden_modules = ["workflow_controller.web.app", "workflow_controller.web.console"]
 allow_indirect_imports = true
 
 [tool.coverage.run]

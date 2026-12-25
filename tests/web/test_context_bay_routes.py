@@ -20,6 +20,7 @@ transcript 侧测试覆盖，此处每个入口只保留一条 claude 分流用�
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -42,10 +43,16 @@ from workflow_controller.web.context_bay.service import (
 )
 
 
-def _core_api(session: Any, runtime: str = "claude_sdk", project_dir: str = ".") -> SimpleNamespace:
+def _core_api(
+    session: Any,
+    runtime: str = "claude_sdk",
+    project_dir: str = ".",
+    stored_session: dict[str, Any] | None = None,
+) -> SimpleNamespace:
     """CoreAPI 桩：session 走真实 SessionAPI，config 走真实 ConfigAPI。"""
     orch = SimpleNamespace(
         pool=SimpleNamespace(get=lambda _sid: session),
+        event_router=SimpleNamespace(get_session_sync=lambda _sid: stored_session),
         config=AppConfig(runtime=runtime, project_dir=project_dir),
     )
     return SimpleNamespace(
@@ -60,8 +67,9 @@ def _service(
     tmp_path: Path,
     cwd: str = "/tmp/proj",
     cli_wrapper: str = "",
+    codex_subscription_home: str | None = None,
 ) -> ContextBayConsoleService:
-    """构造领域服务桩：session 只有 native_session_id 与 config{runtime,cwd}。
+    """构造带有转录定位字段的会话服务桩。
 
     claude 分支因 jsonl 文件不存在会在文件检查处返回——据此断言落在哪个分支。
     """
@@ -75,7 +83,9 @@ def _service(
             runtime=session_runtime,
             cwd=cwd,
             name="s",
+            env_overrides=None,
             cli_wrapper=cli_wrapper,
+            codex_subscription_home=codex_subscription_home,
         ),
     )
     # 真实 SessionAPI：transcript_context 与 effective runtime 端到端覆盖
@@ -262,11 +272,31 @@ async def test_insight_import_codex_missing_rollout_rejected(
     assert "Codex rollout not found" in resp["error"]
 
 
+def test_locate_source_applies_driver_env_over_session_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """会话记录的 runtime 仍走 resolve_runtime：WORKFLOW_CONTROLLER_DRIVER 优先。
+
+    服务设置环境变量覆盖全局 runtime 时，实际 driver 是 Claude，定位也须走
+    claude-jsonl 分支，而不是按会话配置的 codex_cli 查 rollout。
+    """
+    service = _service("codex_cli", "codex_cli", monkeypatch, tmp_path)
+    monkeypatch.setenv("WORKFLOW_CONTROLLER_DRIVER", "claude_cli")
+
+    located = getattr(service, "_locate_source")("s1", verb="insight 导入")
+
+    assert "Claude Code session file not found" in located["error"]
+
+
+@pytest.mark.parametrize("subscription", [False, True])
 async def test_insight_import_codex_without_cpx_prefers_native_rollout(
     monkeypatch,
     tmp_path: Path,
+    subscription: bool,
 ) -> None:
-    sessions = tmp_path / ".codex" / "sessions"
+    """原生转录按认证配置查找，订阅使用专用 CODEX_HOME。"""
+    codex_home = tmp_path / ("codex-subscription" if subscription else ".codex")
+    sessions = codex_home / "sessions"
     sessions.mkdir(parents=True)
     rollout = sessions / "rollout-sdk-1.jsonl"
     rollout.write_text(
@@ -279,6 +309,7 @@ async def test_insight_import_codex_without_cpx_prefers_native_rollout(
         monkeypatch,
         tmp_path,
         cwd=str(tmp_path),
+        codex_subscription_home=str(codex_home) if subscription else None,
     )
 
     located = getattr(service, "_locate_source")("s1", verb="insight 导入")
@@ -288,6 +319,37 @@ async def test_insight_import_codex_without_cpx_prefers_native_rollout(
         "codex-jsonl",
         rollout,
     )
+
+
+def test_insight_locates_subscription_rollout_for_persisted_codex_session(tmp_path: Path) -> None:
+    """池外的 Codex 会话使用持久化的 runtime 和订阅目录。"""
+    codex_home = tmp_path / "codex-home"
+    rollout = codex_home / "sessions" / "rollout-sdk-1.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(
+        '{"type":"session_meta","payload":{"id":"sdk-1","thread_source":"user"}}\n',
+        encoding="utf-8",
+    )
+    api = _core_api(
+        None,
+        project_dir=str(tmp_path),
+        stored_session={
+            "name": "s",
+            "native_session_id": "sdk-1",
+            "config_json": json.dumps(
+                {
+                    "runtime": "codex_cli",
+                    "cwd": str(tmp_path),
+                    "codex_subscription_home": str(codex_home),
+                }
+            ),
+        },
+    )
+    service = ContextBayConsoleService(api)
+
+    located = getattr(service, "_locate_source")("s1", verb="insight 导入")
+
+    assert located[3].path == rollout
 
 
 def test_locate_source_reports_missing_codex_rollout(

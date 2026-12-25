@@ -29,7 +29,12 @@ async function checkAuth(force: boolean = false) {
       method: force ? 'POST' : 'GET',
     })
     const d = await r.json()
-    const ready = force ? d.success : d.has_api_key
+    const subscriptionReady = !force && d.providers?.some((provider: any) =>
+      provider.type === 'chatgpt_subscription'
+      && ['unused', 'active'].includes(provider.status)
+      && provider.worker_validation?.status === 'valid',
+    )
+    const ready = force ? d.success : d.has_api_key || subscriptionReady
     if (ready) {
       authReady.value = true
       authError.value = ''

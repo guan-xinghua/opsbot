@@ -163,11 +163,24 @@ function onOpenSubgraph(key: string): void {
 
 // ── 运行期模型切换（driver op）────────────────────────────────
 const allProviders = computed(() => authState.value?.providers || [])
+// 运行 runtime 由投影当前 provider 推导（缺 provider_index 时未知，仅标注不过滤）。
+const runRuntime = computed(() => {
+  const idx = props.projection?.provider_index
+  if (typeof idx !== 'number') return ''
+  return allProviders.value.find((p: any) => p.index === idx)?.runtime || ''
+})
 const modelOptions = computed(() =>
-  allProviders.value.map((p: any) => ({
-    label: `${p.model || '(无模型)'}${p.status === 'active' ? ' ✓' : ''}`,
-    value: String(p.index),
-  })))
+  allProviders.value.map((p: any) => {
+    const subscription = p.type === 'chatgpt_subscription'
+    const incompatible = subscription && runRuntime.value && runRuntime.value !== p.runtime
+    const suffix = subscription ? '（ChatGPT 订阅）' : ''
+    const bound = incompatible ? `（绑定 ${p.runtime}）` : ''
+    return {
+      label: `${p.model || '(无模型)'}${suffix}${bound}${p.status === 'active' ? ' ✓' : ''}`,
+      value: String(p.index),
+      disabled: incompatible,
+    }
+  }))
 const activeProviderIndex = computed(() => {
   const p = allProviders.value.find((x: any) => x.is_active)
   return p ? String(p.index) : ''

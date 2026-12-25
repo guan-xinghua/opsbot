@@ -14,7 +14,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { nextTick, ref } from 'vue'
+import { h, nextTick, ref } from 'vue'
+import { NSelect, NTooltip } from 'naive-ui'
 
 const mockVisible = ref(true)
 const mockInitialSection = ref('模型供应商')
@@ -22,6 +23,7 @@ const mockToast = { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi
 const mockConfirmDelete = vi.fn().mockResolvedValue(true)
 const mockPlugins = ref<any[]>([])
 let postedKeys: unknown | undefined
+let subscriptionSaveBody: unknown
 let testedCandidate: any
 let deletedProvider: string | undefined
 let putConfigBody: any
@@ -46,6 +48,7 @@ const existingProvider = {
   provider_index: 1,
 }
 type ProviderWithStatus = typeof existingProvider & {
+  type?: string
   status?: string
   reviewer_validation?: any
 }
@@ -74,6 +77,7 @@ function findButton(text: string) {
 beforeEach(() => {
   vi.clearAllMocks()
   postedKeys = undefined
+  subscriptionSaveBody = undefined
   testedCandidate = undefined
   deletedProvider = undefined
   putConfigBody = undefined
@@ -88,15 +92,20 @@ beforeEach(() => {
       if (saveShouldFail) return { ok: false, json: () => Promise.resolve({ detail: '保存失败' }) } as Response
       return jsonResponse({ ok: true })
     }
+    if (url === '/api/v1/auth/save-provider' && init?.method === 'POST') {
+      subscriptionSaveBody = JSON.parse(String(init.body))
+      return jsonResponse({ ok: true })
+    }
     if (url.startsWith('/api/v1/auth/keys/') && init?.method === 'DELETE') {
       deletedProvider = url
       return jsonResponse({ ok: true })
     }
-    if (url === '/api/v1/auth/keys') return jsonResponse({ keys: [existingProvider] })
+    if (url === '/api/v1/auth/keys') return jsonResponse({ keys: currentProviders })
     if (url === '/api/v1/auth/test-key' && init?.method === 'POST') {
       testedCandidate = JSON.parse(String(init.body))
       return jsonResponse({
         success: true,
+        save_token: 'subscription-test-token',
         worker: { status: 'valid' },
         reviewer: { status: 'valid', thinking_mode: 'adaptive' },
       })
@@ -192,6 +201,85 @@ describe('SettingsModal provider interactions', () => {
     expect(setupState.pendingKey).toEqual({ key: '', model: '', base_url: '', custom_name: '' })
     expect(setupState.pendingRuntime).toBeNull()
     expect(setupState.pendingKeyTestOk).toBe(false)
+  })
+
+  it('tests a subscription without API credentials and preserves it when adding an API provider', async () => {
+    const mounted = await mountSettings()
+    activeWrapper = mounted.wrapper
+    const { setupState } = mounted
+    vi.stubGlobal('$dialog', { info: vi.fn(() => ({ destroy: vi.fn() })), error: vi.fn() })
+    const subscription = { type: 'chatgpt_subscription', runtime: 'codex_cli', model: 'gpt-5.3-codex' }
+    setupState.pendingKey = { ...subscription, key: 'unused', base_url: 'https://unused.test', custom_name: 'Codex 订阅' }
+    await nextTick()
+
+    expect(document.body.querySelector('input[placeholder="API 密钥（必填）"]')).toBeNull()
+    await setupState.testPendingKey()
+    expect(testedCandidate).toEqual(subscription)
+    await setupState.addPendingProviderAndSave()
+    expect(subscriptionSaveBody).toEqual({ save_token: 'subscription-test-token', custom_name: 'Codex 订阅' })
+    expect(postedKeys).toBeUndefined()
+
+    currentProviders = [existingProvider, { ...subscription, key: '', base_url: '', custom_name: '', provider_index: 2 }]
+    await setupState.loadAuth()
+    setupState.pendingKey = { key: 'sk-new', model: 'new-model', base_url: '' }
+    setupState.pendingRuntime = 'claude_cli'
+    await nextTick()
+    await setupState.testPendingKey()
+    await setupState.addPendingProviderAndSave()
+    expect(postedKeys).toEqual([
+      expect.objectContaining({ key: 'sk-existing' }),
+      subscription,
+      { key: 'sk-new', model: 'new-model', runtime: 'claude_cli' },
+    ])
+  })
+
+  it('requires a new subscription test after changing its model', async () => {
+    const mounted = await mountSettings()
+    activeWrapper = mounted.wrapper
+    const { setupState } = mounted
+    vi.stubGlobal('$dialog', { info: vi.fn(() => ({ destroy: vi.fn() })), error: vi.fn() })
+    setupState.pendingKey = { type: 'chatgpt_subscription', model: 'first-model', key: '', base_url: '' }
+    await nextTick()
+    await setupState.testPendingKey()
+
+    setupState.pendingKey.model = 'second-model'
+    await nextTick()
+    await setupState.addPendingProviderAndSave()
+
+    expect(subscriptionSaveBody).toBeUndefined()
+    expect(findButton('添加并保存')?.disabled).toBe(true)
+  })
+
+  it('shows the subscription usage tip on hovering the whole option or select, not in the add form', async () => {
+    const mounted = await mountSettings()
+    activeWrapper = mounted.wrapper
+    const { setupState } = mounted
+
+    expect(document.body.textContent).not.toContain('HTTP_PROXY 和 HTTPS_PROXY')
+    // 下拉选项：整行节点都作为悬浮触发区域
+    const typeSelect = mounted.wrapper.findAllComponents(NSelect)
+      .find(select => (select.props('options') as any[]).some(option => option.value === 'chatgpt_subscription'))!
+    const renderOption = typeSelect.props('renderOption') as (info: any) => any
+    const row = h('div', 'Codex ChatGPT 订阅')
+    const optionTip = renderOption({ node: row, option: { value: 'chatgpt_subscription' } })
+    expect(optionTip.type).toBe(NTooltip)
+    expect(optionTip.children.trigger()).toBe(row)
+    expect(renderOption({ node: row, option: { value: 'api_key' } })).toBe(row)
+
+    // 选中订阅后：整个选择框都作为悬浮触发区域
+    setupState.pendingKey = { type: 'chatgpt_subscription', model: 'gpt-5.3-codex', key: '', base_url: '' }
+    await nextTick()
+    vi.useFakeTimers()
+    try {
+      typeSelect.element.dispatchEvent(new MouseEvent('mouseenter'))
+      // 悬停提示默认延迟 100ms 显示
+      vi.advanceTimersByTime(150)
+      await nextTick()
+
+      expect(document.body.textContent).toContain('HTTP_PROXY 和 HTTPS_PROXY')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('rejects a duplicate provider without posting it', async () => {
@@ -437,6 +525,19 @@ describe('SettingsModal provider interactions', () => {
     })
     expect(setupState.pendingRuntime).toBe(existingProvider.runtime)
     expect(setupState.pendingKeyTestOk).toBe(false)
+  })
+
+  it('hides the copy entry for subscription rows (复制必命中已存在)', async () => {
+    const mounted = await mountSettings()
+    activeWrapper = mounted.wrapper
+    const { setupState } = mounted
+
+    const copyColumn = setupState.providerColumns.find((column: any) => column.key === 'copy')
+    expect(copyColumn).toBeTruthy()
+    // 订阅行不渲染复制按钮：每配置目录只允许一条订阅，复制后必然「已存在」
+    expect(copyColumn.render({ type: 'chatgpt_subscription', index: 2 })).toBeNull()
+    // API 密钥行照常提供复制入口
+    expect(copyColumn.render({ type: 'api_key', index: 1 })).toBeTruthy()
   })
 
   it('deletes the provider matched by provider index', async () => {
@@ -998,7 +1099,7 @@ describe('SettingsModal 插件配置说明', () => {
       { name: 'crowdmemory', version: '1.1.0', enabled: true, path: '', extra: null, manifest: [] },
     ]
     mockInitialSection.value = '插件'
-    // 只接管插件配置这一个地址，其余请求仍交给 beforeEach 装好的模拟
+    // 只接管插件配置的两个地址，其余请求仍交给 beforeEach 装好的模拟
     const defaultFetch = globalThis.fetch
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -1009,7 +1110,13 @@ describe('SettingsModal 插件配置说明', () => {
           enabled: true,
           path: '',
           fields: { endpoint: '/data1/guanxinghua/runtime/endpoint.json', inject: true },
+        })
+      }
+      if (url === '/api/v1/plugins/crowdmemory/settings') {
+        return jsonResponse({
+          name: 'crowdmemory',
           hints: { inject: '命中经验卡时是否注入给 worker。false 是对照组。' },
+          checkable: false,
         })
       }
       return defaultFetch(input, init)
@@ -1052,9 +1159,12 @@ describe('SettingsModal 插件配置说明', () => {
       if (url === '/api/v1/plugins/crowdmemory/config' && init?.method === 'PUT') savedRequests.push(url)
       if (url === '/api/v1/plugins/crowdmemory/config') {
         return jsonResponse({
-          name: 'crowdmemory', version: '1.1.0', enabled: true, path: '', checkable: true,
-          fields: { endpoint: '/data1/guanxinghua/runtime/endpoint.json', inject: false }, hints: {},
+          name: 'crowdmemory', version: '1.1.0', enabled: true, path: '',
+          fields: { endpoint: '/data1/guanxinghua/runtime/endpoint.json', inject: false },
         })
+      }
+      if (url === '/api/v1/plugins/crowdmemory/settings') {
+        return jsonResponse({ name: 'crowdmemory', hints: {}, checkable: true })
       }
       if (url === '/api/v1/plugins/crowdmemory/check' && init?.method === 'POST') {
         checkRequests.push(JSON.parse(String(init.body)))

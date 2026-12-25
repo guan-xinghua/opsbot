@@ -96,11 +96,7 @@ Web 界面的用户可见品牌名**可配置**：全局 `workflow-controller-co
 
 从侧栏项目行右侧的「＋」打开新建会话弹窗，在弹窗中选择运行时、模型并填写提示词。侧栏「添加项目」打开导入弹窗。任一项目有运行中会话时，侧栏显示「全部停止」，确认后向所有项目的会话发出停止请求。
 
-不同项目的 session 可以并发，且不会排队或切换其他项目的旧会话。若当前目录已有 running
-session，新建弹窗直接禁用启动并提示先暂停或停止该 session；恢复同目录的另一个 session
-同样被前后端拒绝。同一规范化项目目录始终最多一个运行时。会话模型、
-Reviewer 模型/provider 与 Reviewer 参数在启动时固化到 session，后续全局设置变化不影响
-已有会话。
+不同项目的 session 可以并发，且不会排队或切换其他项目的旧会话。若当前目录已有 running session，新建弹窗直接禁用启动并提示先暂停或停止该 session；恢复同目录的另一个 session同样被前后端拒绝。同一规范化项目目录始终最多一个运行时。会话模型、Reviewer 模型/provider 与 Reviewer 参数在启动时固化到 session，后续全局设置变化不影响已有会话。Reviewer 目标不固化：它启动时取项目配置，之后可在 Session Detail 的 Reviewer 节点详情里按会话更新，不回写项目 yaml（见「Agent 调用树」）。
 Reviewer thinking mode、预算和 `max_tokens` 在普通会话创建时固化：请求值优先，其次取项目配置，最后取全局配置。项目配置 API 对未显式配置的字段返回 `null`，以保留回退语义。新建会话的「高级设置」收纳 Reviewer 开关、模型、thinking mode、思考 token 预算及 max tokens；两个模型下拉统一显示 Provider 的**自定义名**，旧数据缺失该字段时回退显示模型名（模型也为空时显示 `(无模型)`）。会话模型下拉只提供额度可用且 Worker 验证有效的 Provider；runtime 不匹配的候选保留但禁用，并在显示名后追加绑定原因（如 `glm-prod（绑定 OpenCode）`）。Reviewer 模型下拉不按顶部代理框架过滤，跨 runtime 的可用模型并列，显示「代理框架：自定义名」（如 `Codex CLI：glm-4.7-prod`），用于区分混合模型池中各 Provider 的归属与身份；两个下拉的选项在悬浮时以 tooltip 显示该 Provider 的 base_url（为空则不提供悬浮）。Provider 测试完整探测 `disabled`、`enabled`、`adaptive`、省略字段并持久化支持集合，thinking mode 下拉只显示当前 Provider 实测支持的选项；项目/全局配置异步返回后也重新按当前 Provider 支持集合收敛，避免表单保留不支持的模式。仅选择 `enabled` 时可编辑预算，其余模式隐藏或禁用预算；max tokens 始终可编辑，默认 2048、最小 2048、步进 1024，thinking enabled 时后端仍保证至少为「思考预算 + 1024」。graph 插件尚未迁移到 mode 协议：workflow 启动分支临时把 `enabled` 映射为旧 `reviewer_thinking_enabled=true`，其余 mode 映射为 `false`；旧布尔 `false` 与未显式配置的旧默认值按原有语义还原为 `disabled`，待插件适配 `reviewer_thinking_mode` 后移除兼容映射。traceback 检查点重放同样尚未迁移：共享表单在父状态未提供 `reviewerThinkingMode` 时显示旧 thinking 布尔开关，不显示无效的 mode 下拉，并以同一规则兼容旧配置、旧快照与旧请求。
 
 新建会话表单读取项目 `workflow-controller.yaml` 的显式值；`/api/project-config` 对未配置的 `reviewer.enabled`、`loop.evaluator` 和 `loop.max_iterations` 返回 `null`。graph 插件启用时，未配置值分别默认关闭 Reviewer、`always_complete`、3 次迭代；插件未启用时默认开启 Reviewer、未指定 evaluator、10 次迭代。普通会话和 workflow run 都在启动请求中固化 Reviewer 开关及运行参数，后续项目配置变化不影响已创建的执行。**注意**：表单默认值（按插件状态推导）会以显式 `reviewer_enabled` 下发，故项目 yaml 未显式配置该字段时，全局 `workflow-controller-config.yaml` 的 `reviewer.enabled` 不再约束弹窗启动的会话（会话按表单默认值固化，而非回退全局 kill-switch）。
@@ -294,6 +290,7 @@ run 是记账/控制/观测/删除/恢复/导出的唯一公共锚；前端首�
 - **📥 下载重建日志**（仅 `isReconstructed` 的 session 显示，与「恢复」「告警」同排，带 `aria-label="下载重建日志"` 供屏幕阅读器读取）：从 `birth_traceback.fork_cwd` 取重建目标目录，浏览器原生 GET `/api/sessions/import-db/log?target_cwd=<encoded>` 下载 `reconstruction.log`。用于在会话详情页直接核对重建过程、定位失败命令（`grep status=error`）。非重建 session 不显示该按钮。
 - **🔍 Insight 导入的 runtime→source 映射**：`POST /insight/import` 与 Context Bay 上传按会话 effective runtime 定位源（per-session `runtime=None` 时继承全局默认）——`claude_sdk` / `claude_code`（旧名）/ `claude_cli` → `~/.claude/projects/<cwd编码>/<native_session_id>.jsonl`（claude-jsonl）；`opencode` → opencode.db；其余 runtime 明确报「暂不支持」（不落 opencode 分支给误导性错误）。前端读取 `native_session_id`，旧数据缺失时兜底 `sdk_session_id`。
 - **🔍 Insight**：导入后前端打开服务端返回的 `/insight/run/solo:{taskId}`，其中 `taskId` 是运行时会话 ID（`native_session_id`）。Workflow Controller 去掉 `/insight` 前缀，将请求同源转发到 context-insight 的 `/run/solo:{taskId}` 工作台。对于仍提供独立会话页的旧版 Insight，solo run 页面返回 404 时，Workflow Controller 将浏览器重定向到 `/insight/session/{taskId}`。远程 SSH 场景只需转发 Workflow Controller 的端口。
+- **🔍 cpx 自动导入**：Web 子命令启动时把 `CONTEXT_CPX_INSIGHT_BASE` 注入为 `http://127.0.0.1:<Web 端口>/insight`，并同步旧版 cpx 读取的 `CANNBOT_CPX_INSIGHT_BASE`；用户显式设置的任一变量优先。托管 cpx 的自动导入和开页因此走同源反代，不再依赖浏览器直连内部 Insight 端口。
 
   Next.js 以绝对路径请求 `/_next/*`、`/icon.svg` 及 `/api/{observe,ingest,ai,settings,breather,config}/*` 下的 Insight 资源。Workflow Controller 同源转发这些请求以及开发模式的 `/_next/webpack-hmr` WebSocket。若数据 API 与 Workflow Controller 路由重叠，由 Workflow Controller 先注册的路由处理。
 
@@ -319,7 +316,7 @@ run 是记账/控制/观测/删除/恢复/导出的唯一公共锚；前端首�
 - **交接用量未知**：非强制交接返回 `reason=context_usage_unknown` 或 `context.percentage=null` 时，提示「上下文用量未知，暂无法判断是否达到交接阈值」，不得提示「0% ≤ 阈值」；强制交接保持可用。
 - **会话统计**：迭代、累计轮次、耗时、创建时间纵向四行 + 上下文分段条（同卡片）。累计轮次聚合自所有 `step_finish` 事件的 `num_turns`（Phase 1.7 前 RESULT 提供；历史会话兼容读旧库 RESULT）。会话/Run/检查点/日志时间在浏览器本地时区展示（后端继续以 UTC/带 offset ISO 交换，排序与计算不变）。
 - **Pipeline**（staged pipeline 插件激活时）：阶段进度条 + 阶段状态列表。
-- **Agent 调用树**（AgentTopologyGraph）：轻量 DOM 缩进树——reviewer、主 agent 与按派发关系嵌套的子代理；仅展示名称、实时状态点和必要的展开/折叠，不在树内展示耗时、token、工具数、并发、交接阈值或长 dispatch 连线。层级增加只做纵向增长与缩进，长名称省略，完整信息仍由节点点击详情弹层承载（类型、状态、模型、token、工具调用、消息数、起止时间、启动提示词；reviewer 显示审核决策次数）。reviewer 节点详情还承载「Reviewer 目标」（与新建会话高级设置同文案）：`SessionInfo` 暴露会话启动时冻结的 `reviewer_task_goal`，有值时只显示标题与展开/收起入口，默认收起且在节点切换或弹层重开时重置，展开后正文保留换行并内部滚动；空值不渲染该区域（不显示「未配置」状态文案），不从项目 yaml 现值回填，避免把后续修改误标成历史会话事实。dispatch 边的 `fromId` 取自 start 事件 `data.parent_agent_id`，在全部 start 事件注册后统一解析；OpenCode 使用原生子会话父级，Claude 使用 Task 调用关联，Codex 使用原生线程关联，重建合成事件沿用同一字段。字段缺失或父节点最终不存在才回退 `main`，同时间戳、乱序到达或后到的父级补充不会错误降级。节点状态：running（绿）/ completed（灰）/ failed（红）/ stopped（黄）。
+- **Agent 调用树**（AgentTopologyGraph）：轻量 DOM 缩进树——reviewer、主 agent 与按派发关系嵌套的子代理；仅展示名称、实时状态点和必要的展开/折叠，不在树内展示耗时、token、工具数、并发、交接阈值或长 dispatch 连线。层级增加只做纵向增长与缩进，长名称省略，完整信息仍由节点点击详情弹层承载（类型、状态、模型、token、工具调用、消息数、起止时间、启动提示词；reviewer 显示审核决策次数）。reviewer 开启的会话自创建起常驻显示 Reviewer 节点（首个评审事件前为 idle）；reviewer 节点状态迁移：首个评审事件转 running，`let_exit` 决策转 completed，`block` / `block_with_feedback` / `wait_and_retry` 决策转 running（`wait_and_retry` 落地时会话进入 `WAITING_RETRY`，该 running 随后按会话级归档规则收敛为 idle），`reviewer_task_goal_updated` 事件使 completed 回归 idle（验收标准已变，旧完成判定失效），会话离开 running 时 running 回归 idle，没有子代理的会话与历史会话因此也显示调用树卡片；reviewer 关闭的会话不显示该节点。reviewer 节点详情还承载「Reviewer 目标」（与新建会话高级设置同文案）：`SessionInfo.reviewer_task_goal` 是会话当前生效的值，弹层内直接以多行文本框编辑，不按会话状态或节点状态禁用；下方「更新」按钮经 `PUT /api/v1/sessions/{id}/reviewer-task-goal` 保存，草稿为空白或未改动时禁用，成功后以响应值回填并重拉会话详情（保存往返期间目标已被其他端改动时，以会话快照为准），失败 toast 展示后端 `detail`。更新自下一次评审起生效，任何未删除会话（含已结束会话与 workflow 成员）均可更新，不回写项目 yaml；关闭弹层即丢弃未保存草稿。dispatch 边的 `fromId` 取自 start 事件 `data.parent_agent_id`，在全部 start 事件注册后统一解析；OpenCode 使用原生子会话父级，Claude 使用 Task 调用关联，Codex 使用原生线程关联，重建合成事件沿用同一字段。字段缺失或父节点最终不存在才回退 `main`，同时间戳、乱序到达或后到的父级补充不会错误降级。节点状态：running（绿）/ completed（灰）/ failed（红）/ stopped（黄）。
 - **拓扑图子代理归档（stopped）**：子代理被静默终止时没有 `subagent_stop` 事件——worker query 结束会连同其子代理一起终止（reviewer 放行等待后到达后台等待上限、session 结束/暂停/出错），后端只在 query 结束清在途记录、不补发事件，仅凭 start/stop 事件推导的节点会永远停留在 running 态。`useTopology.deriveTopology` 按两条规则把这种「无 stop 事件的 running」归档为 stopped：① 事件流出现 query 边界（`iteration_end` / `log_query` / `iteration_start`）——query 结束即上一轮 worker 进程及其子代理已死；② session 离开 running 态（idle/paused/completed/stopped/failed/waiting_retry）——worker 进程已不在，running 子代理与 reviewer 节点都不可能存活（reviewer 回归 idle，其 feedback 边置 stopped；completed 仅保留给真实 let_exit 决策）。session 运行中且子代理真实在途的等待窗口保持 running 不误杀；正常 `subagent_stop` 的 completed/failed 语义不受影响。归档计入 stoppedSubagents，卡片头部徽标显示「N 已停止」。归档时刻：query 边界取边界事件时间戳；session 级取事件流末尾时间戳，末尾不晚于子代理 start（零时长）时回退冻结的会话末活动时刻（`created_at_iso + elapsed_seconds`，session 离开 running 后该值冻结，同输入重算不漂移、不依赖客户端墙钟；字段缺失时回退 startedAt 本身）。
 - **子代理补充指令**：session 级别的 hint 管理。
 
@@ -431,7 +428,7 @@ Watchdog 是 Workflow Controller 通用能力，三条检测规则各一张卡�
 
 > 注：当 `evaluator` 留空但 `max_iterations > 0` 时，后端默认配 `FeedbackEvaluator`（见 axcor 仓 `workflow_controller/core/orchestrator.py:129`）。
 
-### Providers（API 密钥池管理）
+### Providers（模型供应商管理）
 
 管理 Provider 池。每个 Provider 包含 API 密钥 + 模型 + Base URL + 自定义名（全局唯一的显示名，随 `settings.conf` 条目持久化）。审核模型和会话模型从新建会话弹窗选择 Provider。
 
@@ -445,7 +442,24 @@ Watchdog 是 Workflow Controller 通用能力，三条检测规则各一张卡�
 
 自定义名的存量回填：加载无该字段的 `settings.conf` / `auth_state.json` 时按条目顺序确定性补名——模型名未被占用即取模型名，否则取第一个空闲的 `<模型名>-backup-<N>`（N 从 2 递增）；非 UI 途径（手工编辑 settings.conf、.env 迁移）创建的条目同规则。回填值随加载写入 `auth_state.json`，`settings.conf` 待下一次整池保存时写入，规则确定性保证多次加载结果一致。保存整池时的判定以提交条目为全局域：显式自定义名重复、或模型名已被占用且未提供自定义名，均以 400 拒绝并提示。
 
-Worker 运行时为 `Codex CLI` 时，Provider 测试先做 model catalog preflight：Codex 内置 metadata 已覆盖的 OpenAI/GPT 模型显示「使用 Codex 内置模型 metadata」；Workflow Controller 内置 preset 覆盖的官方第三方 provider 显示「已自动匹配 <provider> 官方 model catalog」；未识别且非内置模型时不启动 Codex smoke test，动态显示 **model catalog JSON** 路径输入框，并提示：**请配置第三方 provider 官方推荐的 model catalog JSON 文件，并将所在绝对路径输入设置中**。自定义路径必须是官方推荐 catalog 文件的绝对路径，允许 `~/path/to/models.json` 并按用户 home 展开；路径不可访问、JSON 非法或当前模型不在 catalog 中时直接失败；Workflow Controller 不按宿主机 `~/.codex` 配置猜测或回退 catalog，避免不同第三方 provider 的 API 与 metadata 错配。内置 preset 会在测试/保存时复制到 Workflow Controller 配置目录，provider 只保存解析后的路径，不保存 JSON 内容。provider 测试和 Codex Worker 调度把该路径作为 invocation payload 的内部 `model_catalog_path` 传给 Codex driver；driver 消费并剥离该字段，把解析结果注入 Codex 的 `model_catalog_json` 配置，全程不进入进程环境。非 Codex runtime 不显示该输入框。
+API 密钥供应商的 Worker 运行时为 `Codex CLI` 时，Provider 测试先做 model catalog preflight：Codex 内置 metadata 已覆盖的 OpenAI/GPT 模型显示「使用 Codex 内置模型 metadata」；Workflow Controller 内置 preset 覆盖的官方第三方 provider 显示「已自动匹配 <provider> 官方 model catalog」；未识别且非内置模型时不启动 Codex smoke test，动态显示 **model catalog JSON** 路径输入框，并提示：**请配置第三方 provider 官方推荐的 model catalog JSON 文件，并将所在绝对路径输入设置中**。自定义路径必须是官方推荐 catalog 文件的绝对路径，允许 `~/path/to/models.json` 并按用户 home 展开；路径不可访问、JSON 非法或当前模型不在 catalog 中时直接失败；Workflow Controller 不按宿主机 `~/.codex` 配置猜测或回退 catalog，避免不同第三方 provider 的 API 与 metadata 错配。内置 preset 会在测试/保存时复制到 Workflow Controller 配置目录，provider 只保存解析后的路径，不保存 JSON 内容。provider 测试和 Codex Worker 调度把该路径作为 invocation payload 的内部 `model_catalog_path` 传给 Codex driver；driver 消费并剥离该字段，把解析结果注入 Codex 的 `model_catalog_json` 配置，全程不进入进程环境。非 Codex runtime 不显示该输入框。
+
+#### Codex ChatGPT 订阅
+
+订阅 Worker 默认复用 Workflow Controller 服务用户在 `~/.codex` 中的 Codex CLI 登录。如果启动服务时设置了 `CODEX_HOME`，新会话和供应商测试使用该目录。以同一个系统用户和环境执行以下命令。
+
+```bash
+codex login status
+codex login  # 仅在尚未以 ChatGPT 登录时执行
+codex debug models | jq -r '.models[].slug'
+```
+
+无浏览器的主机可执行 `codex login --device-auth`。恢复已有会话时沿用该会话记录的目录。如果希望新会话继续使用旧版独立登录目录，可在启动 Workflow Controller 时把 `CODEX_HOME` 设为 `<服务配置目录>/codex-subscription`。
+
+在「设置 → 模型供应商 → 添加新供应商」选择「Codex ChatGPT 订阅」（悬停该选项可查看登录复用、`CODEX_HOME` 与代理配置的使用说明），从目录中选择模型 ID，试测通过后保存。保存使用试测返回的一次性凭证，只添加这条订阅。凭证失效时重新测试。每个服务配置目录可保存一个订阅条目。若 CLI 提示 `Model metadata ... not found`，请检查当前 CLI 的目录是否包含所填模型。目录可能来自缓存或 CLI 内置数据，仍需通过试测确认账号可以调用该模型。
+
+新建会话时选择 Codex CLI 和带「ChatGPT 订阅」标记的 Worker 模型。会话直接调用 Codex CLI，转录保存在该会话使用的 Codex 目录中。启用 Reviewer 时请选择单独的 API 供应商。axcor 在会话启动和恢复时检查项目与受管 hooks 的信任状态，并在受管配置匹配时补齐允许的首次授权。若项目或所需 hooks 已被拒绝、禁用或撤销授权，用同一个 `CODEX_HOME` 在项目目录打开 Codex CLI，按需信任项目并在 `/hooks` 审核。
+
 
 待添加 Provider 的即时测试失败、已有 Provider 的 Worker/Reviewer 检测失败，或 Worker 成功但 Reviewer 不可用时，弹窗展示本次完整脱敏错误；长内容在可滚动的等宽文本区域内换行。已有 Provider 的校验标签悬浮提示（`title`）最多展示前 500 字符。状态文件中的错误统一最多保留 10K 字符。
 
@@ -491,7 +505,7 @@ Worker 运行时为 `Codex CLI` 时，Provider 测试先做 model catalog prefli
 | 易混对 | 区别 |
 |--------|------|
 | `starting_prompt` vs `system_prompt`（都在项目设置）| starting = 任务级（这轮干啥）；system = 内核级（claude 行为约束，如 gate discipline）|
-| `system_prompt` vs `reviewer.task_goal`（都项目设置）| system_prompt = **worker** 内核（driver 的 system message，怎么干）；task_goal = **reviewer** 判据（裸 HTTP 的 prompt，判产出达不达标）。reviewer **不读** system_prompt——详见 [reviewer-design.md §2.2](designs/reviewer.md) |
+| `system_prompt` vs `reviewer.task_goal`（都项目设置）| system_prompt = **worker** 内核（driver 的 system message，怎么干）；task_goal = **reviewer** 判据（裸 HTTP 的 prompt，判产出达不达标）。reviewer **不读** system_prompt——详见 [reviewer-design.md §2.2](designs/reviewer.md)。task_goal 在会话启动时取项目值，之后可在 Session Detail 的 Reviewer 节点详情里按会话更新，不回写项目 yaml |
 | `handoff_prompt_path` vs 交接产物（breather）| prompt_path = 给 handoff agent 的**指令文件**（输入）；交接产物名由系统生成，格式为 `<源 session ID 前 8 位>-handoff-<轮次>-doc`，不能在设置页指定。详见 breather 文档 §6 |
 | `handoff_prompt_path` vs `continuation_prompt_path`（breather）| handoff = 给 **handoff agent** 的指令（怎么盘点写交接文档）；continuation = 给**接续 worker** 的指令（读交接文档后怎么接续）。两者都可在项目 `workflow-controller.yaml` 里 per-project 配，详见 breather 文档 §8 |
 | `runtime`（项目设置）vs `回复模式`（全局设置）| runtime = worker 用哪个 driver（sdk/cli/opencode）；回复模式 = reviewer 主动答还是等人工（auto/manual）。两者现在分居两区 |

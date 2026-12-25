@@ -43,14 +43,16 @@ describe('replay reviewer settings', () => {
         NButton: { template: '<button><slot /></button>' },
         NSpin: { template: '<span><slot /></span>' },
         SessionForm: {
-          name: 'SessionForm', props: ['modelValue', 'projectConfigLoaded', 'disabledRuntimes'],
+          name: 'SessionForm', props: ['modelValue', 'projectConfigLoaded', 'disabledRuntimes', 'disableSubscriptions'],
           template: '<div data-testid="session-form" />',
         },
       } },
     })
     ;(wrapper.vm as any).open()
     await flushPromises()
-    const form = (wrapper.findComponent('[data-testid="session-form"]') as any).props('modelValue') as any
+    const sessionForm = wrapper.findComponent('[data-testid="session-form"]') as any
+    expect(sessionForm.props('disableSubscriptions')).toBe(true)
+    const form = sessionForm.props('modelValue') as any
     expect(form.reviewerEnabled).toBe(false)
     expect(form.reviewerThinking).toBe(true)
     expect(form.reviewerThinkingBudget).toBe(4096)
@@ -79,7 +81,7 @@ describe('replay reviewer settings', () => {
         NAlert: { template: '<div><slot /></div>' },
         NSpin: { template: '<span><slot /></span>' },
         SessionForm: {
-          name: 'SessionForm', props: ['modelValue', 'projectConfigLoaded', 'disabledRuntimes'],
+          name: 'SessionForm', props: ['modelValue', 'projectConfigLoaded', 'disabledRuntimes', 'disableSubscriptions'],
           template: '<div data-testid="session-form" />',
           methods: {
             getSelectedModelName: () => undefined,

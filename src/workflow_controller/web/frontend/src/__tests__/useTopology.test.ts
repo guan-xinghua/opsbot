@@ -157,7 +157,7 @@ describe('deriveTopology — 静默终止子代理归档', () => {
   it('session 结束时 reviewer 从 running 回归 idle，feedback 边置 stopped', () => {
     const events = [
       ev('subagent_start', t(0), { agent_id: 'a1', agent_type: 'writer' }),
-      ev('log_auto', t(5), { hook: 'stop_hook_llm', decision: 'block' }),
+      ev('log_auto', t(5), { hook: 'stop_hook_llm', decision: 'block_with_feedback' }),
     ]
     const topo = deriveTopology(events, session('completed', 'success'), true)
     expect(topo!.nodes.find((n) => n.role === 'reviewer')?.status).toBe('idle')
@@ -166,11 +166,110 @@ describe('deriveTopology — 静默终止子代理归档', () => {
 
   it('let_exit 后 reviewer 保持 completed，不被归档误改', () => {
     const events = [
-      ev('log_auto', t(0), { hook: 'stop_hook_llm', decision: 'block' }),
+      ev('log_auto', t(0), { hook: 'stop_hook_llm', decision: 'block_with_feedback' }),
       ev('log_auto', t(5), { hook: 'stop_hook_llm', decision: 'let_exit' }),
     ]
     const topo = deriveTopology(events, session('completed', 'success'), true)
     expect(topo!.nodes.find((n) => n.role === 'reviewer')?.status).toBe('completed')
+  })
+})
+
+describe('deriveTopology — reviewer 常驻', () => {
+  it('reviewer 开启：尚无评审事件时节点即存在（idle），调用树不为空', () => {
+    const topo = deriveTopology([], session('idle'), true)
+    const reviewer = topo!.nodes.find((n) => n.role === 'reviewer')
+    expect(reviewer?.status).toBe('idle')
+    expect(reviewer?.startedAt).toBeNull()
+    expect(topo!.edges.find((e) => e.type === 'feedback')?.status).toBe('stopped')
+    expect(topo!.reviewerDecisions).toBe(0)
+  })
+
+  it('首个评审事件转 running 并记起点，let_exit 转 completed', () => {
+    const events = [ev('log_auto', t(5), { hook: 'stop_hook_llm', decision: 'let_exit' })]
+    const topo = deriveTopology(events, session('running'), true)
+    const reviewer = topo!.nodes.find((n) => n.role === 'reviewer')!
+    expect(reviewer.status).toBe('completed')
+    expect(reviewer.startedAt).toBe(new Date(t(5)).getTime())
+    expect(reviewer.endedAt).toBe(new Date(t(5)).getTime())
+    expect(topo!.edges.find((e) => e.type === 'feedback')?.status).toBe('completed')
+  })
+
+  it('reviewer 关闭的非运行会话没有子代理时仍无调用树', () => {
+    expect(deriveTopology([], session('idle'), false)).toBeNull()
+  })
+})
+
+describe('deriveTopology — reviewer 状态迁移', () => {
+  it('block_with_feedback 决策转 running（后端 stop_hook_llm 实际值）', () => {
+    const events = [ev('log_auto', t(5), { hook: 'stop_hook_llm', decision: 'block_with_feedback' })]
+    const topo = deriveTopology(events, session('running'), true)
+    expect(topo!.nodes.find((n) => n.role === 'reviewer')?.status).toBe('running')
+    expect(topo!.edges.find((e) => e.type === 'feedback')?.status).toBe('running')
+  })
+
+  it('stop_hook_plugin 的 block 决策同样转 running', () => {
+    const events = [ev('log_auto', t(5), { hook: 'stop_hook_plugin', decision: 'block' })]
+    const topo = deriveTopology(events, session('running'), true)
+    const reviewer = topo!.nodes.find((n) => n.role === 'reviewer')!
+    expect(reviewer.status).toBe('running')
+    expect(reviewer.endedAt).toBeNull()
+  })
+
+  it('let_exit 后 task_goal 更新使 completed 回归 idle', () => {
+    const events = [
+      ev('log_auto', t(0), { hook: 'stop_hook_llm', decision: 'let_exit' }),
+      ev('log_auto', t(5), { action: 'reviewer_task_goal_updated', task_goal: '新目标' }),
+    ]
+    const topo = deriveTopology(events, session('running'), true)
+    expect(topo!.nodes.find((n) => n.role === 'reviewer')?.status).toBe('idle')
+    expect(topo!.nodes.find((n) => n.role === 'reviewer')?.endedAt).toBeNull()
+    expect(topo!.edges.find((e) => e.type === 'feedback')?.status).toBe('stopped')
+  })
+
+  it('task_goal 更新不影响 running 中的评审', () => {
+    const events = [
+      ev('log_auto', t(0), { hook: 'stop_hook_llm', decision: 'block_with_feedback' }),
+      ev('log_auto', t(5), { action: 'reviewer_task_goal_updated', task_goal: '新目标' }),
+    ]
+    const topo = deriveTopology(events, session('running'), true)
+    const reviewer = topo!.nodes.find((n) => n.role === 'reviewer')!
+    expect(reviewer.status).toBe('running')
+    expect(reviewer.endedAt).toBeNull()
+  })
+
+  it('let_exit 后 resume 再 block_with_feedback：completed 被覆盖为 running', () => {
+    const events = [
+      ev('log_auto', t(0), { hook: 'stop_hook_llm', decision: 'let_exit' }),
+      ev('log_auto', t(10), { hook: 'stop_hook_llm', decision: 'block_with_feedback' }),
+    ]
+    const topo = deriveTopology(events, session('running'), true)
+    expect(topo!.nodes.find((n) => n.role === 'reviewer')?.status).toBe('running')
+    expect(topo!.nodes.find((n) => n.role === 'reviewer')?.endedAt).toBeNull()
+    expect(topo!.reviewerDecisions).toBe(2)
+  })
+
+  it('let_exit 后 wait_and_retry：completed 被覆盖后随 WAITING_RETRY 归档为 idle', () => {
+    const events = [
+      ev('log_auto', t(0), { hook: 'stop_hook_llm', decision: 'let_exit' }),
+      ev('log_auto', t(10), { hook: 'stop_hook_llm', decision: 'wait_and_retry' }),
+    ]
+    const topo = deriveTopology(events, session('waiting_retry'), true)
+    const reviewer = topo!.nodes.find((n) => n.role === 'reviewer')!
+    expect(reviewer.status).toBe('idle')
+    expect(reviewer.endedAt).toBeNull()
+    expect(topo!.edges.find((e) => e.type === 'feedback')?.status).toBe('stopped')
+    expect(topo!.reviewerDecisions).toBe(2)
+  })
+
+  it('let_exit → task_goal 更新 → resume 后 block_with_feedback 转 running', () => {
+    const events = [
+      ev('log_auto', t(0), { hook: 'stop_hook_llm', decision: 'let_exit' }),
+      ev('log_auto', t(5), { action: 'reviewer_task_goal_updated', task_goal: '新目标' }),
+      ev('log_auto', t(10), { hook: 'stop_hook_llm', decision: 'block_with_feedback' }),
+    ]
+    const topo = deriveTopology(events, session('running'), true)
+    expect(topo!.nodes.find((n) => n.role === 'reviewer')?.status).toBe('running')
+    expect(topo!.reviewerDecisions).toBe(2)
   })
 })
 

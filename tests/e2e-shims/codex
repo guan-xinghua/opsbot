@@ -17,11 +17,12 @@
 
 `debug models --bundled` 应答 gpt-5.5 内置模型 catalog；`exec --json`
 输出与 `driver/codex_cli.py` 解析层对齐的 thread.started / item.completed /
-turn.completed 事件流。角色识别与 worker 场景表共享 `shim_common.py`。
+turn.completed 事件流。`app-server` 提供受管 hooks 预检使用的配置与授权接口。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -56,11 +57,98 @@ def _emit(lines: list[dict]) -> None:
         print(json.dumps(line, ensure_ascii=False), flush=True)
 
 
+def _project_hooks(cwd: str, config: dict) -> list[dict]:
+    """按项目文件列出 hooks，用保存的哈希判断当前定义是否受信任。"""
+    if config.get("projects", {}).get(cwd, {}).get("trust_level") != "trusted":
+        return []
+    source = Path(cwd) / ".codex" / "hooks.json"
+    if not source.is_file():
+        return []
+    hooks = json.loads(source.read_text(encoding="utf-8"))["hooks"]
+    trusted = config.get("hooks", {}).get("state", {})
+    entries = []
+    for event, groups in hooks.items():
+        for group_index, group in enumerate(groups):
+            for hook_index, hook in enumerate(group["hooks"]):
+                key = f"{source}:{event}:{group_index}:{hook_index}"
+                digest = hashlib.sha256(json.dumps(hook, sort_keys=True).encode()).hexdigest()
+                entries.append(
+                    {
+                        "sourcePath": str(source),
+                        "eventName": event[0].lower() + event[1:],
+                        "handlerType": hook["type"],
+                        "command": hook["command"],
+                        "enabled": True,
+                        "trustStatus": "trusted"
+                        if trusted.get(key, {}).get("trusted_hash") == digest
+                        else "untrusted",
+                        "key": key,
+                        "currentHash": digest,
+                    }
+                )
+    return entries
+
+
+def _app_server() -> int:
+    """通过 JSONL 模拟预检 RPC，在 CODEX_HOME 内保留版本化测试配置。"""
+    state_file = Path(os.environ["CODEX_HOME"]) / "e2e-app-server-state.json"
+    state = (
+        json.loads(state_file.read_text(encoding="utf-8"))
+        if state_file.exists()
+        else {"version": 0, "config": {}}
+    )
+    config = state["config"]
+    for line in sys.stdin:
+        request = json.loads(line)
+        if "id" not in request:
+            continue
+        method = request["method"]
+        params = request.get("params", {})
+        response = {"id": request["id"]}
+        version = str(state["version"])
+        if method == "initialize":
+            response["result"] = {}
+        elif method == "config/read":
+            response["result"] = {
+                "config": config,
+                "layers": [{"name": {"type": "user"}, "version": version, "config": config}],
+            }
+        elif method == "hooks/list":
+            response["result"] = {
+                "data": [
+                    {"cwd": cwd, "hooks": _project_hooks(cwd, config), "errors": []}
+                    for cwd in params["cwds"]
+                ]
+            }
+        elif method == "config/batchWrite":
+            if params["expectedVersion"] != version:
+                response["error"] = {"code": -32000, "message": "Configuration version changed"}
+            else:
+                for edit in params["edits"]:
+                    table = config
+                    *parents, key = edit["keyPath"].split(".")
+                    for parent in parents:
+                        table = table.setdefault(parent, {})
+                    if edit["mergeStrategy"] == "replace":
+                        table[key] = edit["value"]
+                    else:
+                        table[key] = {**(table.get(key) or {}), **edit["value"]}
+                state["version"] += 1
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+                response["result"] = {"version": str(state["version"])}
+        else:
+            response["error"] = {"code": -32601, "message": "Method not found"}
+        _emit([response])
+    return 0
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if argv[:3] == ["debug", "models", "--bundled"]:
         print(json.dumps({"models": [{"slug": "gpt-5.5"}]}))
         return 0
+    if argv[:1] == ["app-server"]:
+        return _app_server()
     if not argv or argv[0] != "exec":
         return 1
 

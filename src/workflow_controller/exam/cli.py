@@ -59,7 +59,7 @@ from workflow_controller.exam.review import (
     write_workflow,
 )
 from workflow_controller.exam.run_reader import RunReader
-from workflow_controller.exam.spec import ExamSpec, LaneSpec, load_spec
+from workflow_controller.exam.spec import ExamSpec, LaneSpec, SpecError, load_spec
 from workflow_controller.exam.starting_state import build_starting_state
 
 # 发起后、还没读到过程数据时，节点表里这一行的状态
@@ -77,7 +77,10 @@ LAUNCHED_STATUS = "launched"
 def exam(ctx: click.Context, spec_path: Path | None) -> None:
     """卡片考场：搭考场、发起运行、记表、出结论。"""
     ctx.ensure_object(dict)
-    ctx.obj["spec"] = load_spec(spec_path) if spec_path is not None else None
+    try:
+        ctx.obj["spec"] = load_spec(spec_path) if spec_path is not None else None
+    except SpecError as error:
+        raise click.UsageError(f"读不了考场定义：{error}") from error
 
 
 def _spec(ctx: click.Context) -> ExamSpec:

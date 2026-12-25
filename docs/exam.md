@@ -92,6 +92,7 @@ replay: { python: /srv/exam-replay/venv/bin/python }
 - `pits` 里的正则同时搜工具输出和验证会话的最后一段话。
 - `replay.python` 指向的 Python 里要装着 CrowdMemory 的经验服务（`crowdmemory-runtime`，在 CrowdMemory 仓的 `distributions/memory-runtime`）和它依赖的规则代码（`crowdmemory-contracts`）。它和考场命令自己的环境分开：考场命令这边不需要装经验服务的任何东西。重放用的经验服务不上传、不连任何卡库，状态目录建在 `tmp_dir`（没写时是 `generated_dir/tmp`）下，问完就停、就删。
 - `starting_state.source` 也可以写成 `{snapshot_dir: <快照仓>, git_ref: <提交>}`，表示起点是内核快照仓里的一个检查点，也就是一次真实运行在某个时刻的文件。用 `checkpoints` 命令能查出每个节点开始前的那一个。运行目录里套着的 git 仓（参考仓库、测试工具）在检查点里只记着提交编号，文件按这个编号从这次运行的目录里取（可以用 `gitlinks_from` 另行指定从哪里取）；所以取起点时这次运行的目录还要在，而且这些仓里没提交的改动不在检查点里。
+- 考场定义读不出来时（不是能读的 YAML、缺了必须有的栏、某一栏的内容不对），命令会停下来，说明是哪一份文件、哪里有问题，不会接着发起运行。必须有的栏是：`lanes_root`、`ledger`、`generated_dir`、`workflow`、`common_note`、`irrelevant_card`、`lanes`、`starting_state`、`run`、`console`；`pits`、`console_log`、`replay` 等可以不写。
 - 每条线在定义里写的名字和端口，要和这条线的目录里 `ports` 文件记的一致；对不上时读定义就报错。把一份定义复制给另一组线用时，名字和端口要一起改。
 - 起始状态是一份快照。`snapshot` 把 `source` 拍进 `snapshot_dir`，之后的运行都从最新的一张快照出发；没有拍过快照不能发起运行。
 - `exclude` 的写法和 rsync 的 `--exclude` 一样：开头的 `/` 表示只在最外层排除。`.git` 一律不进快照。

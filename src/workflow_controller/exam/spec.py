@@ -28,6 +28,24 @@ from workflow_controller.exam.starting_state import CheckpointSource, DirectoryS
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+# 考场定义里一定要有的栏；缺了或者栏里没有内容，这份定义就用不了
+_REQUIRED = (
+    "lanes_root",
+    "ledger",
+    "generated_dir",
+    "workflow",
+    "common_note",
+    "irrelevant_card",
+    "lanes",
+    "starting_state",
+    "run",
+    "console",
+)
+
+
+class SpecError(ValueError):
+    """考场定义读不出来，或者写得不完整。"""
+
 
 @dataclass(frozen=True)
 class LaneSpec:
@@ -156,17 +174,40 @@ def _log_template(value: Any, base: Path, lanes_root: Path) -> str | None:
 
 
 def load_spec(path: Path) -> ExamSpec:
-    """从 YAML 文件读出考场定义；路径按考场文件所在目录展开相对路径。"""
-    raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8"))
+    """从 YAML 文件读出考场定义；路径按考场文件所在目录展开相对路径。
+
+    读不出来时抛 ``SpecError``，说明是哪一份文件、哪里有问题，不往外冒程序错误。
+    """
+    try:
+        raw: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise SpecError(f"{path.name} 不是能读的 YAML：{error}") from error
+    if not isinstance(raw, dict):
+        raise SpecError(f"{path.name} 的内容要写成“栏目: 内容”，一行一栏")
+    missing = [key for key in _REQUIRED if not raw.get(key)]
+    if missing:
+        raise SpecError(f"{path.name} 缺少这几栏（或者栏里还没有内容）：{'、'.join(missing)}")
+
     base = path.resolve().parent
 
     def local(value: Any) -> Path:
         target = _as_path(value)
         return target if target.is_absolute() else base / target
 
+    try:
+        spec = _build_spec(raw, local, base)
+    except (KeyError, TypeError, ValueError) as error:
+        raise SpecError(f"{path.name}：{_describe(error)}") from error
+    check_lane_ports(spec.lanes, spec.lanes_root)
+    return spec
+
+
+def _build_spec(raw: dict[str, Any], local: Callable[[Any], Path], base: Path) -> ExamSpec:
     lanes_root = local(raw["lanes_root"])
     lanes_raw: dict[str, Any] = raw["lanes"]
-    if set(lanes_raw) != {condition.value for condition in Condition}:
+    if not isinstance(lanes_raw, dict) or set(lanes_raw) != {
+        condition.value for condition in Condition
+    }:
         raise ValueError(
             f"lanes 必须正好包含三种情况：{sorted(condition.value for condition in Condition)}"
         )
@@ -213,8 +254,14 @@ def load_spec(path: Path) -> ExamSpec:
         tmp_dir=local(raw["tmp_dir"]) if raw.get("tmp_dir") else None,
         min_free_gb=float(raw.get("min_free_gb", 40.0)),
     )
-    check_lane_ports(spec.lanes, spec.lanes_root)
     return spec
+
+
+def _describe(error: BaseException) -> str:
+    """把读定义时冒出来的错误写成一句话。"""
+    if isinstance(error, KeyError):
+        return f"缺少 {error.args[0]}"
+    return str(error) or type(error).__name__
 
 
 def check_lane_ports(lanes: dict[Condition, LaneSpec], lanes_root: Path) -> None:

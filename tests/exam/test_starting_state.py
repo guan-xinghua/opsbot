@@ -8,7 +8,7 @@ import pytest
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
-from workflow_controller.exam.spec import StartingStateSpec, load_spec
+from workflow_controller.exam.spec import SpecError, StartingStateSpec, load_spec
 from workflow_controller.exam.starting_state import (
     STAGING_SUFFIX,
     CheckpointSource,
@@ -186,8 +186,10 @@ def test_spec_needs_the_place_to_keep_snapshots(spec_file) -> None:
     assert len(line) == 1
     spec_file.write_text(text.replace(line[0], ""), encoding="utf-8")
 
-    with pytest.raises(KeyError, match="snapshot_dir"):
+    # 缺了这一栏要说清楚是哪一份、缺什么，不往外冒程序错误
+    with pytest.raises(SpecError, match="snapshot_dir") as caught:
         load_spec(spec_file)
+    assert spec_file.name in str(caught.value)
 
 
 def _kernel_snapshot(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:

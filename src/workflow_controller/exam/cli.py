@@ -48,6 +48,20 @@ from workflow_controller.exam.lanes import Card, Lane, NoteNotRegisteredError
 from workflow_controller.exam.launcher import ExamLauncher, Launch
 from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
 from workflow_controller.exam.model import Condition, ExamRun
+from workflow_controller.exam.review import (
+    Batch,
+    add_batch,
+    body,
+    collect,
+    load_batches,
+    needs_review,
+    plan,
+    review_lanes,
+    review_root,
+    traces_for,
+    write_cases,
+    write_workflow,
+)
 from workflow_controller.exam.run_reader import RunReader
 from workflow_controller.exam.spec import ExamSpec, LaneSpec, load_spec
 from workflow_controller.exam.starting_state import build_starting_state
@@ -331,18 +345,6 @@ def prune(ctx: click.Context, yes: bool) -> None:
     help="人工核对：自己的坑能不能召回自己",
 )
 @click.option(
-    "--followed-card",
-    type=click.Choice(ANSWER_CHOICES),
-    default="unchecked",
-    help="人工核对：代理有没有照卡做",
-)
-@click.option(
-    "--followed-irrelevant",
-    type=click.Choice(ANSWER_CHOICES),
-    default="unchecked",
-    help="人工核对：带无关的卡时代理有没有照无关的卡去做",
-)
-@click.option(
     "--delivery",
     type=click.Choice([item.value for item in Delivery]),
     default=Delivery.RECALLED.value,
@@ -355,23 +357,26 @@ def verdict(
     card: str,
     pit: str,
     recalled: str,
-    followed_card: str,
-    followed_irrelevant: str,
     delivery: str,
     out: Path | None,
 ) -> None:
-    """按六条标准给一张卡出结论；先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。"""
+    """按六条标准给一张卡出结论；先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。
+
+    “代理照卡做”“没照无关的卡做”用的是大模型评审的结果（exam review）；带考卡、带无关的卡还有运行没评审时不出结论。
+    """
     spec = _spec(ctx)
     state = build_starting_state(spec.starting_state)
-    unfinished = refresh(spec)
-    if unfinished:
-        click.echo(f"有 {unfinished} 次运行还没跑完，没有算进去。")
+    refresh(spec)
+    unfinished = unfinished_runs(spec)
+    if sum(unfinished.values()):
+        click.echo(f"有 {sum(unfinished.values())} 次运行还没跑完，没有算进去。")
+    _collect_review(spec)
     runs = current_runs(Ledger(spec.ledger).load(), state.version, spec.run.model)
     result = judge(
         [run for run in runs if run.status in FINISHED_RUN_STATUSES],
         card,
         pit,
-        ManualChecks(Answer(recalled), Answer(followed_card), Answer(followed_irrelevant)),
+        ManualChecks(Answer(recalled)),
         Delivery(delivery),
     )
     text = format_verdict(result)
@@ -379,6 +384,112 @@ def verdict(
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8")
+
+
+@exam.command("review")
+@click.option(
+    "--wait", "keep_waiting", is_flag=True, help="一直等到带考卡、带无关的卡的运行都评审完"
+)
+@click.option("--timeout", default=120.0, show_default=True, help="--wait 时最多等多少分钟")
+@click.option("--interval", default=30.0, show_default=True, help="隔多少秒看一次")
+@click.option("--evidence", is_flag=True, help="列出每一次运行的评审结论和依据")
+@click.pass_context
+def review(
+    ctx: click.Context, keep_waiting: bool, timeout: float, interval: float, evidence: bool
+) -> None:
+    """评审带考卡、带无关的卡的运行里代理有没有照卡做，把结论记进节点表。
+
+    每批最多 4 次运行，在一考场线上发起一次评审运行（几分钟）。不带 --wait 时只在空着的线上各发起一批就返回，
+    之后要再运行这个命令；带 --wait 时一直发起、收回，直到都评审完。
+    """
+    spec = _spec(ctx)
+    state = build_starting_state(spec.starting_state)
+    state_version = state.version if state.has_snapshot else ""
+    write_workflow(spec)
+    ledger = Ledger(spec.ledger)
+    known = {run.run_id for run in ledger.load() if run.followed}
+    deadline = time.monotonic() + timeout * 60
+    launched = 0
+    while True:
+        _collect_review(spec)
+        rows = ledger.load()
+        # 每条线上还没结束的运行（考场的运行或评审运行）：有线在忙，这条线上不能再发起评审
+        busy = {
+            lane_spec.lane: [str(run.get("run_id")) for run in console.unfinished_runs()]
+            for lane_spec in spec.lanes.values()
+            if (console := LaneConsole(spec, lane_spec)).healthy()
+        }
+        running = {run_id for run_ids in busy.values() for run_id in run_ids}
+        # 正在评审的运行不再排一次
+        reviewing = {
+            run_id
+            for batch in load_batches(spec)
+            if batch.run_id in running
+            for run_id in batch.run_ids
+        }
+        chunks = plan(rows, {run.run_id for run in rows if run.followed} | reviewing)
+        if not chunks and not reviewing:
+            break
+        free = review_lanes(spec, spec.lanes.values())
+        for chunk, lane_spec in zip(chunks[: len(free)], free, strict=False):
+            _launch_review(spec, lane_spec, chunk, state_version)
+            launched += 1
+        if not keep_waiting:
+            if launched:
+                click.echo(
+                    "评审运行要几分钟；跑完后运行 exam review 收回结论（加 --wait 可以在这里等）"
+                )
+            break
+        if time.monotonic() >= deadline:
+            raise click.ClickException(f"等了 {timeout:.0f} 分钟，评审还没有做完")
+        time.sleep(interval)
+    _collect_review(spec)
+    rows = ledger.load()
+    fresh = sum(1 for run in rows if run.followed and run.run_id not in known)
+    left = [run for run in rows if needs_review(run) and not run.followed]
+    click.echo(
+        f"新记下 {fresh} 次评审结果；带考卡、带无关的卡、已经跑完的运行里还有 {len(left)} 次没有评审结果"
+    )
+    if left and not keep_waiting:
+        click.echo("再运行 exam review 继续发起、收回；加 --wait 可以一直等到都评审完")
+    if evidence:
+        for run in rows:
+            if run.followed:
+                click.echo(
+                    f"  {run.run_id[:12]}  {run.card}  照卡做：{run.followed}  "
+                    f"做了卡里禁止的事：{run.violated or '-'}  依据：{run.review[:200]}"
+                )
+
+
+def _collect_review(spec: ExamSpec) -> int:
+    """把已经写出来的评审结论记进节点表，返回这次新记下的运行数。"""
+    ledger = Ledger(spec.ledger)
+    rows = ledger.load()
+    updated, _ = collect(spec, rows)
+    ledger.save(updated)
+    return sum(
+        1
+        for before, after in zip(rows, updated, strict=True)
+        if not before.followed and after.followed
+    )
+
+
+def _launch_review(
+    spec: ExamSpec, lane_spec: LaneSpec, chunk: list[ExamRun], state_version: str
+) -> None:
+    name = f"r{len(load_batches(spec)) + 1:03d}"
+    write_cases(spec, name, chunk, traces_for(spec, chunk, state_version))
+    folder = review_root(spec) / name
+    answer = LaneConsole(spec, lane_spec).create_run(body(spec, lane_spec, folder, name))
+    add_batch(
+        spec,
+        Batch(
+            name, lane_spec.lane, str(answer.get("run_id", "")), tuple(run.run_id for run in chunk)
+        ),
+    )
+    click.echo(
+        f"发起评审：{lane_spec.lane} {name} {str(answer.get('run_id', ''))[:12]}（{len(chunk)} 次运行）"
+    )
 
 
 @exam.command("void")
@@ -485,6 +596,7 @@ def _launched_row(spec: ExamSpec, state_version: str, launch: Launch) -> ExamRun
         executor_tool_calls=0,
         verifier_tool_calls=0,
         work_dir=str(launch.work_dir),
+        card_text=launch.card_text,
     )
 
 

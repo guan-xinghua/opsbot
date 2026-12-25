@@ -31,6 +31,7 @@ from tests.exam.conftest import (
     CARD,
     PIT,
     PIT_LINE,
+    FakeState,
     full_table,
     make_run,
     tool,
@@ -38,36 +39,6 @@ from tests.exam.conftest import (
 )
 
 CARD_NAME = "不要扫整个运行目录"
-
-
-class FakeState:
-    """假的起始状态：只把目录建出来。"""
-
-    has_snapshot = True
-    version = "snapshot:fake"
-
-    def prepare(self, target) -> None:
-        target.mkdir(parents=True)
-
-
-@pytest.fixture
-def console(monkeypatch, spec_file) -> list[dict]:
-    """假的控制台：记下每次发起的请求，按顺序返回运行编号。"""
-    bodies = []
-
-    def create(self, body):
-        bodies.append(body)
-        return {"run_id": f"run{len(bodies)}"}
-
-    monkeypatch.setattr(cli.LaneConsole, "create_run", create)
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
-    spec = load_spec(spec_file)
-    for lane_spec in spec.lanes.values():
-        lane = cli.Lane(spec, lane_spec)
-        lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
-        lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
-        lane.register_note()
-    return bodies
 
 
 @pytest.fixture
@@ -333,21 +304,26 @@ def test_verdict_needs_the_runs_and_the_manual_checks(spec_file, console, tmp_pa
 
     state_version = FakeState.version
     Ledger(spec_file.parent / "ledger/gen-golden.jsonl").upsert(
-        [replace(run, state_version=state_version) for run in full_table()]
+        [replace(run, state_version=state_version) for run in full_table(review={"followed": None})]
     )
     unchecked = CliRunner().invoke(
         cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--out", str(out)]
     )
     assert "还不能出结论" in unchecked.output
-    assert "还没有人工核对" in out.read_text()
+    assert "还没有评审结果" in out.read_text()
 
-    arrived = CliRunner().invoke(
-        cli.exam,
-        [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--recalled", "yes"],
+    # 评审结果由 exam review 记进节点表（见 test_review.py）
+    Ledger(spec_file.parent / "ledger/gen-golden.jsonl").save(
+        [replace(run, state_version=state_version) for run in full_table()]
     )
+    reviewed = CliRunner().invoke(
+        cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT, "--recalled", "yes"]
+    )
+    assert "可以上线" in reviewed.output
+    assert "大模型评审：9 次运行里 9 次照卡做" in reviewed.output
     assert (
         "| 通过 | 自己的坑能召回自己：人工核对：是；节点开始时提示送到了代理手里：9 次运行都收到了 |"
-        in arrived.output
+        in reviewed.output
     )
 
 

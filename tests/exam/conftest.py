@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 import yaml
 
+import workflow_controller.exam.cli as cli
 from workflow_controller.exam.model import NO_CARD, Condition, ExamRun
 from workflow_controller.exam.spec import load_spec
 
@@ -42,8 +43,14 @@ def make_run(
     rounds: int = 3,
     run_id: str | None = None,
     delivered: bool | None = True,
+    followed: str | None = "reviewed",
+    violated: str = "no",
 ) -> ExamRun:
-    """造节点表里的一行。"""
+    """造节点表里的一行。
+
+    ``followed`` 是大模型评审的结论：默认当成评审过（带考卡的运行代理照卡做了，带无关的卡时没有照做），
+    写成 None 表示还没有评审。
+    """
     return ExamRun(
         run_id=run_id or f"{condition.value}-{number}",
         lane=f"exam-g1-{number}",
@@ -61,7 +68,23 @@ def make_run(
         pit_counts={PIT: pits},
         work_dir=f"/lanes/exam-g1-{number}/runs/exam-gen-golden-exam-g1-{number}_{number}",
         note_delivered=delivered,
+        card_text=(
+            ""
+            if condition is Condition.NO_CARD
+            else card or (CARD if condition is Condition.CARD else IRRELEVANT)
+        ),
+        followed=_followed(condition, followed),
+        violated=violated if condition is Condition.CARD else "",
     )
+
+
+def _followed(condition: Condition, followed: str | None) -> str:
+    """这一行评审后的结论：不带卡的运行不评审；None 表示还没有评审。"""
+    if condition is Condition.NO_CARD or followed is None:
+        return ""
+    if followed == "reviewed":
+        return "yes" if condition is Condition.CARD else "no"
+    return followed
 
 
 def full_table(**overrides: Any) -> list[ExamRun]:
@@ -69,11 +92,12 @@ def full_table(**overrides: Any) -> list[ExamRun]:
     hits = overrides.pop("hits", {1, 2, 3, 4, 5, 6})
     with_card_pits = overrides.pop("with_card_pits", 0)
     irrelevant = overrides.pop("irrelevant", {})
+    review = overrides.pop("review", {})
     return [
         *(make_run(Condition.NO_CARD, n, pits=1 if n in hits else 0) for n in range(1, 11)),
-        *(make_run(Condition.CARD, n, pits=with_card_pits) for n in range(1, 10)),
+        *(make_run(Condition.CARD, n, pits=with_card_pits, **review) for n in range(1, 10)),
         *(
-            make_run(Condition.IRRELEVANT_CARD, n, card=IRRELEVANT, **irrelevant)
+            make_run(Condition.IRRELEVANT_CARD, n, card=IRRELEVANT, **{**review, **irrelevant})
             for n in range(1, 6)
         ),
     ]
@@ -238,3 +262,33 @@ __all__ = [
     "tool",
     "write_databases",
 ]
+
+
+class FakeState:
+    """假的起始状态：只把目录建出来。"""
+
+    has_snapshot = True
+    version = "snapshot:fake"
+
+    def prepare(self, target) -> None:
+        target.mkdir(parents=True)
+
+
+@pytest.fixture
+def console(monkeypatch, spec_file) -> list[dict]:
+    """假的控制台：记下每次发起的请求，按顺序返回运行编号。"""
+    bodies = []
+
+    def create(self, body):
+        bodies.append(body)
+        return {"run_id": f"run{len(bodies)}"}
+
+    monkeypatch.setattr(cli.LaneConsole, "create_run", create)
+    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    spec = load_spec(spec_file)
+    for lane_spec in spec.lanes.values():
+        lane = cli.Lane(spec, lane_spec)
+        lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
+        lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
+        lane.register_note()
+    return bodies

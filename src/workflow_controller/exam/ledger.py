@@ -24,7 +24,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 from dataclasses import replace
 
-from workflow_controller.exam.model import ExamRun, decode_run, encode_run
+from workflow_controller.exam.model import Condition, ExamRun, decode_run, encode_run
+from workflow_controller.exam.review import UNKNOWN
 
 # 读记录时能从控制台和会话记录里量出来的字段；其余字段（哪条线、什么情况、哪张卡、起始状态、模型）发起时记下，不再改
 MEASURED_FIELDS = (
@@ -102,6 +103,18 @@ def delivered_label(run: ExamRun) -> str:
     return "是" if run.note_delivered else "否"
 
 
+def review_label(run: ExamRun) -> str:
+    """节点表里“照卡做”一栏的文字：大模型评审的结论。"""
+    if not run.followed:
+        return "—" if run.condition is Condition.NO_CARD else "还没评审"
+    if run.followed == UNKNOWN:
+        return "评审不了"
+    followed = {"yes": "照做", "no": "没照做", "na": "卡里没有可执行的动作"}[run.followed]
+    if run.violated == "yes":
+        followed += "，做了卡里禁止的事"
+    return followed
+
+
 def run_number(run: ExamRun) -> int | None:
     """从运行目录的名字末尾取运行序号。"""
     tail = run.work_dir.rsplit("_", 1)[-1]
@@ -147,7 +160,7 @@ def to_markdown(node: str, runs: list[ExamRun], offset_hours: int) -> str:
         "",
         "每跑一次一行。不带卡、带无关的卡的行，同节点的各张卡共用。",
         "",
-        "| 开始 | 情况 | 用的卡 | 运行编号 | 节点过没过 | 轮数 | 用时 | 工具调用（执行 + 验证） | 验证结论 | 提示送到 | "
+        "| 开始 | 情况 | 用的卡 | 运行编号 | 节点过没过 | 轮数 | 用时 | 工具调用（执行 + 验证） | 验证结论 | 提示送到 | 照卡做 | "
         + " | ".join(pits)
         + " |",
         "|---|---|---|---|---|---|---|---|---|---|" + "---|" * len(pits),
@@ -156,7 +169,7 @@ def to_markdown(node: str, runs: list[ExamRun], offset_hours: int) -> str:
         spent = minutes(run)
         lines.append(
             f"| {_clock(run, offset_hours)} | {run.condition.label} | {run.card} | {run.run_id} | {'过' if run.passed else run.status} | {run.rounds} | "
-            f"{spent} 分钟 | {run.executor_tool_calls} + {run.verifier_tool_calls} | {'、'.join(run.verdicts) or '—'} | {delivered_label(run)} | "
+            f"{spent} 分钟 | {run.executor_tool_calls} + {run.verifier_tool_calls} | {'、'.join(run.verdicts) or '—'} | {delivered_label(run)} | {review_label(run)} | "
             + " | ".join(str(run.pit_counts.get(name, 0)) for name in pits)
             + " |"
         )

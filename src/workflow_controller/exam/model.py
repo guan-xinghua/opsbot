@@ -75,6 +75,15 @@ class ExamRun:
     # 每次读记录都会把它读回来，所以不能靠删掉这一行来去掉它
     void: bool = False
     void_reason: str = ""
+    # 发起时记下的卡的原文（不带卡时是空串）。大模型评审要看代理当时收到的是什么
+    card_text: str = ""
+    # 大模型评审的结果（``review`` 命令写）：代理有没有照卡做。yes 照做了；no 没有照做；
+    # na 卡里没有可以执行的动作；unknown 发起时没有记下卡的原文，评审不了；空串是还没有评审
+    followed: str = ""
+    # 大模型评审的结果：代理有没有做卡里明确说不要做的事（yes、no）
+    violated: str = ""
+    # 大模型评审给出的依据
+    review: str = ""
 
     @property
     def passed(self) -> bool:
@@ -112,6 +121,10 @@ class ExamRun:
             ),
             void=bool(data.get("void", False)),
             void_reason=str(data.get("void_reason", "")),
+            card_text=str(data.get("card_text", "")),
+            followed=str(data.get("followed", "")),
+            violated=str(data.get("violated", "")),
+            review=str(data.get("review", "")),
         )
 
 

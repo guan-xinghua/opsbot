@@ -30,6 +30,8 @@ from workflow_controller.exam.delivery import delivered_in_log, delivered_in_vie
 from workflow_controller.exam.model import NO_CARD, NO_VERDICT_LINE, Condition, ExamRun
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from workflow_controller.exam.spec import ExamSpec, LaneSpec
 
 # 验证会话最后一段话里单独一行的 PASS/FAIL
@@ -71,6 +73,14 @@ class Session:
     role: str
     own: str
     native: str
+
+
+@dataclass(frozen=True)
+class Trace:
+    """一次运行里执行代理的那一段：它拿到的任务提示，和它依次说过的话、调用过的工具。"""
+
+    prompt: str
+    steps: tuple[dict[str, str], ...]
 
 
 class RunReader:
@@ -134,6 +144,72 @@ class RunReader:
                 opencode.close()
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
+
+    def traces(self, run_ids: Collection[str]) -> dict[str, Trace]:
+        """读出几次运行里执行代理的那一段，给大模型评审用。
+
+        ``steps`` 里每一项是一个工具调用（``tool``、``input``、``output``）或者代理说的一段话（``said``）。
+        会话记录已经不在了的运行不在结果里。
+        """
+        if not run_ids:
+            return {}
+        self._spec.scratch_dir.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix="exam-trace-", dir=self._spec.scratch_dir))
+        try:
+            if not _copy_database(
+                self._home / "console/.workflow-controller/events.db", scratch / "events.db"
+            ):
+                return {}
+            if not _copy_database(
+                self._home / "xdg/data/opencode/opencode.db", scratch / "opencode.db"
+            ):
+                return {}
+            events = sqlite3.connect(str(scratch / "events.db"))
+            try:
+                wanted = set(run_ids)
+                sessions: dict[str, list[str]] = {}
+                for run_id, role, native in events.execute(
+                    "SELECT run_id, role, native_session_id FROM run_sessions ORDER BY attached_at"
+                ):
+                    if str(run_id) in wanted and role == "executor":
+                        sessions.setdefault(str(run_id), []).append(str(native))
+            finally:
+                events.close()
+            opencode = sqlite3.connect(str(scratch / "opencode.db"))
+            try:
+                return {
+                    run_id: self._trace(opencode, natives) for run_id, natives in sessions.items()
+                }
+            finally:
+                opencode.close()
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def _trace(self, opencode: sqlite3.Connection, natives: list[str]) -> Trace:
+        prompt = ""
+        steps: list[dict[str, str]] = []
+        for native in natives:
+            for part in _parts(opencode, native):
+                if part.get("type") == "tool":
+                    state = part.get("state") or {}
+                    steps.append(
+                        {
+                            "tool": str(part.get("tool") or ""),
+                            "input": json.dumps(state.get("input") or {}, ensure_ascii=False),
+                            "output": str(state.get("output") or ""),
+                        }
+                    )
+                elif part.get("type") == "text":
+                    said = str(part.get("text") or "").strip()
+                    if not said:
+                        continue
+                    if not prompt and _looks_like_prompt(said):
+                        # 任务提示是执行代理收到的第一段长文字；节选给评审看
+                        prompt = said[:9000]
+                    elif not said.startswith('"$WORK_DIR'):
+                        # 以 "$WORK_DIR 开头的是任务提示的另一种记法，不是代理说的话
+                        steps.append({"said": said[:700]})
+        return Trace(prompt=prompt, steps=tuple(steps))
 
     def _one(
         self,
@@ -233,6 +309,11 @@ class RunReader:
 
 
 _LABEL_TO_CONDITION = {condition.label: condition.value for condition in Condition}
+
+
+def _looks_like_prompt(said: str) -> bool:
+    """一段文字像不像执行代理拿到的任务提示：节点开始的固定提示里带有卡，所以会提到报错、做法或者无关的卡。"""
+    return "报错" in said or "做法" in said or "无关" in said or len(said) > 400
 
 
 def _any_known(answers: list[bool | None]) -> bool | None:

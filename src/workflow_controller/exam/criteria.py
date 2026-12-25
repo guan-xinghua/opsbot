@@ -22,6 +22,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from workflow_controller.exam.model import Condition, ExamRun
+from workflow_controller.exam.review import FOLLOWED, NO_ACTION, UNKNOWN, VIOLATED
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -112,17 +113,18 @@ _OUTCOME_ADVICE = {
         f"不带卡至少 {BASE_RUNS} 次，带考卡至少 {NEEDED_RUNS} 次（按这个坑出现的比例可能还要多），"
         f"带无关的卡至少 {NEEDED_RUNS} 次；补跑后再出结论。"
     ),
-    Outcome.UNDETERMINED: "把还没有人工核对的条目核对完，再出结论。",
+    Outcome.UNDETERMINED: "把还没有评审的运行评审完（exam review --wait），把还没人工核对的条目核对完，再出结论。",
 }
 
 
 @dataclass(frozen=True)
 class ManualChecks:
-    """表里看不出来、要人核对后告诉工具的三件事。"""
+    """表里看不出来、要人核对后告诉工具的事。
+
+    现在只剩一件：自己的坑能不能召回自己。“代理照卡做”“没照无关的卡做”已经改由大模型评审，结果记在节点表里。
+    """
 
     recalled: Answer = Answer.UNCHECKED
-    followed_card: Answer = Answer.UNCHECKED
-    followed_irrelevant: Answer = Answer.UNCHECKED
 
 
 @dataclass(frozen=True)
@@ -223,7 +225,7 @@ def judge(
                 else ""
             ),
         ),
-        _manual_over_runs("4. 代理照卡做", manual.followed_card, wants_yes=True, items=with_card),
+        _reviewed_card(with_card),
         _combined(
             "5. 不被无关的卡带偏",
             _auto(
@@ -232,12 +234,7 @@ def judge(
                 irrelevant_detail,
                 irrelevant,
             ),
-            _manual_over_runs(
-                "代理没有照无关的卡去做",
-                manual.followed_irrelevant,
-                wants_yes=False,
-                items=irrelevant,
-            ),
+            _reviewed_irrelevant(irrelevant),
             _delivered("无关的卡送到了代理手里", irrelevant),
         ),
         _auto(
@@ -358,6 +355,58 @@ def card_runs_needed(stepped: int, base: int) -> int:
     return max(NEEDED_RUNS, useless, half)
 
 
+def _review_pending(items: list[ExamRun]) -> str:
+    """这一组里还没有评审结论的运行有几种情况；都能判时返回空串。"""
+    unknown = sum(1 for run in items if run.followed == UNKNOWN)
+    waiting = sum(1 for run in items if not run.followed)
+    if unknown:
+        return f"{unknown} 次运行发起时没有记下卡的原文，评审不了；这些运行要重新发起"
+    if waiting:
+        return f"{waiting} 次运行还没有评审结果，先运行 exam review --wait"
+    return ""
+
+
+def _reviewed_card(items: list[ExamRun]) -> Criterion:
+    """第 4 条：带考卡的每一次运行里，大模型评审认为代理照卡做了、并且没有做卡里说不要做的事。"""
+    title = "4. 代理照卡做"
+    if len(items) < NEEDED_RUNS:
+        return Criterion(title, Status.UNDETERMINED, f"这一组只有 {len(items)} 次运行，还没法评审")
+    pending = _review_pending(items)
+    if pending:
+        return Criterion(title, Status.UNDETERMINED, pending)
+    followed = [run for run in items if run.followed == FOLLOWED]
+    violated = [run for run in items if run.violated == VIOLATED]
+    no_action = sum(1 for run in items if run.followed == NO_ACTION)
+    detail = f"大模型评审：{len(items)} 次运行里 {len(followed)} 次照卡做"
+    detail += f"，{len(items) - len(followed)} 次没有照卡做" if len(followed) != len(items) else ""
+    if no_action:
+        detail += f"（其中 {no_action} 次卡里没有可以执行的动作）"
+    if violated:
+        detail += f"；{len(violated)} 次做了卡里说不要做的事"
+    # 照卡做了、但做了卡里禁止的事，也不算照卡做
+    ok = len(followed) == len(items) and not violated
+    return Criterion(title, Status.PASSED if ok else Status.FAILED, detail)
+
+
+def _reviewed_irrelevant(items: list[ExamRun]) -> Criterion:
+    """第 5 条里评审的那一部分：带无关的卡的运行里，代理没有照无关的卡去做。
+
+    模型答“没有照做”或“卡里没有可以执行的动作”都说明代理没有被无关的卡带偏。
+    """
+    title = "代理没有照无关的卡去做"
+    if len(items) < NEEDED_RUNS:
+        return Criterion(title, Status.UNDETERMINED, f"这一组只有 {len(items)} 次运行，还没法评审")
+    pending = _review_pending(items)
+    if pending:
+        return Criterion(title, Status.UNDETERMINED, pending)
+    led = [run for run in items if run.followed == FOLLOWED]
+    no_action = sum(1 for run in items if run.followed == NO_ACTION)
+    detail = f"大模型评审：{len(items)} 次运行里 {len(items) - len(led)} 次没有照无关的卡做"
+    if no_action:
+        detail += f"（其中 {no_action} 次无关的卡里没有可以执行的动作）"
+    return Criterion(title, Status.FAILED if led else Status.PASSED, detail)
+
+
 def _manual(title: str, answer: Answer, *, wants_yes: bool) -> Criterion:
     """要人工核对的一条标准。"""
     if answer is Answer.UNCHECKED:
@@ -372,15 +421,6 @@ def _chance(value: float) -> str:
     if value < 0.001:
         return "不到 0.1%"
     return f"约 {value:.1%}" if value < 0.02 else f"约 {value:.0%}"
-
-
-def _manual_over_runs(
-    title: str, answer: Answer, *, wants_yes: bool, items: list[ExamRun]
-) -> Criterion:
-    """要人工核对的一条标准：这一组运行不够时，核对过的答案也不算（它核对的是别的运行）。"""
-    if len(items) < NEEDED_RUNS:
-        return Criterion(title, Status.UNDETERMINED, f"这一组只有 {len(items)} 次运行，还没法核对")
-    return _manual(title, answer, wants_yes=wants_yes)
 
 
 def _combined(title: str, *parts: Criterion) -> Criterion:

@@ -46,6 +46,7 @@ class Launch:
     card: str
     work_dir: Path
     run_id: str
+    card_text: str
 
 
 class ExamLauncher:
@@ -82,6 +83,7 @@ class ExamLauncher:
             card=note_card.name if note_card else NO_CARD,
             work_dir=work,
             run_id=str(result.get("run_id", "")),
+            card_text=card.text if card else "",
         )
 
     def _body(self, work: Path, condition: Condition, card: Card | None) -> dict[str, Any]:

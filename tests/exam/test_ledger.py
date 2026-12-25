@@ -19,7 +19,7 @@ from dataclasses import replace
 from workflow_controller.exam.ledger import Ledger, current_runs, run_number, to_markdown
 from workflow_controller.exam.model import Condition
 
-from tests.exam.conftest import PIT, make_run
+from tests.exam.conftest import IRRELEVANT, PIT, make_run
 
 
 def test_new_runs_are_added_and_file_round_trips(tmp_path) -> None:
@@ -106,9 +106,29 @@ def test_markdown_says_whether_the_note_arrived() -> None:
 
     table = to_markdown("gen-golden", runs, 8)
 
-    assert "| PASS | 是 | 0 |" in table
-    assert "| PASS | 否 | 0 |" in table
-    assert "| PASS | 查不到 | 0 |" in table
+    assert "| PASS | 是 | 照做 | 0 |" in table
+    assert "| PASS | 否 | 照做 | 0 |" in table
+    assert "| PASS | 查不到 | 照做 | 0 |" in table
+
+
+def test_markdown_says_what_the_review_found() -> None:
+    runs = [
+        make_run(Condition.NO_CARD, 1),
+        make_run(Condition.CARD, 2, followed="yes", violated="yes"),
+        make_run(Condition.CARD, 3, followed="na"),
+        make_run(Condition.CARD, 4, followed="unknown"),
+        make_run(Condition.CARD, 5, followed=None),
+        make_run(Condition.IRRELEVANT_CARD, 6, card=IRRELEVANT, followed="na"),
+    ]
+
+    table = to_markdown("gen-golden", runs, 8)
+
+    assert "| 是 | — | 0 |" in table  # 不带卡的运行不评审
+    assert "| 照做，做了卡里禁止的事 | 0 |" in table
+    assert "| 卡里没有可执行的动作 | 0 |" in table
+    assert "| 评审不了 | 0 |" in table
+    assert "| 还没评审 | 0 |" in table
+    assert table.count("卡里没有可执行的动作 | 0 |") == 2  # 带考卡、带无关的卡各一次
 
 
 def test_a_void_run_is_listed_apart_and_left_out_of_the_totals() -> None:

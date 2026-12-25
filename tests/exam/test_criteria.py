@@ -33,7 +33,7 @@ from workflow_controller.exam.model import Condition
 
 from tests.exam.conftest import CARD, PIT, full_table, make_run
 
-CHECKED = ManualChecks(Answer.YES, Answer.YES, Answer.NO)
+CHECKED = ManualChecks(Answer.YES)
 UNCHECKED = ManualChecks()
 
 
@@ -94,10 +94,78 @@ def test_one_failed_run_with_the_irrelevant_card_is_not_blamed_on_the_card() -> 
 
 
 def test_agent_following_the_irrelevant_card_breaks_criterion_five() -> None:
-    verdict = judge(full_table(), CARD, PIT, ManualChecks(Answer.YES, Answer.YES, Answer.YES))
+    verdict = judge(
+        [
+            replace(run, followed="yes") if run.condition is Condition.IRRELEVANT_CARD else run
+            for run in full_table()
+        ],
+        CARD,
+        PIT,
+        CHECKED,
+    )
 
     assert verdict.criteria[4].status is Status.FAILED
+    assert "5 次运行里 0 次没有照无关的卡做" in verdict.criteria[4].detail
     assert verdict.outcome is Outcome.REVISE
+
+
+def test_runs_that_are_not_reviewed_yet_leave_the_verdict_open() -> None:
+    """带考卡、带无关的卡的运行还没评审时，第 4、5 条不判定，也不出结论。"""
+    table = full_table(review={"followed": None})
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.outcome is Outcome.UNDETERMINED
+    assert "9 次运行还没有评审结果，先运行 exam review --wait" in verdict.criteria[3].detail
+    assert "5 次运行还没有评审结果" in verdict.criteria[4].detail
+
+
+def test_an_empty_card_or_a_half_followed_card_fails_criterion_four() -> None:
+    """卡里没有可以执行的动作、代理没有照卡做、或者做了卡里说不要做的事，第 4 条都不通过。"""
+
+    def review(followed: str, violated: str = "no"):
+        return [
+            replace(run, followed=followed, violated=violated)
+            if run.condition is Condition.CARD
+            else run
+            for run in full_table()
+        ]
+
+    for table, piece in (
+        (review("na"), "9 次卡里没有可以执行的动作"),
+        (review("no"), "9 次没有照卡做"),
+        (review("yes", "yes"), "9 次做了卡里说不要做的事"),
+    ):
+        verdict = judge(table, CARD, PIT, CHECKED)
+        assert verdict.criteria[3].status is Status.FAILED
+        assert piece in verdict.criteria[3].detail
+        assert verdict.outcome is Outcome.REVISE
+    assert judge(review("yes"), CARD, PIT, CHECKED).criteria[3].status is Status.PASSED
+
+
+def test_an_irrelevant_card_with_nothing_to_do_is_not_followed() -> None:
+    table = [
+        replace(run, followed="na") if run.condition is Condition.IRRELEVANT_CARD else run
+        for run in full_table()
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.criteria[4].status is Status.PASSED
+    assert "5 次无关的卡里没有可以执行的动作" in verdict.criteria[4].detail
+    assert verdict.outcome is Outcome.READY
+
+
+def test_runs_launched_without_the_card_text_cannot_be_reviewed() -> None:
+    table = [
+        replace(run, card_text="", followed="unknown") if run.condition is Condition.CARD else run
+        for run in full_table()
+    ]
+
+    verdict = judge(table, CARD, PIT, CHECKED)
+
+    assert verdict.criteria[3].status is Status.UNDETERMINED
+    assert "9 次运行发起时没有记下卡的原文" in verdict.criteria[3].detail
 
 
 def test_unchecked_manual_items_leave_the_verdict_open() -> None:
@@ -157,7 +225,7 @@ def test_report_names_the_outcome_and_every_criterion() -> None:
     report = format_verdict(judge(full_table(), CARD, PIT, UNCHECKED))
 
     assert "**还不能出结论**" in report
-    assert report.count("| 未判定 |") == 3
+    assert report.count("| 未判定 |") == 1  # 只剩“自己的坑能不能召回自己”要人工核对
     assert (
         report.count(" | 通过 |") + report.count(" | 不通过 |") + report.count(" | 未判定 |") == 6
     )
@@ -199,8 +267,8 @@ def test_a_card_pushed_at_node_start_is_judged_by_arriving_not_by_recall() -> No
 
     assert verdict.criteria[0].title == "1. 卡在节点开始时送到代理手里"
     assert verdict.criteria[0].status is Status.PASSED
-    assert verdict.outcome is Outcome.UNDETERMINED  # 第 4 条“代理照卡做”还要人核对
-    assert judge(full_table(), CARD, PIT, CHECKED, Delivery.NODE_START).outcome is Outcome.READY
+    # 这种卡不问“自己的坑能不能召回自己”，所以不需要人工核对的条目
+    assert verdict.outcome is Outcome.READY
 
 
 def test_a_recalled_card_still_has_to_reach_the_agent() -> None:

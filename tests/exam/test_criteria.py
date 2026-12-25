@@ -218,6 +218,17 @@ def test_the_card_needs_more_runs_when_the_pit_is_less_common(hits: set[int], ne
     assert f"至少要跑 {needed} 次" in verdict.evidence
 
 
+def test_a_card_that_stepped_in_is_sent_back_before_the_runs_add_up() -> None:
+    """带卡踩到过一次坑就不通过，不用等带卡的运行按坑出现的比例跑够次数。"""
+    verdict = judge(full_table(hits={1, 2, 3, 4, 5}, with_card_pits=1), CARD, PIT, RECALLED)
+
+    assert card_runs_needed(5, 10) == 11
+    assert verdict.outcome is Outcome.REVISE
+    assert verdict.criteria[2].status is Status.FAILED
+    assert "不用等跑够次数" in verdict.evidence
+    assert "退回改一次卡" in verdict.outcome.advice
+
+
 def test_other_cards_in_the_same_table_are_ignored() -> None:
     other = make_run(Condition.CARD, 9, card="另一张卡", pits=9)
 

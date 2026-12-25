@@ -245,6 +245,10 @@ def judge(
         # 坑考不出来：不带卡的运行已经够数，踩到它的比例还是太低。这时补跑带卡的运行也没有用，按不通过处理
         outcome = Outcome.REVISE
         evidence += "。这个坑不带卡时很少有人踩，考不出这张卡有没有用，按不通过处理"
+    elif criteria[2].status is Status.FAILED:
+        # 带卡踩到过这个坑：已经说明这张卡挡不住它，不用等带卡的运行跑够次数
+        outcome = Outcome.REVISE
+        evidence += "。带这张卡踩到过这个坑，不用等跑够次数"
     elif not base_enough or len(with_card) < need_card or len(irrelevant) < NEEDED_RUNS:
         outcome = Outcome.INSUFFICIENT_RUNS
         if base_enough and len(with_card) < need_card:

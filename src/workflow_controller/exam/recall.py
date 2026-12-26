@@ -27,9 +27,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from workflow_controller.exam.card_note import CardNote, published_note
+from workflow_controller.exam.card_note import CardNote, library_note, published_note
 from workflow_controller.exam.criteria import Criterion, Status
 from workflow_controller.exam.model import Condition
 from workflow_controller.exam.replay import Answer, ReplayHost, ReplayUnavailableError
@@ -116,7 +116,9 @@ class RecallCheck:
         lines = [
             f"这张卡发布后的标题：{self.note.title or '（没有二级标题）'}",
             "卡里“会遇到什么”在反引号里写的："
-            + ("、".join(f"「{line}」" for line in self.note.errors) or "没有"),
+            + ("、".join(f"「{line}」" for line in self.note.errors) or "没有")
+            if not self.note.from_library
+            else "用的是库里的记录：经验服务按这条记录自己认报错",
         ]
         for moment in self.moments:
             call = moment.call
@@ -135,12 +137,14 @@ def check_recall(
     card_name: str,
     pit: PitSpec,
     state_version: str,
+    pin: dict[str, Any] | None = None,
 ) -> RecallCheck:
     """用自己的坑核对一张卡：不带卡的运行里，坑出现过的每一次失败，经验服务会不会把这张卡送出来。
 
-    ``spec.replay`` 没有配置时抛 ``ReplayUnavailableError``。
+    ``pin`` 是库里的记录（卡库发布清单里的那条）：给了它，就把它本身交给经验服务，不从 ``card``（代理收到的
+    文字）里按四项式去找报错。``spec.replay`` 没有配置时抛 ``ReplayUnavailableError``。
     """
-    note = published_note(card)
+    note = library_note(pin) if pin is not None else published_note(card)
     stepped = [
         run
         for run in runs
@@ -174,7 +178,7 @@ def check_recall(
             "考场定义里没有写 replay.python（装着经验服务 CrowdMemory 的 Python），起不了重放用的经验服务"
         )
     with ReplayHost(spec.replay.python, spec.scratch_dir) as host:
-        host.start([note.pin(card_name)])
+        host.start([pin] if pin is not None else [note.pin(card_name)])
         answers = host.ask([call.observation for call in calls])
     return RecallCheck(
         note=note,

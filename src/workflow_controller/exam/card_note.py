@@ -63,6 +63,8 @@ class CardNote:
     errors: tuple[str, ...]
     # 卡里找不到“会遇到什么”这一项
     no_symptom: bool
+    # 这一条来自库里的记录（卡库发布清单里的样子），不是从一张四项式的卡读出来的
+    from_library: bool = False
 
     def pin(self, card: str) -> dict[str, Any]:
         """交给重放服务的那一条：一张发布后的卡，记录号固定，签名由重放服务按发布规则算。"""
@@ -100,6 +102,26 @@ def published_note(card: str) -> CardNote:
         learned=_joined(sections, "怎么做", "怎么确认"),
         errors=errors,
         no_symptom=not sections.get("会"),
+    )
+
+
+def library_note(pin: dict[str, Any]) -> CardNote:
+    """库里的记录（卡库发布清单里一条）发布后的样子：直接拿它的各项，不再从四项式的卡里找。
+
+    库里的卡到代理手里时已经被经验服务整理过，不再是四项式的写法；按四项式去读，读不到“会遇到什么”，
+    经验服务就认不出它的报错。所以核对“自己的坑能不能召回自己”时，交给经验服务的就是这条记录本身。
+    """
+    note = pin.get("note") if isinstance(pin.get("note"), dict) else {}
+    what = str(note.get("what") or "").strip()
+    return CardNote(
+        title=str(note.get("title") or "").strip(),
+        what=what,
+        why=str(note.get("why") or "").strip(),
+        where=str(note.get("where") or "").strip(),
+        learned=str(note.get("learned") or "").strip(),
+        errors=(),
+        no_symptom=not what,
+        from_library=True,
     )
 
 

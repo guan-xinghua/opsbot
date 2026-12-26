@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -34,7 +35,7 @@ from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
 import workflow_controller.exam.recall as recall
-from workflow_controller.exam.card_note import PROJECT, RECORD_REF, published_note
+from workflow_controller.exam.card_note import PROJECT, RECORD_REF, library_note, published_note
 from workflow_controller.exam.criteria import Status
 from workflow_controller.exam.ledger import Ledger
 from workflow_controller.exam.model import Condition
@@ -218,6 +219,63 @@ def test_the_note_is_handed_to_the_replay_host_as_a_published_card() -> None:
         "learned",
     }
     assert "signatures" not in pin
+
+
+# --- 库里的卡 ----------------------------------------------------------------------------------
+
+
+# 卡库发布清单里的一条记录（节选）；代理在正式运行里收到的是经验服务按它整理出来的文字，不是这个样子
+LIBRARY_PIN = {
+    "record_ref": "rr_problem-abc",
+    "topic_key": "work/rr_problem-abc",
+    "project": "work",
+    "published": True,
+    "note": {
+        "title": "内核编译报错以后怎么办",
+        "type": "bugfix",
+        "scope": "project",
+        "phase": "session",
+        "what": "RuntimeError: Kernel Compilation Error",
+        "why": "什么时候用：改完算子定义编译不过的时候。",
+        "where": "",
+        "learned": "怎么做：重新运行 build.sh。",
+    },
+}
+# 代理收到的文字：已经整理过，按四项式读不出“会遇到什么”
+SENT_TEXT = "【群体记忆】以下记录与当前情况相关（按相关性排序，附出处与命中理由）：  [1] 内核编译报错以后怎么办 → 重新运行 build.sh。"
+
+
+def test_a_library_record_becomes_a_note_without_looking_for_the_four_items() -> None:
+    note = library_note(LIBRARY_PIN)
+
+    assert (note.title, note.what, note.learned, note.errors) == (
+        "内核编译报错以后怎么办",
+        "RuntimeError: Kernel Compilation Error",
+        "怎么做：重新运行 build.sh。",
+        (),
+    )
+    assert note.no_symptom is False and note.from_library is True
+    assert library_note({"record_ref": "x"}).no_symptom is True
+    assert published_note(SENT_TEXT).no_symptom is True
+
+
+def test_a_library_card_is_handed_to_the_service_as_its_record(spec_file, fake_host) -> None:
+    """库里的卡：交给经验服务的是记录本身。按四项式去读代理收到的文字，读不出报错，经验服务一次也不会送出。"""
+    spec = load_spec(spec_file)
+    with_replay(spec_file)
+    spec = load_spec(spec_file)
+    runs = read_on_lane(spec_file, no_card_runs(hits={1}), {"no_card-1-e": [call(TRACEBACK)]})
+
+    checked = check_recall(
+        spec, runs, SENT_TEXT, CARD, spec.pits[0], FakeState.version, LIBRARY_PIN
+    )
+
+    assert checked.criterion().status is Status.PASSED
+    assert fake_host.pins == [LIBRARY_PIN]
+    assert "用的是库里的记录" in "\n".join(checked.evidence())
+    # 不给记录时还是按四项式读代理收到的文字：读不到报错
+    bare = check_recall(spec, runs, SENT_TEXT, CARD, spec.pits[0], FakeState.version)
+    assert bare.note.no_symptom is True and fake_host.pins[-1]["record_ref"] == RECORD_REF
 
 
 # --- 照经验服务的回答下结论 --------------------------------------------------------------------
@@ -542,3 +600,59 @@ def test_the_real_service_answers_for_the_exam_cards(tmp_path) -> None:
 
         assert answers[0].pushed is (card is good), answers[0]
     assert list(tmp_path.iterdir()) == []  # 服务停掉以后状态目录也删了
+
+
+def test_the_verdict_takes_the_library_record_from_a_pin_file(
+    spec_file, fake_host, monkeypatch, tmp_path
+) -> None:
+    """库里的卡出结论时用 --card-pin-file 给它的记录；文件里没有这张卡时说明是哪一张。"""
+    spec = load_spec(spec_file)
+    with_replay(spec_file)
+    spec = load_spec(spec_file)
+    runs = [
+        replace(
+            run,
+            lane="exam-a" if run.condition is Condition.NO_CARD else run.lane,
+            state_version=FakeState.version,
+            card_text=SENT_TEXT if run.condition is Condition.CARD else run.card_text,
+            rounds=1,
+        )
+        for run in full_table(hits={1, 2, 3, 4, 5, 6})
+    ]
+    no_card = [run for run in runs if run.condition is Condition.NO_CARD]
+    Ledger(spec.ledger).save(runs)
+    write_databases(
+        spec_file.parent / "lanes/exam-a",
+        [
+            {"run_id": run.run_id, "work_dir": run.work_dir, "label": "考场 · gen-golden · 不带卡"}
+            for run in no_card
+        ],
+        {f"no_card-{n}-e": [call(TRACEBACK)] for n in range(1, 7)},
+    )
+    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    pins = tmp_path / "pins.json"
+    pins.write_text(json.dumps([LIBRARY_PIN], ensure_ascii=False), encoding="utf-8")
+    command = [
+        "--spec",
+        str(spec_file),
+        "verdict",
+        "--card",
+        CARD,
+        "--pit",
+        PIT,
+        "--card-pin-file",
+        str(pins),
+    ]
+
+    result = CliRunner().invoke(cli.exam, command)
+
+    assert "6 次经验服务把这张卡送了出来" in result.output, result.output
+    assert fake_host.pins == [LIBRARY_PIN]
+    assert "| 1. 报错写得对，卡也送到了代理手里 | 通过 |" in result.output
+    (tmp_path / "other.json").write_text(
+        json.dumps([dict(LIBRARY_PIN, record_ref="zz"), dict(LIBRARY_PIN, record_ref="yy")]),
+        encoding="utf-8",
+    )
+    wrong = CliRunner().invoke(cli.exam, [*command[:-1], str(tmp_path / "other.json")])
+    # 文件里没有这张卡：这一条定不了，原因写在结论里
+    assert "还不能出结论" in wrong.output and f"里没有 {CARD} 这张卡" in wrong.output

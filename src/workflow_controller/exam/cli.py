@@ -446,6 +446,11 @@ def prune(ctx: click.Context, yes: bool) -> None:
 )
 @click.option("--out", type=click.Path(path_type=Path), help="把结论写到这个文件")
 @click.option("--evidence", is_flag=True, help="列出“自己的坑能不能召回自己”的每一次核对")
+@click.option(
+    "--card-pin-file",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="这张卡是库里的卡时，把它在卡库发布清单里的记录（JSON）交在这里：核对“自己的坑能不能召回自己”时直接用它",
+)
 @click.pass_context
 def verdict(
     ctx: click.Context,
@@ -454,6 +459,7 @@ def verdict(
     delivery: str,
     out: Path | None,
     evidence: bool,
+    card_pin_file: Path | None,
 ) -> None:
     """按六条标准给一张卡出结论；先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。
 
@@ -475,7 +481,7 @@ def verdict(
     ]
     recall = None
     if Delivery(delivery) is Delivery.RECALLED:
-        recall = _recall_criterion(spec, runs, card, pit, state_version, evidence)
+        recall = _recall_criterion(spec, runs, card, pit, state_version, evidence, card_pin_file)
     text = format_verdict(judge(runs, card, pit, recall, Delivery(delivery)))
     click.echo(text, nl=False)
     if out is not None:
@@ -490,8 +496,13 @@ def _recall_criterion(
     pit: str,
     state_version: str,
     evidence: bool,
+    pin_file: Path | None,
 ) -> Criterion:
-    """“自己的坑能召回自己”这一部分：用节点表里记下的卡原文和不带卡的运行当场问经验服务；问不了时说明原因。"""
+    """“自己的坑能召回自己”这一部分：用节点表里记下的卡原文和不带卡的运行当场问经验服务；问不了时说明原因。
+
+    库里的卡要给 ``pin_file``（它在卡库发布清单里的记录）：代理收到的是经验服务整理过的文字，按四项式读不出
+    报错，只有把记录本身交给经验服务才对得上正式运行里的召回。
+    """
     wanted = next((item for item in spec.pits if item.name == pit), None)
     if wanted is None:
         raise click.UsageError(f"考场定义里没有叫 {pit} 的坑")
@@ -503,8 +514,9 @@ def _recall_criterion(
             "节点表里没有记下这张卡的原文（这张卡的带卡运行还没有发起过），没法核对",
         )
     try:
-        checked = check_recall(spec, runs, text, card, wanted, state_version)
-    except ReplayUnavailableError as error:
+        pin = card_service.select_pin(pin_file, card) if pin_file is not None else None
+        checked = check_recall(spec, runs, text, card, wanted, state_version, pin)
+    except (ReplayUnavailableError, CardServiceError) as error:
         return Criterion("自己的坑能召回自己", Status.UNDETERMINED, str(error))
     if evidence:
         click.echo("\n".join(checked.evidence()))

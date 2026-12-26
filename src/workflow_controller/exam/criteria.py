@@ -27,10 +27,15 @@ from workflow_controller.exam.review import FOLLOWED, NO_ACTION, UNKNOWN, VIOLAT
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-# 不带卡的运行至少要有这么多次，才能量准“这个坑多常出现”
+# 不带卡的运行至少要有这么多次，才能量“这个坑多常出现”
 BASE_RUNS = 10
+# 坑出现的比例落在 UNCLEAR_RATE 里时，BASE_RUNS 次分不清它考不考得出来（换一批运行，比例能差二十多个百分点），要加到这么多
+EXTENDED_BASE_RUNS = 20
+UNCLEAR_RATE = (0.20, 0.45)
 # 带考卡、带无关的卡，每种情况至少要有这么多次运行
 NEEDED_RUNS = 5
+# 坑不带卡时每次都出现的话，带考卡只要这么多次：没用的卡靠碰巧一次都不踩坑的情况不会发生
+CARD_RUNS_ALWAYS = 3
 # 一张“只有一半作用”的卡，会让踩到这个坑的运行比例降到原来的多少
 HALF_EFFECT = 0.5
 # 不带卡时踩到这个坑的运行比例不到这个数，这个坑就考不出来
@@ -102,8 +107,9 @@ _OUTCOME_ADVICE = {
     Outcome.READY: "卡在考场里通过了。",
     Outcome.REVISE: "退回改一次卡，再考一次；再不过就不出这张卡。",
     Outcome.INSUFFICIENT_RUNS: (
-        f"不带卡至少 {BASE_RUNS} 次，带考卡至少 {NEEDED_RUNS} 次（按这个坑出现的比例可能还要多），"
-        f"带无关的卡至少 {NEEDED_RUNS} 次；补跑后再出结论。"
+        f"不带卡至少 {BASE_RUNS} 次（踩到这个坑的运行占 {UNCLEAR_RATE[0]:.0%}～{UNCLEAR_RATE[1]:.0%} 时要 "
+        f"{EXTENDED_BASE_RUNS} 次），带考卡至少 {CARD_RUNS_ALWAYS} 次（坑不是每次都出现时 {NEEDED_RUNS} 次起，"
+        f"按这个坑出现的比例可能还要多），带无关的卡至少 {NEEDED_RUNS} 次；补跑后再出结论。"
     ),
     Outcome.UNDETERMINED: "把还没有评审的运行评审完（exam review --wait），再出结论。",
 }
@@ -171,7 +177,8 @@ def judge(
     # 不带卡时踩到这个坑的运行比例
     rate = stepped / len(no_card) if no_card else 0.0
     need_card = card_runs_needed(stepped, len(no_card))
-    base_enough = len(no_card) >= BASE_RUNS
+    need_base = base_runs_needed(stepped, len(no_card))
+    base_enough = len(no_card) >= need_base
 
     # 坑考得出来：不带卡的运行够数，而且踩到它的比例不低于 MIN_PIT_RATE
     pit_seen = base_enough and rate >= MIN_PIT_RATE
@@ -185,7 +192,7 @@ def judge(
         f"不带卡：通过 {passed(no_card)}/{len(no_card)}，平均 {rounds(no_card):.1f} 轮"
     )
     criteria = (
-        first_card_criterion(recall, with_card, delivery),
+        first_card_criterion(recall, with_card, delivery, need_card),
         _auto(
             "2. 坑考得出来（不带卡时至少 30% 的运行会踩到）",
             pit_seen,
@@ -196,7 +203,7 @@ def judge(
                 else f"；踩到的运行不到 {MIN_PIT_RATE:.0%}，这个坑考不出这张卡有没有用"
             ),
             no_card,
-            needed=BASE_RUNS,
+            needed=need_base,
         ),
         Criterion(
             "3. 带卡不踩坑",
@@ -208,7 +215,7 @@ def judge(
                 else ""
             ),
         ),
-        _reviewed_card(with_card),
+        _reviewed_card(with_card, need_card),
         _combined(
             "5. 不被无关的卡带偏",
             _auto(
@@ -225,6 +232,7 @@ def judge(
             len(with_card) > 0 and passed(with_card) == len(with_card),
             f"带这张卡通过 {passed(with_card)}/{len(with_card)}",
             with_card,
+            needed=need_card,
         ),
     )
     if not any((no_card, with_card, irrelevant)):
@@ -251,7 +259,12 @@ def judge(
         evidence += "。带这张卡踩到过这个坑，不用等跑够次数"
     elif not base_enough or len(with_card) < need_card or len(irrelevant) < NEEDED_RUNS:
         outcome = Outcome.INSUFFICIENT_RUNS
-        if base_enough and len(with_card) < need_card:
+        if len(no_card) >= BASE_RUNS and not base_enough:
+            evidence += (
+                f"。不带卡时踩到这个坑的运行占 {rate:.0%}，{BASE_RUNS} 次分不清这个坑考不考得出来，"
+                f"不带卡至少要跑 {need_base} 次"
+            )
+        if len(with_card) < need_card:
             evidence += f"。按这个坑出现的比例，带这张卡至少要跑 {need_card} 次"
     elif any(item.status is Status.UNDETERMINED for item in criteria):
         outcome = Outcome.UNDETERMINED
@@ -280,10 +293,13 @@ def format_verdict(verdict: Verdict) -> str:
 
 
 def first_card_criterion(
-    recall: Criterion | None, with_card: list[ExamRun], delivery: Delivery
+    recall: Criterion | None,
+    with_card: list[ExamRun],
+    delivery: Delivery,
+    needed: int = NEEDED_RUNS,
 ) -> Criterion:
-    """第 1 条：卡写得对不对、送没送到。"""
-    delivered = _delivered("节点开始时提示送到了代理手里", with_card)
+    """第 1 条：卡写得对不对、送没送到；``needed`` 是带考卡要跑的次数。"""
+    delivered = _delivered("节点开始时提示送到了代理手里", with_card, needed)
     if delivery is Delivery.NODE_START:
         return Criterion("1. 卡在节点开始时送到代理手里", delivered.status, delivered.detail)
     # 按报错召回的卡：还没有不带卡的运行踩到这个坑时，这一部分先不判
@@ -291,9 +307,9 @@ def first_card_criterion(
     return _combined("1. 报错写得对，卡也送到了代理手里", own_pit, delivered)
 
 
-def _delivered(title: str, items: list[ExamRun]) -> Criterion:
+def _delivered(title: str, items: list[ExamRun], needed: int = NEEDED_RUNS) -> Criterion:
     """从表里读出“卡送到了没有”：有一次没送到就不通过；有查不到的就判定不了。"""
-    if len(items) < NEEDED_RUNS:
+    if len(items) < needed:
         return Criterion(title, Status.UNDETERMINED, f"这一组只有 {len(items)} 次运行（次数不够）")
     unknown = sum(1 for run in items if run.note_delivered is None)
     if unknown:
@@ -330,14 +346,22 @@ def card_runs_needed(stepped: int, base: int) -> int:
     """带这张卡至少要跑几次，才能让下面两种卡靠碰巧通过的概率都不超过 CHANCE_LIMIT；按不带卡时踩到的比例算。
 
     一种是完全没用的卡：踩坑的比例和不带卡一样。另一种是只有一半作用的卡：踩坑的比例减半。
-    坑不带卡时每次都出现的话，带卡只要踩到一次就不通过，所以仍然只要 NEEDED_RUNS 次。
+    坑不带卡时每次都出现的话，带卡只要踩到一次就不通过，只要 CARD_RUNS_ALWAYS 次。
     """
     rate = stepped / base if base else 0.0
-    if rate <= 0.0 or rate >= 1.0:
+    if rate <= 0.0:
         return NEEDED_RUNS
+    if rate >= 1.0:
+        return CARD_RUNS_ALWAYS
     useless = math.ceil(math.log(CHANCE_LIMIT) / math.log(1.0 - rate))
     half = math.ceil(math.log(CHANCE_LIMIT) / math.log(1.0 - rate * (1.0 - HALF_EFFECT)))
     return max(NEEDED_RUNS, useless, half)
+
+
+def base_runs_needed(stepped: int, base: int) -> int:
+    """不带卡至少要跑几次，才能判“这个坑考不考得出来”：比例落在分不清的区间时要 EXTENDED_BASE_RUNS 次。"""
+    rate = stepped / base if base else 0.0
+    return EXTENDED_BASE_RUNS if UNCLEAR_RATE[0] <= rate < UNCLEAR_RATE[1] else BASE_RUNS
 
 
 def _review_pending(items: list[ExamRun]) -> str:
@@ -351,10 +375,10 @@ def _review_pending(items: list[ExamRun]) -> str:
     return ""
 
 
-def _reviewed_card(items: list[ExamRun]) -> Criterion:
+def _reviewed_card(items: list[ExamRun], needed: int = NEEDED_RUNS) -> Criterion:
     """第 4 条：带考卡的每一次运行里，大模型评审认为代理照卡做了、并且没有做卡里说不要做的事。"""
     title = "4. 代理照卡做"
-    if len(items) < NEEDED_RUNS:
+    if len(items) < needed:
         return Criterion(title, Status.UNDETERMINED, f"这一组只有 {len(items)} 次运行，还没法评审")
     pending = _review_pending(items)
     if pending:

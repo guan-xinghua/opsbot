@@ -24,13 +24,14 @@ from workflow_controller.exam.criteria import (
     Outcome,
     Status,
     _chance,
+    base_runs_needed,
     card_runs_needed,
     format_verdict,
     judge,
 )
-from workflow_controller.exam.model import Condition
+from workflow_controller.exam.model import Condition, ExamRun
 
-from tests.exam.conftest import CARD, PIT, full_table, make_run
+from tests.exam.conftest import CARD, IRRELEVANT, PIT, full_table, make_run
 
 RECALLED = Criterion("自己的坑能召回自己", Status.PASSED, "6 次失败都能按报错召回这张卡")
 
@@ -208,14 +209,58 @@ def test_a_pit_that_few_runs_step_in_cannot_be_examined() -> None:
     ("hits", "needed"), [({1, 2, 3, 4, 5}, 11), ({1, 2, 3, 4}, 14), ({1, 2, 3}, 19)]
 )
 def test_the_card_needs_more_runs_when_the_pit_is_less_common(hits: set[int], needed: int) -> None:
-    """坑不是每次都出现时，带卡要多跑几次，让“只有一半作用”的卡也难靠碰巧通过；坑每次都出现时 5 次就够。"""
+    """坑不是每次都出现时，带卡要多跑几次，让“只有一半作用”的卡也难靠碰巧通过；坑每次都出现时 3 次就够。"""
     verdict = judge(full_table(hits=hits), CARD, PIT, RECALLED)
 
     assert card_runs_needed(len(hits), 10) == needed
-    assert card_runs_needed(10, 10) == 5
+    assert card_runs_needed(10, 10) == 3
     assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
     assert verdict.criteria[2].status is Status.UNDETERMINED
     assert f"至少要跑 {needed} 次" in verdict.evidence
+
+
+def table_with(base_hits: int, base_runs: int, card_runs: int) -> list[ExamRun]:
+    """不带卡 ``base_runs`` 次、其中 ``base_runs`` 里前 ``base_hits`` 次踩到坑，带考卡 ``card_runs`` 次，带无关的卡 5 次。"""
+    return [
+        *(
+            make_run(Condition.NO_CARD, n, pits=1 if n <= base_hits else 0)
+            for n in range(1, base_runs + 1)
+        ),
+        *(make_run(Condition.CARD, n) for n in range(1, card_runs + 1)),
+        *(make_run(Condition.IRRELEVANT_CARD, n, card=IRRELEVANT) for n in range(1, 6)),
+    ]
+
+
+def test_a_pit_that_appears_every_time_needs_only_three_card_runs() -> None:
+    """坑不带卡时每次都出现：没用的卡不可能一次都不踩坑，带考卡 3 次就能出结论。"""
+    verdict = judge(table_with(base_hits=10, base_runs=10, card_runs=3), CARD, PIT, RECALLED)
+
+    assert base_runs_needed(10, 10) == 10
+    assert [item.status for item in verdict.criteria] == [Status.PASSED] * 6
+    assert verdict.outcome is Outcome.READY
+
+
+def test_a_pit_seen_in_two_to_five_of_ten_runs_needs_twenty_runs_without_the_card() -> None:
+    """10 次里踩到 2～4 次（20%～40%）时分不清这个坑考不考得出来：不带卡要补到 20 次。"""
+    verdict = judge(table_with(base_hits=3, base_runs=10, card_runs=19), CARD, PIT, RECALLED)
+
+    assert base_runs_needed(3, 10) == 20
+    assert base_runs_needed(1, 10) == 10
+    assert base_runs_needed(5, 10) == 10
+    assert verdict.outcome is Outcome.INSUFFICIENT_RUNS
+    assert verdict.criteria[1].status is Status.UNDETERMINED
+    assert "不带卡至少要跑 20 次" in verdict.evidence
+
+
+def test_twenty_runs_decide_whether_an_unclear_pit_can_be_examined() -> None:
+    """补到 20 次以后按 20 次的比例判：30% 考得出来，25% 考不出来。"""
+    seen = judge(table_with(base_hits=6, base_runs=20, card_runs=19), CARD, PIT, RECALLED)
+    unseen = judge(table_with(base_hits=5, base_runs=20, card_runs=19), CARD, PIT, RECALLED)
+
+    assert seen.criteria[1].status is Status.PASSED
+    assert seen.outcome is Outcome.READY
+    assert unseen.criteria[1].status is Status.FAILED
+    assert unseen.outcome is Outcome.REVISE
 
 
 def test_a_card_that_stepped_in_is_sent_back_before_the_runs_add_up() -> None:

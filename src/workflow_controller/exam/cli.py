@@ -520,21 +520,38 @@ def _recall_criterion(
     multiple=True,
     help="要并排看的坑；不写时看考场定义里的每一个",
 )
+@click.option(
+    "--ledger",
+    "ledgers",
+    multiple=True,
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="还要并进来的节点表（例如这个节点原来考场的）；只读它的行，不更新它",
+)
 @click.option("--out", type=click.Path(path_type=Path), help="把对照表写到这个文件")
 @click.pass_context
-def contrast(ctx: click.Context, card: str, pit_names: tuple[str, ...], out: Path | None) -> None:
+def contrast(
+    ctx: click.Context,
+    card: str,
+    pit_names: tuple[str, ...],
+    ledgers: tuple[Path, ...],
+    out: Path | None,
+) -> None:
     """“送卡的时机”对照：这张卡在节点开始时给、报错以后才给、不给，代理的表现差在哪里。
 
-    先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。
+    先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。“报错以后才送卡”的运行可以记在
+    另一份节点表里（它要多一条线），这时用 ``--ledger`` 把原来那份也读进来，不带卡和带考卡的行才齐。
     """
     spec = _spec(ctx)
     state = build_starting_state(spec.starting_state)
     refresh(spec)
-    runs = [
-        run
-        for run in current_runs(Ledger(spec.ledger).load(), state.version, spec.run.model)
-        if run.status in FINISHED_RUN_STATUSES
-    ]
+    tables = [spec.ledger, *ledgers]
+    seen: set[str] = set()
+    runs = []
+    for table in tables:
+        for run in current_runs(Ledger(table).load(), state.version, spec.run.model):
+            if run.status in FINISHED_RUN_STATUSES and run.run_id not in seen:
+                seen.add(run.run_id)
+                runs.append(run)
     pits = list(pit_names) or [pit.name for pit in spec.pits]
     text = contrast_to_markdown(contrast_rows(runs, card, pits), card, pits)
     click.echo(text)

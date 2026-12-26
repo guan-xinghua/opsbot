@@ -34,6 +34,7 @@ import signal
 import sys
 import textwrap
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -46,7 +47,7 @@ from workflow_controller.exam.card_service import CardServiceError, ServiceState
 from workflow_controller.exam.contrast import contrast_rows, to_markdown
 from workflow_controller.exam.delivery import recalled_in_view
 from workflow_controller.exam.lanes import Card, Lane, card_for
-from workflow_controller.exam.model import Condition, ExamRun
+from workflow_controller.exam.model import Condition, ExamRun, encode_run
 from workflow_controller.exam.run_reader import RunReader
 from workflow_controller.exam.spec import SpecError, load_spec
 
@@ -510,3 +511,47 @@ def test_contrast_of_a_card_that_was_never_given_that_way_shows_dashes() -> None
 
     assert "| 带考卡 | 0 | 0 | — | — | — | — | — |" in text
     assert "| 不带卡 | 1 | 1 | 1.0 | 10.0 分钟 | 10.0 | 1 / 1 | 2.0 / 1 |" in text
+
+
+def test_contrast_reads_the_rows_of_the_first_exam_from_its_own_table(
+    on_error_spec, monkeypatch, tmp_path
+) -> None:
+    """“报错以后才送卡”记在另一份节点表里：不带卡和带考卡的行从原来那份读进来。"""
+    spec = on_error_spec
+    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    monkeypatch.setattr(cli, "refresh", lambda spec: 0)
+    spec.ledger.parent.mkdir(parents=True, exist_ok=True)
+    first = spec.ledger.parent / "gen-golden-first.jsonl"
+    rows = [
+        replace(_run(Condition.NO_CARD, n=1), state_version=FakeState.version, model="model-a"),
+        replace(_run(Condition.CARD, n=1), state_version=FakeState.version, model="model-a"),
+        replace(
+            _run(Condition.CARD_ON_ERROR, n=1), state_version=FakeState.version, model="model-a"
+        ),
+        replace(
+            _run(Condition.CARD_ON_ERROR, n=2),
+            state_version="旧的起始状态",
+            model="model-a",
+        ),
+    ]
+    for path, mine in ((first, rows[:2]), (spec.ledger, rows[2:])):
+        path.write_text("".join(encode_run(run) + "\n" for run in mine), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli.exam,
+        [
+            "--spec",
+            str(spec.generated_dir.parent / "exam.yaml"),
+            "contrast",
+            "--card",
+            CARD,
+            "--ledger",
+            str(first),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "| 不带卡 | 1 | 1 |" in result.output
+    assert "| 带考卡 | 1 | 1 |" in result.output
+    # 起始状态换过的那次不算
+    assert "| 报错以后才送卡 | 1 | 1 |" in result.output

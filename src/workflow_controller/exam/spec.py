@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from workflow_controller.exam.model import Condition
+from workflow_controller.exam.model import REQUIRED_CONDITIONS, Condition
 from workflow_controller.exam.starting_state import CheckpointSource, DirectorySource
 
 if TYPE_CHECKING:
@@ -205,11 +205,20 @@ def load_spec(path: Path) -> ExamSpec:
 def _build_spec(raw: dict[str, Any], local: Callable[[Any], Path], base: Path) -> ExamSpec:
     lanes_root = local(raw["lanes_root"])
     lanes_raw: dict[str, Any] = raw["lanes"]
-    if not isinstance(lanes_raw, dict) or set(lanes_raw) != {
-        condition.value for condition in Condition
-    }:
+    if (
+        not isinstance(lanes_raw, dict)
+        or not {condition.value for condition in REQUIRED_CONDITIONS} <= set(lanes_raw)
+        or not set(lanes_raw) <= {condition.value for condition in Condition}
+    ):
         raise ValueError(
-            f"lanes 必须正好包含三种情况：{sorted(condition.value for condition in Condition)}"
+            "lanes 必须包含三种情况："
+            f"{sorted(condition.value for condition in REQUIRED_CONDITIONS)}"
+            "（可以再加一条 card_on_error：报错以后才送卡）"
+        )
+    if Condition.CARD_ON_ERROR.value in lanes_raw and not (raw.get("replay") or {}).get("python"):
+        raise ValueError(
+            "lanes 里有 card_on_error（报错以后才送卡）时，replay 一节里要写 python："
+            "起只带这张卡的经验服务要用它"
         )
     console_raw: dict[str, Any] = raw["console"]
     replay_raw: dict[str, Any] = raw.get("replay") or {}

@@ -27,7 +27,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
-from workflow_controller.exam.delivery import delivered_in_log, delivered_in_view
+from workflow_controller.exam.delivery import (
+    delivered_in_log,
+    delivered_in_view,
+    recalled_in_view,
+)
 from workflow_controller.exam.model import NO_CARD, NO_VERDICT_LINE, Condition, ExamRun
 from workflow_controller.plugins.crowdmemory.failures import observe
 
@@ -335,7 +339,11 @@ class RunReader:
                 calls[role] = calls.get(role, 0) + 1
                 self._count(pit_counts, str((part.get("state") or {}).get("output") or ""))
             if role == "executor":
-                delivered.append(self._note_delivered(session, created, finished))
+                delivered.append(
+                    self._note_delivered(
+                        session, created, finished, condition is Condition.CARD_ON_ERROR
+                    )
+                )
             if role == "verifier" and said:
                 found = VERDICT_LINE.findall(said[-1])
                 verdicts.append(found[-1] if found else NO_VERDICT_LINE)
@@ -360,9 +368,10 @@ class RunReader:
         )
 
     def _note_delivered(
-        self, session: Session, created: str | None, finished: str | None
+        self, session: Session, created: str | None, finished: str | None, on_error: bool = False
     ) -> bool | None:
-        """节点开始的固定提示有没有送到这个会话里。
+        """卡有没有送到这个会话里：固定提示是节点开始时送的（``on_error`` 为假），按报错召回的卡是报错
+        以后送的（``on_error`` 为真）。
 
         先问召回插件的记录；控制台不记得这个会话（或者问不到控制台）时，退而看控制台的访问日志。
         """
@@ -370,7 +379,7 @@ class RunReader:
             for key in (session.own, session.native):
                 view = self._console.recall_view(key)
                 if view is not None:
-                    return delivered_in_view(view)
+                    return recalled_in_view(view) if on_error else delivered_in_view(view)
         except ConsoleUnavailableError:
             pass
         log = self._spec.console_log_for(self._lane)

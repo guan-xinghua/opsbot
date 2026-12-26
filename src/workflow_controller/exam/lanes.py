@@ -153,6 +153,27 @@ class Lane:
         self.plugin_config.write_text("\n".join([*comments, body]), encoding="utf-8")
         return True
 
+    def endpoint(self) -> str:
+        """这条线的插件现在接着哪个经验服务：``endpoint`` 一栏的值，空串是没有接。只看，不改。"""
+        _, config = self._read_plugin_config()
+        return str(config.get("endpoint") or "").strip()
+
+    def set_endpoint(self, value: str) -> str:
+        """把这条线的插件改接到 ``value``（``endpoint.json`` 的路径；空串是断开），返回原来接的是哪个。
+
+        插件只在控制台启动时（或者在控制台的设置页保存时）读这一栏，所以改完要重启这条线的控制台
+        才生效，这是调用它的人的事。
+        """
+        comments, config = self._read_plugin_config()
+        previous = self.endpoint()
+        if value:
+            config["endpoint"] = value
+        else:
+            config.pop("endpoint", None)
+        body = yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
+        self.plugin_config.write_text("\n".join([*comments, body]), encoding="utf-8")
+        return previous
+
     def _read_plugin_config(self) -> tuple[list[str], dict[str, Any]]:
         """这条线的插件配置：注释行，和去掉注释以后的设置。"""
         if not self.plugin_config.is_file():
@@ -199,8 +220,8 @@ class Card:
 
 
 def card_for(condition: Condition, card: Card | None, irrelevant: Card) -> Card | None:
-    """一种情况下固定提示里放的卡；“不带卡”时没有。"""
-    if condition is Condition.NO_CARD:
+    """一种情况下固定提示里放的卡；“不带卡”和“报错以后才送卡”时没有（后者的卡由经验服务送）。"""
+    if condition in (Condition.NO_CARD, Condition.CARD_ON_ERROR):
         return None
     if condition is Condition.CARD:
         if card is None:

@@ -40,6 +40,44 @@
 
 三种情况各占一条考场线。同节点的各张卡共用“不带卡”和“带无关的卡”这两种情况的运行，所以给同一个节点考第二张卡时，只需要跑“带考卡”这一种情况。
 
+### 可选的第四种情况：报错以后才送卡
+
+有些卡讲的是“报错以后怎么改”，节点一开始就给代理，挡不住报错。要看这类卡有没有用，得和正式运行一样，让经验服务在代理报错以后才把卡送出来。考场定义的 `lanes` 里可以多写一条 `card_on_error`（要同时写 `replay.python`）：
+
+```yaml
+lanes:
+  no_card: {lane: exam-a, web_port: 18660, hook_port: 18860}
+  card: {lane: exam-b, web_port: 18661, hook_port: 18861}
+  irrelevant_card: {lane: exam-c, web_port: 18662, hook_port: 18862}
+  card_on_error: {lane: exam-d, web_port: 18663, hook_port: 18863}   # 可以不写
+```
+
+这条线和另外三条的区别是：节点开始的固定提示里只有共用的说明，卡由一个**只带着这张卡的经验服务**送出。做法分四步，`service start` 一次做完前三步：
+
+1. 用 `replay.python` 指的 Python 起一个经验服务，只带这张卡；
+2. 把这条线的插件改接到这个服务上（插件配置里的 `endpoint`），原来的接法记下来；
+3. 重启这条线的控制台（插件只在启动时读配置）；
+4. 之后用 `launch --condition card_on_error` 发起运行，卡在代理报错以后才送出。
+
+考完一张卡，用 `service stop` 停掉服务、把插件改回去、重启控制台，再给下一张卡 `service start`。服务不跟着某一条命令的进程走，一批运行跑几个小时它一直在；`launch` 发起以前会核对服务在运行、带着的是这张卡、线也接在它上面，不对就不发起。
+
+```bash
+workflow-controller-exam --spec update-opdef.yaml service start \
+  --card-pin-file 库卡记录.json --card-name 库卡_rr_problem-1d46fd…
+workflow-controller-exam --spec update-opdef.yaml launch --condition card_on_error \
+  --card-pin-file 库卡记录.json --card-name 库卡_rr_problem-1d46fd… \
+  --card-text-file 经验服务送出的文字.md --runs 5
+workflow-controller-exam --spec update-opdef.yaml wait
+workflow-controller-exam --spec update-opdef.yaml record
+workflow-controller-exam --spec update-opdef.yaml review --wait
+workflow-controller-exam --spec update-opdef.yaml service stop
+workflow-controller-exam --spec update-opdef.yaml contrast --card 库卡_rr_problem-1d46fd…
+```
+
+`--card-pin-file` 是交给经验服务的记录（JSON：一张卡，或者几张卡的列表），`--card-name` 是记进节点表的名字（列表里有多张卡时按它找，“库卡_”前缀可带可不带）。`--card-text-file` 是经验服务会送出的文字，大模型评审“代理有没有照卡做”时看它；不写时用记录里的内容拼一段。
+
+`contrast` 把这张卡的几种送法并排放：不带卡、节点开始时给（带考卡）、报错以后才给。它看的是损失（通过几次、平均轮数、平均用时、平均步数、每个坑平均每次出现几处），不和六条标准混在一起出结论。节点表里“卡送到了没有”一栏，在这类运行里记的是经验服务有没有在报错以后把卡送进会话。
+
 ## 谁管什么
 
 | 事情 | 在哪里做 |
@@ -89,7 +127,7 @@ console:
   start: [bash, "{lanes_root}/../bin/wc-web.sh", "{lane}", start]
   stop: [bash, "{lanes_root}/../bin/wc-web.sh", "{lane}", stop]
   status: [bash, "{lanes_root}/../bin/wc-web.sh", "{lane}", status]
-# 核对“自己的坑能不能召回自己”时，用哪个 Python 起一个重放用的经验服务（可选；不写时按报错召回的卡出不了结论）
+# 核对“自己的坑能不能召回自己”时，用哪个 Python 起一个重放用的经验服务（可选；不写时按报错召回的卡出不了结论；写了 card_on_error 那条线时必须写，起只带一张卡的服务要用它）
 replay: { python: /srv/exam-replay/venv/bin/python }
 ```
 
@@ -139,6 +177,10 @@ workflow-controller-exam checkpoints --events-db lanes/exam-full-1/console/.work
 | `checkpoints` | 列出一次真实运行留下的检查点，以及每个节点开始前的那一个（不需要 `--spec`）。加 `--node` 和 `--run-id` 时，直接给出这个节点起点在考场定义里的写法 |
 | `void` | 把一次运行标成作废（发起错了，例如带的卡不对），出结论时不算它。作废错了用 `--undo` 撤销。控制台仍然记得这次运行，每次 `record` 都会把它读回来，所以不能靠删掉节点表里的行来去掉它 |
 | `prune` | 删除已经跑完并记进节点表的运行的起始状态。不带 `--yes` 只列清单 |
+| `service start` | 给“报错以后才送卡”起一个只带这张卡的经验服务，把那条线的插件接到它上面，重启控制台（见上面“可选的第四种情况”） |
+| `service status` | 看这个服务在不在，那条线的插件接在哪里 |
+| `service stop` | 停掉服务，把插件改回原来的接法，重启控制台 |
+| `contrast` | “送卡的时机”对照：同一张卡不带、节点开始时给、报错以后才给，并排放，比通过次数、轮数、用时、步数和坑出现的多少 |
 
 ## 节点表
 
@@ -178,7 +220,7 @@ workflow-controller-exam checkpoints --events-db lanes/exam-full-1/console/.work
 
 | 文件 | 内容 |
 |---|---|
-| `model.py` | 三种情况，节点表里的一行 |
+| `model.py` | 三种情况（加上可选的第四种），节点表里的一行 |
 | `spec.py` | 考场定义 |
 | `starting_state.py` | 起始状态的接口和“拍成快照、从快照取出”的实现；起点可以是一个目录，也可以是内核快照仓里的一个检查点 |
 | `delivery.py` | 节点开始的固定提示送到了代理手里没有：看插件的记录，或者看控制台的访问日志 |
@@ -190,6 +232,8 @@ workflow-controller-exam checkpoints --events-db lanes/exam-full-1/console/.work
 | `review.py` | 大模型评审：写记录、发起评审、把结论收进节点表 |
 | `card_note.py` | 一张卡发布到卡库以后是什么样子（一条笔记），以及交给重放服务的那一条 |
 | `replay.py` | 起一个只带着给定记录的重放用的经验服务，把失败按插件上报时的样子发给它、问它要卡，收回它的回答 |
+| `card_service.py` | “报错以后才送卡”用的经验服务：只带一张卡，起停、把考场线的插件接上去和改回来 |
+| `contrast.py` | “送卡的时机”对照：同一张卡几种送法并排放，比损失 |
 | `recall.py` | 自己的坑能不能召回自己：取材料（卡发布后的样子、坑出现时每一次失败），交给重放服务，照它的回答下结论 |
 | `ledger.py` | 节点表的读写和打印 |
 | `criteria.py` | 六条标准和结论 |

@@ -66,6 +66,42 @@ OUTCOME = {
 }
 
 
+def spawn_service(
+    python: Path,
+    root: Path,
+    pins: Sequence[dict[str, Any]],
+    host_id: str,
+    *,
+    stdout: Any,
+) -> subprocess.Popen[bytes]:
+    """在 ``root`` 里起一个只带着 ``pins`` 这几条记录的经验服务，日志写到 ``serve-dev.log``。
+
+    ``root`` 里会留下 ``pins.json``（交给服务的记录）、``runtime.sock``（它监听的本机套接字）、
+    ``endpoint.json``（起来以后才有，插件和考场靠它找到服务）和日志。服务起来要一点时间，等它的是调用的人。
+    """
+    pins_file = root / "pins.json"
+    pins_file.write_text(json.dumps(list(pins), ensure_ascii=False), encoding="utf-8")
+    return subprocess.Popen(
+        [
+            str(python),
+            "-m",
+            "crowdmemory_runtime.cli",
+            "serve-dev",
+            "--state-root",
+            str(root),
+            "--socket",
+            str(root / "runtime.sock"),
+            "--host-id",
+            host_id,
+            "--seed-records",
+            str(pins_file),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=subprocess.STDOUT,
+    )
+
+
 class ReplayUnavailableError(RuntimeError):
     """重放服务起不来，或者考场定义里没有说用哪个 Python 起它。"""
 
@@ -110,29 +146,9 @@ class ReplayHost:
             )
         self._scratch_dir.mkdir(parents=True, exist_ok=True)
         self._root = Path(tempfile.mkdtemp(prefix="exam-replay-", dir=self._scratch_dir))
-        pins_file = self._root / "pins.json"
-        pins_file.write_text(json.dumps(list(pins), ensure_ascii=False), encoding="utf-8")
         self._log = self._root / "serve-dev.log"
         with self._log.open("wb") as log:
-            self._process = subprocess.Popen(
-                [
-                    str(self._python),
-                    "-m",
-                    "crowdmemory_runtime.cli",
-                    "serve-dev",
-                    "--state-root",
-                    str(self._root),
-                    "--socket",
-                    str(self._root / "runtime.sock"),
-                    "--host-id",
-                    HOST_ID,
-                    "--seed-records",
-                    str(pins_file),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
+            self._process = spawn_service(self._python, self._root, pins, HOST_ID, stdout=log)
         deadline = time.monotonic() + START_TIMEOUT_SECONDS
         while not (self._root / "endpoint.json").is_file():
             if self._process.poll() is not None:

@@ -32,6 +32,8 @@ from typing import Any
 
 # 召回插件把“节点开始时插入的固定提示”记在 ``where`` 一栏的值
 NODE_START_PUSH = "node_start"
+# 召回插件把“一步失败以后紧跟着插入的卡”记在 ``where`` 一栏的值
+STEP_PUSH = "step"
 # 不带提示的应答约 160 字节，带提示的几千字节；超过这个大小就认为是带了提示
 NOTE_RESPONSE_MIN_BYTES = 1000
 # 访问日志里助手向召回插件报到的那一行：时间、状态码、应答大小
@@ -50,6 +52,19 @@ def delivered_in_view(view: dict[str, Any]) -> bool | None:
         isinstance(item, dict)
         and item.get("where") == NODE_START_PUSH
         and bool(item.get("fixed_note"))
+        for item in pushes
+    )
+
+
+def recalled_in_view(view: dict[str, Any]) -> bool | None:
+    """从召回插件对一次会话的记录里看：报错以后有没有卡被插进来（节点开始时的固定提示不算）。"""
+    pushes = view.get("pushes")
+    if not isinstance(pushes, list):
+        return None
+    return any(
+        isinstance(item, dict)
+        and item.get("where") == STEP_PUSH
+        and (bool(item.get("records")) or bool(item.get("cards")))
         for item in pushes
     )
 

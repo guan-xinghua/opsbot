@@ -232,7 +232,10 @@ def _output(text: str, limit: int = 300) -> str:
 def case_text(run: ExamRun, trace: Trace | None) -> str:
     """给模型看的一份记录。"""
     lines = [
-        "### 一、代理收到的卡（节点开始时送给它的）",
+        # “报错以后才送卡”的运行：卡是经验服务在报错以后送出的，下面记的是它送出的文字
+        "### 一、代理收到的卡（报错以后由经验服务送给它的，文字如下）"
+        if run.condition is Condition.CARD_ON_ERROR
+        else "### 一、代理收到的卡（节点开始时送给它的）",
         run.card_text.rstrip(),
         "",
         "### 二、代理拿到的任务提示（节选）",

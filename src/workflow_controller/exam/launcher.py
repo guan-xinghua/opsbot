@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from workflow_controller.exam import card_service
+from workflow_controller.exam.card_service import CardServiceError
 from workflow_controller.exam.console import LaneConsole
 from workflow_controller.exam.lanes import (
     Card,
@@ -72,15 +74,22 @@ class ExamLauncher:
         number = lane.free_run_number(taken_numbers)
         work = lane.work_dir(number)
         note_card = card_for(condition, card, irrelevant_card(self.spec))
+        if condition is Condition.CARD_ON_ERROR:
+            _require_card_service(self.spec, lane, card.name if card else NO_CARD)
         lane.write_note(note_card)
         self.state.prepare(work)
         lane.write_hook_config(work)
-        result = console.create_run(self._body(work, condition, note_card))
+        # 标签里写上用的是哪张卡：“报错以后才送卡”时卡不在提示里，也要能从标签认出来
+        named = card if condition is Condition.CARD_ON_ERROR else note_card
+        result = console.create_run(self._body(work, condition, named))
         return Launch(
             lane=lane.name,
             condition=condition,
             number=number,
-            card=note_card.name if note_card else NO_CARD,
+            # “报错以后才送卡”的运行：提示里没有卡，但节点表里要记下是哪张卡（经验服务里带着的那张）
+            card=card.name
+            if condition is Condition.CARD_ON_ERROR and card is not None
+            else (note_card.name if note_card else NO_CARD),
             work_dir=work,
             run_id=str(result.get("run_id", "")),
             card_text=card.text if card else "",
@@ -104,3 +113,24 @@ class ExamLauncher:
             "label": label,
             "params": params,
         }
+
+
+def _require_card_service(spec: ExamSpec, lane: Lane, card: str) -> None:
+    """“报错以后才送卡”的运行发起以前，确认只带这张卡的经验服务在运行，这条线的插件接着它。"""
+    state = card_service.load(spec)
+    if state is None:
+        raise CardServiceError(
+            "还没有起只带这张卡的经验服务：先运行 workflow-controller-exam service start"
+        )
+    if not card_service.alive(state):
+        raise CardServiceError(
+            f"只带 {state.card} 的经验服务（进程 {state.pid}）已经不在了：先运行 service stop，再运行 service start"
+        )
+    if state.card != card:
+        raise CardServiceError(
+            f"运行要带的卡是 {card}，但经验服务里带着的是 {state.card}：先运行 service stop，再按这张卡运行 service start"
+        )
+    if lane.endpoint() != state.endpoint:
+        raise CardServiceError(
+            f"{lane.name} 的插件没有接在只带 {state.card} 的经验服务上：先运行 service stop，再运行 service start"
+        )

@@ -35,6 +35,8 @@ class Condition(StrEnum):
     NO_CARD = "no_card"
     CARD = "card"
     IRRELEVANT_CARD = "irrelevant_card"
+    # 卡不在节点开始时给：这条线的插件接着一个只带这张卡的经验服务，报错以后才由它送出
+    CARD_ON_ERROR = "card_on_error"
 
     @property
     def label(self) -> str:
@@ -42,10 +44,15 @@ class Condition(StrEnum):
         return _LABELS[self]
 
 
+# 三种情况每份考场定义都要有；第四种（报错以后才送卡）是可选的
+REQUIRED_CONDITIONS = (Condition.NO_CARD, Condition.CARD, Condition.IRRELEVANT_CARD)
+
+
 _LABELS = {
     Condition.NO_CARD: "不带卡",
     Condition.CARD: "带考卡",
     Condition.IRRELEVANT_CARD: "带无关的卡",
+    Condition.CARD_ON_ERROR: "报错以后才送卡",
 }
 
 
@@ -69,7 +76,8 @@ class ExamRun:
     pit_counts: dict[str, int] = field(default_factory=dict)
     work_dir: str = ""
     # 节点开始的固定提示有没有送到执行代理手里：True 送到了，False 没有，None 查不到
-    # （这条线的控制台不记得这次会话，例如重启过）
+    # （这条线的控制台不记得这次会话，例如重启过）。
+    # “报错以后才送卡”的运行记的是：经验服务有没有在报错以后把卡送进这个会话
     note_delivered: bool | None = None
     # 这次运行作废：发起错了（例如带的卡不对），出结论时不算。控制台仍然记得这次运行，
     # 每次读记录都会把它读回来，所以不能靠删掉这一行来去掉它

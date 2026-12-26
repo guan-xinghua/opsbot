@@ -26,6 +26,8 @@ from typing import Any
 import click
 import yaml
 
+from workflow_controller.exam import card_service
+from workflow_controller.exam.card_service import CardServiceError
 from workflow_controller.exam.checkpoints import (
     DEFAULT_SNAPSHOT_DIR,
     node_starts,
@@ -37,11 +39,13 @@ from workflow_controller.exam.console import (
     ConsoleUnavailableError,
     LaneConsole,
 )
+from workflow_controller.exam.contrast import contrast_rows
+from workflow_controller.exam.contrast import to_markdown as contrast_to_markdown
 from workflow_controller.exam.criteria import Criterion, Delivery, Status, format_verdict, judge
 from workflow_controller.exam.lanes import Card, Lane, NoteNotRegisteredError
 from workflow_controller.exam.launcher import ExamLauncher, Launch
 from workflow_controller.exam.ledger import Ledger, current_runs, to_markdown
-from workflow_controller.exam.model import Condition, ExamRun
+from workflow_controller.exam.model import REQUIRED_CONDITIONS, Condition, ExamRun
 from workflow_controller.exam.recall import check_recall
 from workflow_controller.exam.replay import ReplayUnavailableError
 from workflow_controller.exam.review import (
@@ -181,12 +185,22 @@ def snapshot(ctx: click.Context) -> None:
     multiple=True,
     type=click.Choice([*sorted(item.value for item in Condition), "all"]),
     default=("all",),
-    help="在哪几种情况下发起，可以写多次；默认三种都发",
+    help="在哪几种情况下发起，可以写多次；默认三种都发（报错以后才送卡要单独写，见 service）",
 )
 @click.option(
     "--card-file", type=click.Path(path_type=Path, exists=True, dir_okay=False), help="考卡的内容"
 )
 @click.option("--card-name", help="考卡的名字，记进节点表")
+@click.option(
+    "--card-pin-file",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="“报错以后才送卡”用：交给经验服务的那条记录（JSON，一张卡或几张卡的列表）",
+)
+@click.option(
+    "--card-text-file",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    help="“报错以后才送卡”用：经验服务会送出的文字（评审“代理有没有照卡做”时看它）；不写时用记录里的内容拼",
+)
 @click.option("--runs", default=1, type=click.IntRange(min=1), help="每种情况各发起几次")
 @click.pass_context
 def launch(
@@ -194,16 +208,32 @@ def launch(
     conditions: tuple[str, ...],
     card_file: Path | None,
     card_name: str | None,
+    card_pin_file: Path | None,
+    card_text_file: Path | None,
     runs: int,
 ) -> None:
-    """每种情况各发起几次运行；每次都先备好一份新的起始状态。"""
+    """每种情况各发起几次运行；每次都先备好一份新的起始状态。
+
+    “报错以后才送卡”（``card_on_error``）的运行要先运行 ``service start``：卡由只带这张卡的经验服务在报错以后送出，
+    提示里只有共用的说明。
+    """
     spec = _spec(ctx)
-    chosen = list(Condition) if "all" in conditions else [Condition(item) for item in conditions]
+    chosen = (
+        list(REQUIRED_CONDITIONS)
+        if "all" in conditions
+        else [Condition(item) for item in conditions]
+    )
     card = None
     if Condition.CARD in chosen:
         if card_file is None or not card_name:
             raise click.UsageError("带考卡的运行需要 --card-file 和 --card-name")
         card = Card(card_name, card_file.read_text(encoding="utf-8"))
+    if Condition.CARD_ON_ERROR in chosen:
+        if card_file is not None:
+            raise click.UsageError(
+                "“报错以后才送卡”的运行不要 --card-file：卡不放在提示里，用 --card-pin-file 交给经验服务"
+            )
+        card = _on_error_card(card_pin_file, card_name, card_text_file)
     ledger = Ledger(spec.ledger)
     state = build_starting_state(spec.starting_state)
     if not state.has_snapshot:
@@ -217,6 +247,8 @@ def launch(
                 result = launcher.launch(condition, card, taken)
             except NoteNotRegisteredError as error:
                 raise click.ClickException(str(error)) from error
+            except CardServiceError as error:
+                raise click.ClickException(str(error)) from error
             except ConsoleUnavailableError as error:
                 raise click.ClickException(
                     f"{error}；这条考场线的控制台没在运行，先运行 workflow-controller-exam prepare"
@@ -227,6 +259,77 @@ def launch(
                 f"{result.condition.label} 第 {result.number} 次：运行 {result.run_id or '（控制台没有返回编号）'}，"
                 f"目录 {result.work_dir}"
             )
+
+
+def _on_error_card(pin_file: Path | None, name: str | None, text_file: Path | None) -> Card:
+    """“报错以后才送卡”的运行记的是哪张卡：名字记进节点表，文字给评审看。卡本身在经验服务里。"""
+    if pin_file is None or not name:
+        raise click.UsageError("“报错以后才送卡”的运行需要 --card-pin-file 和 --card-name")
+    pin = card_service.select_pin(pin_file, name)
+    if text_file is not None:
+        return Card(name, text_file.read_text(encoding="utf-8"))
+    note = pin.get("note") or {}
+    return Card(
+        name,
+        "\n".join(str(note.get(key) or "") for key in ("title", "what", "learned")).strip(),
+    )
+
+
+@exam.group("service")
+def service() -> None:
+    """“报错以后才送卡”用的经验服务：只带一张卡，考场线的插件接着它。"""
+
+
+@service.command("start")
+@click.option(
+    "--card-pin-file",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    required=True,
+    help="交给经验服务的记录（JSON，一张卡或几张卡的列表）",
+)
+@click.option("--card-name", required=True, help="这张卡的名字，记进节点表")
+@click.pass_context
+def service_start(ctx: click.Context, card_pin_file: Path, card_name: str) -> None:
+    """起一个只带这张卡的经验服务，把考场线的插件接到它上面（会重启这条线的控制台）。"""
+    spec = _spec(ctx)
+    try:
+        state = card_service.start(
+            spec, card_service.select_pin(card_pin_file, card_name), card_name
+        )
+    except CardServiceError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(
+        f"经验服务已起来，只带着 {card_name}（进程 {state.pid}）；{state.lane} 的插件已接上，控制台已重启"
+    )
+
+
+@service.command("status")
+@click.pass_context
+def service_status(ctx: click.Context) -> None:
+    """看只带一张卡的经验服务在不在，这条线的插件接在哪里。"""
+    spec = _spec(ctx)
+    state = card_service.load(spec)
+    if state is None:
+        click.echo("没有记着正在运行的服务")
+        return
+    click.echo(
+        f"带着 {state.card} 的服务（进程 {state.pid}）{'在运行' if card_service.alive(state) else '已经不在了'}；"
+        f"目录 {state.root}"
+    )
+    if Condition.CARD_ON_ERROR in spec.lanes:
+        lane = Lane(spec, spec.lanes[Condition.CARD_ON_ERROR])
+        click.echo(f"{lane.name} 的插件接着：{lane.endpoint() or '（没有接）'}")
+
+
+@service.command("stop")
+@click.pass_context
+def service_stop(ctx: click.Context) -> None:
+    """停掉服务，把插件改回原来的接法（会重启这条线的控制台）。"""
+    spec = _spec(ctx)
+    try:
+        click.echo(card_service.stop(spec))
+    except CardServiceError as error:
+        raise click.ClickException(str(error)) from error
 
 
 def require_free_space(spec: ExamSpec) -> None:
@@ -407,6 +510,36 @@ def _recall_criterion(
         click.echo("\n".join(checked.evidence()))
         click.echo()
     return checked.criterion()
+
+
+@exam.command("contrast")
+@click.option("--card", required=True, help="考卡的名字，和发起时 --card-name 一致")
+@click.option(
+    "--pit",
+    "pit_names",
+    multiple=True,
+    help="要并排看的坑；不写时看考场定义里的每一个",
+)
+@click.option("--out", type=click.Path(path_type=Path), help="把对照表写到这个文件")
+@click.pass_context
+def contrast(ctx: click.Context, card: str, pit_names: tuple[str, ...], out: Path | None) -> None:
+    """“送卡的时机”对照：这张卡在节点开始时给、报错以后才给、不给，代理的表现差在哪里。
+
+    先把节点表更新一遍，只用和现在的起始状态、模型一致、并且已经跑完的行。
+    """
+    spec = _spec(ctx)
+    state = build_starting_state(spec.starting_state)
+    refresh(spec)
+    runs = [
+        run
+        for run in current_runs(Ledger(spec.ledger).load(), state.version, spec.run.model)
+        if run.status in FINISHED_RUN_STATUSES
+    ]
+    pits = list(pit_names) or [pit.name for pit in spec.pits]
+    text = contrast_to_markdown(contrast_rows(runs, card, pits), card, pits)
+    click.echo(text)
+    if out is not None:
+        out.write_text(text + "\n", encoding="utf-8")
 
 
 @exam.command("review")

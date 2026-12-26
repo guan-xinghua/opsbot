@@ -24,7 +24,7 @@ from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
 from workflow_controller.exam.ledger import Ledger
-from workflow_controller.exam.model import NO_CARD, Condition
+from workflow_controller.exam.model import NO_CARD, REQUIRED_CONDITIONS, Condition
 from workflow_controller.exam.spec import load_spec
 
 from tests.exam.conftest import (
@@ -221,7 +221,7 @@ def test_launch_starts_each_condition_with_its_own_card_and_a_fresh_state(
     ]
     assert {run.state_version for run in rows} == {FakeState.version}
     assert {run.model for run in rows} == {"model-a"}
-    for body, condition in zip(console, list(Condition), strict=True):
+    for body, condition in zip(console, list(REQUIRED_CONDITIONS), strict=True):
         work = body["work_dir"]
         hook = json.loads((Path(work) / ".opencode/opencode.json").read_text())["plugin"][0][1]
         assert hook == {"url": f"http://localhost:{spec.lanes[condition].hook_port}"}

@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
-from workflow_controller.exam.card_note import PROJECT, RECORD_REF
+from workflow_controller.exam.card_note import PROJECT
 from workflow_controller.plugins.crowdmemory.client import IngressClient
 
 HOST_ID = "exam-replay"
@@ -106,6 +106,35 @@ class ReplayUnavailableError(RuntimeError):
     """重放服务起不来，或者考场定义里没有说用哪个 Python 起它。"""
 
 
+def _record_refs(value: Any) -> tuple[str, ...]:
+    """经验服务回答里送出的记录号：可能是一个字符串，也可能是一列。"""
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, (list, tuple)):
+        return tuple(
+            str(item.get("record_ref") if isinstance(item, dict) else item) for item in value
+        )
+    return ()
+
+
+def _withheld(value: Any, refs: tuple[str, ...]) -> bool:
+    """经验服务有没有扣留这些记录中的一条。
+
+    回答里的 ``withheld`` 有两种写法：一列带 ``record_ref`` 的条目，或者只是一个数字。
+    是数字时只有在服务只带一条记录的情况下才能确定扣留的就是它；带了好几条记录时分不清是哪一条，不算。
+    """
+    if isinstance(value, (list, tuple)):
+        return any(
+            str(item.get("record_ref") if isinstance(item, dict) else item) in refs
+            for item in value
+        )
+    if isinstance(value, dict):
+        return str(value.get("record_ref")) in refs
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value > 0 and len(refs) == 1
+    return False
+
+
 @dataclass(frozen=True)
 class Answer:
     """经验服务对一次失败的回答。``account`` 是它自己的说法（``recall`` 那一部分），原样留着。"""
@@ -134,12 +163,15 @@ class ReplayHost:
     def __init__(self, python: Path, scratch_dir: Path) -> None:
         self._python = python
         self._scratch_dir = scratch_dir
+        # 这个服务带着的记录的记录号：判断“送出了没有”“扣留了没有”都拿它对
+        self._refs: tuple[str, ...] = ()
         self._root: Path | None = None
         self._process: subprocess.Popen[bytes] | None = None
         self._log: Path | None = None
 
     def start(self, pins: Sequence[dict[str, Any]]) -> None:
         """起服务，等到它能回答为止；起不来时说明原因（带上服务日志的末尾）。"""
+        self._refs = tuple(str(pin.get("record_ref") or "") for pin in pins)
         if not self._python.is_file():
             raise ReplayUnavailableError(
                 f"考场定义里 replay.python 指的 Python 不存在：{self._python}"
@@ -237,15 +269,18 @@ class ReplayHost:
                 return self._failed(asked.code, asked.message)
             result = asked.result or {}
             inject = result.get("inject") or {}
-            refs = tuple(inject.get("record_refs") or ())
+            pushed_refs = _record_refs(inject.get("record_refs"))
             account = result.get("recall") or {}
+            account = account if isinstance(account, dict) else {}
             return Answer(
                 outcome=str(account.get("outcome") or ""),
-                pushed=RECORD_REF in refs,
-                withheld=any(
-                    item.get("record_ref") == RECORD_REF for item in account.get("withheld") or ()
+                # 回答里没列记录号时，只带一条记录的服务说“送出了”就是在说这条记录
+                pushed=any(ref in pushed_refs for ref in self._refs)
+                or (
+                    not pushed_refs and account.get("outcome") == "pushed" and len(self._refs) == 1
                 ),
-                account=account if isinstance(account, dict) else {},
+                withheld=_withheld(account.get("withheld"), self._refs),
+                account=account,
             )
         finally:
             await client.send(

@@ -199,6 +199,13 @@ def test_an_irrelevant_card_run_without_the_recorded_text_takes_it_from_the_sett
     assert irrelevant.card_text == spec.irrelevant_card.read_text(encoding="utf-8")
     assert not irrelevant.followed
 
+    # 以前因为没记原文被记成“评审不了”的，补上原文后重新排进评审
+    marked = [
+        replace(run, followed=UNKNOWN, review="发起时没有记下卡的原文，评审不了") for run in rows
+    ]
+    reopened, _ = collect(spec, marked)
+    assert not any(run.followed for run in reopened if run.condition is Condition.IRRELEVANT_CARD)
+
 
 def test_traces_come_from_the_executor_session_of_each_run(settings_file) -> None:
     spec = open_exam(load_settings(settings_file), "gen-golden")

@@ -30,7 +30,8 @@ from workflow_controller.exam.lanes import (
     write_single_node_workflow,
 )
 from workflow_controller.exam.model import Condition
-from workflow_controller.exam.spec import load_spec
+from workflow_controller.exam.settings import load_settings
+from workflow_controller.exam.steps import open_exam
 
 
 def test_note_without_card_is_the_common_note_and_with_card_appends_the_card() -> None:
@@ -52,9 +53,9 @@ def test_each_condition_gets_its_own_card() -> None:
         card_for(Condition.CARD, None, other)
 
 
-def test_exam_workflow_keeps_the_node_and_drops_its_dependencies(spec_file) -> None:
+def test_exam_workflow_keeps_the_node_and_drops_its_dependencies(settings_file) -> None:
     target = write_single_node_workflow(
-        spec_file.parent / "full.yaml", "gen-golden", spec_file.parent / "w.yaml"
+        settings_file.parent / "full.yaml", "gen-golden", settings_file.parent / "w.yaml"
     )
     program = yaml.safe_load(target.read_text(encoding="utf-8"))
 
@@ -63,17 +64,17 @@ def test_exam_workflow_keeps_the_node_and_drops_its_dependencies(spec_file) -> N
     assert program["nodes"] == [{"id": "gen-golden", "prompt": "b"}]
 
 
-def test_exam_workflow_needs_exactly_one_node_with_that_name(spec_file) -> None:
+def test_exam_workflow_needs_exactly_one_node_with_that_name(settings_file) -> None:
     with pytest.raises(ValueError, match="现在有 0 个"):
         write_single_node_workflow(
-            spec_file.parent / "full.yaml", "missing", spec_file.parent / "w.yaml"
+            settings_file.parent / "full.yaml", "missing", settings_file.parent / "w.yaml"
         )
 
 
 def test_registering_the_note_keeps_other_settings_and_rewrites_only_when_it_changes(
-    spec_file,
+    settings_file,
 ) -> None:
-    spec = load_spec(spec_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     lane = Lane(spec, spec.lanes[Condition.CARD])
     lane.plugin_config.write_text(
         "# 这条线的插件配置\nenabled: true\nendpoint: http://x\n", encoding="utf-8"
@@ -91,8 +92,11 @@ def test_registering_the_note_keeps_other_settings_and_rewrites_only_when_it_cha
     assert saved["node_start_notes_by_tag"] == {"gen-golden": str(lane.note_path)}
 
 
-def test_a_note_holds_the_common_text_and_then_the_card(spec_file) -> None:
-    lane = Lane(load_spec(spec_file), load_spec(spec_file).lanes[Condition.CARD])
+def test_a_note_holds_the_common_text_and_then_the_card(settings_file) -> None:
+    lane = Lane(
+        open_exam(load_settings(settings_file), "gen-golden"),
+        open_exam(load_settings(settings_file), "gen-golden").lanes[Condition.CARD],
+    )
     lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)
     lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
     lane.register_note()
@@ -104,9 +108,9 @@ def test_a_note_holds_the_common_text_and_then_the_card(spec_file) -> None:
     assert note.read_text(encoding="utf-8").endswith("不要扫整个运行目录\n")
 
 
-def test_launching_refuses_a_lane_whose_note_was_never_registered(spec_file) -> None:
+def test_launching_refuses_a_lane_whose_note_was_never_registered(settings_file) -> None:
     """插件只在控制台启动时读登记；没登记就发起，代理收不到提示。"""
-    spec = load_spec(spec_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     lane = Lane(spec, spec.lanes[Condition.IRRELEVANT_CARD])
     lane.plugin_config.write_text("enabled: true\n", encoding="utf-8")
 
@@ -114,8 +118,8 @@ def test_launching_refuses_a_lane_whose_note_was_never_registered(spec_file) -> 
         lane.write_note(None)
 
 
-def test_lane_refuses_to_write_a_note_before_the_environment_has_built_it(spec_file) -> None:
-    spec = load_spec(spec_file)
+def test_lane_refuses_to_write_a_note_before_the_environment_has_built_it(settings_file) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     lane = Lane(spec, spec.lanes[Condition.IRRELEVANT_CARD])
     lane.plugin_config.unlink()
 
@@ -123,12 +127,17 @@ def test_lane_refuses_to_write_a_note_before_the_environment_has_built_it(spec_f
         lane.write_note(None)
 
 
-def test_irrelevant_card_is_named_after_its_file(spec_file) -> None:
-    assert irrelevant_card(load_spec(spec_file)) == Card("无关卡:irrelevant", "要用相对导入")
+def test_irrelevant_card_is_named_after_its_file(settings_file) -> None:
+    assert irrelevant_card(open_exam(load_settings(settings_file), "gen-golden")) == Card(
+        "无关卡:irrelevant", "要用相对导入"
+    )
 
 
-def test_work_dir_number_skips_what_is_recorded_or_left_on_disk(spec_file) -> None:
-    lane = Lane(load_spec(spec_file), load_spec(spec_file).lanes[Condition.NO_CARD])
+def test_work_dir_number_skips_what_is_recorded_or_left_on_disk(settings_file) -> None:
+    lane = Lane(
+        open_exam(load_settings(settings_file), "gen-golden"),
+        open_exam(load_settings(settings_file), "gen-golden").lanes[Condition.NO_CARD],
+    )
     lane.work_dir(2).mkdir(parents=True)
 
     assert lane.work_dir(3).name == "exam-gen-golden-exam-a_3"
@@ -136,9 +145,9 @@ def test_work_dir_number_skips_what_is_recorded_or_left_on_disk(spec_file) -> No
 
 
 def test_hook_config_sends_the_agent_to_this_lane_and_keeps_provider_options(
-    spec_file, tmp_path
+    settings_file, tmp_path
 ) -> None:
-    spec = load_spec(spec_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     lane = Lane(spec, spec.lanes[Condition.NO_CARD])
     work = tmp_path / "work"
     work.mkdir()

@@ -12,25 +12,131 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""考场线：提示怎么写、插件配置怎么指、工作流和运行目录怎么准备。"""
+"""考场线：怎么建一条、提示怎么写、插件配置怎么指、工作流和运行目录怎么准备。"""
 
 from __future__ import annotations
 
 import json
+import re
+import shutil
+import socket
+import stat
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from workflow_controller.exam.model import Condition
+from workflow_controller.exam.spec import LaneSpec
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from workflow_controller.exam.spec import ExamSpec, LaneSpec
+    from workflow_controller.exam.settings import ExamSettings
+    from workflow_controller.exam.spec import ExamSpec
 
 # 固定提示里放在卡片前面的那句说明
 CARD_INTRO = "写这个节点的产物时要守住的一条（和任务说明冲突时以任务说明为准）"
+
+
+# 一条线的目录里要有这些子目录
+LANE_PARTS = ("console", "logs", "tmp", "runs", "cache", "xdg", "settings/plugins/crowdmemory")
+
+# 这条线的召回插件的配置：不接经验服务，只给节点开始的固定提示
+PLUGIN_CONFIG = {
+    "enabled": True,
+    "endpoint": "",
+    "project": "work",
+    "inject": True,
+    "timeout_seconds": 2.0,
+    "write_notes": False,
+    "node_start_push": False,
+}
+
+
+class LaneNotBuiltError(FileNotFoundError):
+    """这条线还没有建好，也没法建。"""
+
+
+def read_ports(home: Path) -> tuple[int, int] | None:
+    """一条线的目录里 ``ports`` 文件记的两个端口（控制台端口、钩子端口）；没有这个文件时为 None。"""
+    ports_file = home / "ports"
+    if not ports_file.is_file():
+        return None
+    parts = ports_file.read_text(encoding="utf-8").split()
+    if len(parts) < 2 or not all(part.isdigit() for part in parts[:2]):
+        raise ValueError(f"{ports_file} 里不是两个数字（控制台端口、钩子端口）")
+    return int(parts[0]), int(parts[1])
+
+
+def free_port(first: int, taken: set[int]) -> int:
+    """从 ``first`` 起，找一个没人记下、本机也绑得住的端口。"""
+    port = first
+    while port in taken or not _bindable(port):
+        port += 1
+    return port
+
+
+def _bindable(port: int) -> bool:
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def taken_ports(lanes_root: Path) -> set[int]:
+    """``lanes_root`` 下各条线的 ``ports`` 文件里已经记下的端口。"""
+    taken: set[int] = set()
+    if not lanes_root.is_dir():
+        return taken
+    for ports_file in lanes_root.glob("*/ports"):
+        recorded = read_ports(ports_file.parent)
+        if recorded:
+            taken.update(recorded)
+    return taken
+
+
+def create_lane(settings: ExamSettings, lane: str) -> LaneSpec:
+    """建一条新的考场线：目录、端口、控制台设置、模型供应商设置和插件配置。
+
+    控制台设置和模型供应商的设置从 ``settings.lane_template`` 那条线抄（只把项目目录换成这条线自己的）；
+    插件不接经验服务，只给节点开始的固定提示。端口从 ``settings`` 写的起始端口往后找没用过的。
+    """
+    template = settings.lane_template
+    if template is None or not (template / "console/workflow-controller-config.yaml").is_file():
+        raise LaneNotBuiltError(
+            f"考场线 {lane} 还没有建好，机器设置里的 lane_template（{template}）也不是一条建好的线，建不了"
+        )
+    taken = taken_ports(settings.lanes_root)
+    web_port, hook_port = (
+        free_port(settings.first_web_port, taken),
+        free_port(settings.first_hook_port, taken),
+    )
+    home = settings.lanes_root / lane
+    for part in LANE_PARTS:
+        (home / part).mkdir(parents=True, exist_ok=True)
+    (home / "ports").write_text(f"{web_port} {hook_port}\n", encoding="utf-8")
+    config = (template / "console/workflow-controller-config.yaml").read_text(encoding="utf-8")
+    (home / "console/workflow-controller-config.yaml").write_text(
+        re.sub(r"^project_dir:.*$", f"project_dir: {home / 'runs'}", config, flags=re.M),
+        encoding="utf-8",
+    )
+    # 模型供应商的设置带着密钥：只给本用户读写
+    for name in ("settings.conf", "auth_state.json"):
+        source = template / "settings" / name
+        if source.is_file():
+            shutil.copy2(source, home / "settings" / name)
+            (home / "settings" / name).chmod(stat.S_IRUSR | stat.S_IWUSR)
+    plugin = {**PLUGIN_CONFIG, "node_start_notes_file": str(settings.common_note)}
+    config_text = yaml.safe_dump(plugin, allow_unicode=True, sort_keys=False)
+    (home / "settings/plugins/crowdmemory/config.yaml").write_text(
+        f"# 考场线：不接经验服务（endpoint 留空），只给节点开始的固定提示\n{config_text}",
+        encoding="utf-8",
+    )
+    return LaneSpec(lane, web_port, hook_port)
 
 
 def write_single_node_workflow(source: Path, node: str, target: Path) -> Path:
@@ -177,8 +283,9 @@ class Lane:
     def _read_plugin_config(self) -> tuple[list[str], dict[str, Any]]:
         """这条线的插件配置：注释行，和去掉注释以后的设置。"""
         if not self.plugin_config.is_file():
-            raise FileNotFoundError(
-                f"这条考场线还没有建好，找不到插件配置：{self.plugin_config}（考场线由运行环境建好，再交给考场）"
+            raise LaneNotBuiltError(
+                f"这条考场线还没有建好，找不到插件配置：{self.plugin_config}"
+                "（机器设置里写上 lane_template，考场会自己建线）"
             )
         text = self.plugin_config.read_text(encoding="utf-8")
         comments = [line for line in text.splitlines() if line.startswith("#")]
@@ -193,7 +300,7 @@ class Lane:
     def write_hook_config(self, work: Path) -> Path:
         """在运行目录里写下助手的配置：向这条线的控制台报到，以及模型供应商的设置。"""
         if self.spec.run.hook_plugin is None:
-            raise ValueError("考场定义里 run.hook_plugin 没有填，助手不知道向哪条线的控制台报到")
+            raise ValueError("机器设置里 run.hook_plugin 没有填，助手不知道向哪条线的控制台报到")
         config: dict[str, Any] = {
             "$schema": "https://opencode.ai/config.json",
             "plugin": [
@@ -231,7 +338,7 @@ def card_for(condition: Condition, card: Card | None, irrelevant: Card) -> Card 
 
 
 def irrelevant_card(spec: ExamSpec) -> Card:
-    """考场定义里那张无关的卡。"""
+    """机器设置里那张无关的卡。"""
     return Card(
         f"无关卡:{spec.irrelevant_card.stem}", spec.irrelevant_card.read_text(encoding="utf-8")
     )

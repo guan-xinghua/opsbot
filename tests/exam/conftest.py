@@ -23,12 +23,14 @@ import pytest
 import yaml
 
 import workflow_controller.exam.cli as cli
-from workflow_controller.exam.card_note import published_note
+import workflow_controller.exam.pipeline as pipeline
+from workflow_controller.exam.cards import ExamCard
 from workflow_controller.exam.model import NO_CARD, Condition, ExamRun
 from workflow_controller.exam.recall import Moment, RecallCheck
 from workflow_controller.exam.replay import Answer
 from workflow_controller.exam.run_reader import FailedCall
-from workflow_controller.exam.spec import load_spec
+from workflow_controller.exam.settings import load_settings
+from workflow_controller.exam.steps import open_exam
 from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
 PIT = "UnicodeDecodeError"
@@ -80,6 +82,11 @@ def make_run(
         ),
         followed=_followed(condition, followed),
         violated=violated if condition is Condition.CARD else "",
+        pit=PIT if condition is Condition.CARD and card in ("", CARD) else "",
+        pit_pattern="UnicodeDecodeError: 'utf-8' codec" if condition is Condition.CARD else "",
+        card_pin={"record_ref": "exam-card", "note": {"title": CARD}}
+        if condition is Condition.CARD
+        else {},
     )
 
 
@@ -109,13 +116,16 @@ def full_table(**overrides: Any) -> list[ExamRun]:
 
 
 @pytest.fixture
-def spec_file(tmp_path):
-    """一份能用的考场定义；三条线的目录也建好。"""
+def settings_file(tmp_path):
+    """一份能用的机器设置；考 gen-golden 这个步骤的三条线也建好。"""
     lanes = tmp_path / "lanes"
     for name in ("exam-a", "exam-b", "exam-c"):
         config = lanes / name / "settings/plugins/crowdmemory/config.yaml"
         config.parent.mkdir(parents=True)
         config.write_text("enabled: true\n", encoding="utf-8")
+        (lanes / name / "ports").write_text(
+            f"{18660 + 'abc'.index(name[-1])} {18860 + 'abc'.index(name[-1])}\n", encoding="utf-8"
+        )
     (tmp_path / "notes").mkdir()
     (tmp_path / "cards").mkdir()
     (tmp_path / "notes/common.md").write_text("共用的说明", encoding="utf-8")
@@ -135,35 +145,35 @@ def spec_file(tmp_path):
         ),
         encoding="utf-8",
     )
-    (tmp_path / "exam.yaml").write_text(
+    (tmp_path / "exam-settings.yaml").write_text(
         yaml.safe_dump(
             {
-                "node": "gen-golden",
                 "lanes_root": "lanes",
-                "ledger": "ledger/gen-golden.jsonl",
-                "generated_dir": "generated",
+                "ledger_root": "ledger",
+                "generated_root": "generated",
                 "workflow": "full.yaml",
                 "common_note": "notes/common.md",
                 "irrelevant_card": "cards/irrelevant.md",
-                "lanes": {
-                    condition.value: {
-                        "lane": name,
-                        "web_port": 18660 + index,
-                        "hook_port": 18860 + index,
-                    }
-                    for index, (condition, name) in enumerate(
-                        (
-                            (Condition.NO_CARD, "exam-a"),
-                            (Condition.CARD, "exam-b"),
-                            (Condition.IRRELEVANT_CARD, "exam-c"),
-                        )
-                    )
-                },
-                "pits": [{"name": PIT, "pattern": "UnicodeDecodeError: 'utf-8' codec"}],
                 "starting_state": {
-                    "source": "source/run-1",
-                    "snapshot_dir": "snapshots/gen-golden",
+                    "snapshot_root": "snapshots",
+                    "directories": {"gen-golden": "source/run-1"},
                     "exclude": [".opencode"],
+                },
+                "lanes": {
+                    "gen-golden": {
+                        condition.value: {
+                            "lane": name,
+                            "web_port": 18660 + index,
+                            "hook_port": 18860 + index,
+                        }
+                        for index, (condition, name) in enumerate(
+                            (
+                                (Condition.NO_CARD, "exam-a"),
+                                (Condition.CARD, "exam-b"),
+                                (Condition.IRRELEVANT_CARD, "exam-c"),
+                            )
+                        )
+                    }
                 },
                 "run": {
                     "model": "model-a",
@@ -184,7 +194,7 @@ def spec_file(tmp_path):
         ),
         encoding="utf-8",
     )
-    return tmp_path / "exam.yaml"
+    return tmp_path / "exam-settings.yaml"
 
 
 def write_databases(
@@ -292,9 +302,8 @@ __all__ = [
     "PIT_LINE",
     "call",
     "full_table",
-    "load_spec",
     "make_run",
-    "spec_file",
+    "settings_file",
     "text",
     "tool",
     "write_databases",
@@ -303,11 +312,12 @@ __all__ = [
 
 @pytest.fixture
 def recall_passed(monkeypatch):
-    """“自己的坑能召回自己”在出结论的命令里当作通过：别的条目的测试不关心它怎么对（见 test_recall.py）。"""
+    """“自己的坑能召回自己”在出结论时当作通过：别的条目的测试不关心它怎么对（见 test_recall.py）。"""
+    card = ExamCard.candidate(
+        "## 测试用的卡\n\n- 会遇到什么：`" + PIT_LINE + "`\n- 怎么做：换个做法", "gen-golden", CARD
+    )
     checked = RecallCheck(
-        note=published_note(
-            "## 测试用的卡\n\n- 会遇到什么：`" + PIT_LINE + "`\n- 怎么做：换个做法"
-        ),
+        card=card,
         moments=(
             Moment(
                 FailedCall("executor", failed_call("bash", "python3 -c check", PIT_LINE)),
@@ -317,7 +327,9 @@ def recall_passed(monkeypatch):
         unreadable=(),
         unreported=0,
     )
-    monkeypatch.setattr(cli, "check_recall", lambda *args: checked)
+    monkeypatch.setattr(
+        pipeline, "ask_service", lambda spec, runs, card, version: (card, checked.criterion())
+    )
     return checked
 
 
@@ -332,7 +344,7 @@ class FakeState:
 
 
 @pytest.fixture
-def console(monkeypatch, spec_file) -> list[dict]:
+def console(monkeypatch, settings_file) -> list[dict]:
     """假的控制台：记下每次发起的请求，按顺序返回运行编号。"""
     bodies = []
 
@@ -341,8 +353,8 @@ def console(monkeypatch, spec_file) -> list[dict]:
         return {"run_id": f"run{len(bodies)}"}
 
     monkeypatch.setattr(cli.LaneConsole, "create_run", create)
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
-    spec = load_spec(spec_file)
+    monkeypatch.setattr(pipeline, "build_starting_state", lambda spec: FakeState())
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     for lane_spec in spec.lanes.values():
         lane = cli.Lane(spec, lane_spec)
         lane.plugin_config.parent.mkdir(parents=True, exist_ok=True)

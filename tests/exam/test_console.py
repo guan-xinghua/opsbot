@@ -6,11 +6,14 @@ import pytest
 
 from workflow_controller.exam.console import ConsoleUnavailableError, LaneConsole
 from workflow_controller.exam.model import Condition
-from workflow_controller.exam.spec import load_spec
+from workflow_controller.exam.settings import load_settings
+from workflow_controller.exam.steps import open_exam
 
 
-def test_console_scripts_get_the_real_paths_inside_each_argument(spec_file, monkeypatch) -> None:
-    spec = load_spec(spec_file)
+def test_console_scripts_get_the_real_paths_inside_each_argument(
+    settings_file, monkeypatch
+) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     console = LaneConsole(spec, spec.lanes[Condition.NO_CARD])
     commands = []
     monkeypatch.setattr(
@@ -34,8 +37,8 @@ def test_console_scripts_get_the_real_paths_inside_each_argument(spec_file, monk
     assert all("{lanes_root}" not in " ".join(command) for command in commands)
 
 
-def test_a_failed_start_reports_the_last_line_of_the_script(spec_file, monkeypatch) -> None:
-    spec = load_spec(spec_file)
+def test_a_failed_start_reports_the_last_line_of_the_script(settings_file, monkeypatch) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     console = LaneConsole(spec, spec.lanes[Condition.NO_CARD])
     monkeypatch.setattr(
         subprocess,
@@ -49,8 +52,8 @@ def test_a_failed_start_reports_the_last_line_of_the_script(spec_file, monkeypat
         console.start()
 
 
-def test_an_unanswered_console_is_not_healthy(spec_file) -> None:
-    spec = load_spec(spec_file)
+def test_an_unanswered_console_is_not_healthy(settings_file) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     console = LaneConsole(spec, spec.lanes[Condition.NO_CARD])
 
     assert console.healthy() is False

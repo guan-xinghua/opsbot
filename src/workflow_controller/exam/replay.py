@@ -16,7 +16,7 @@
 
 考场自己不判断一张卡能不能被召回。判断是经验服务（CrowdMemory）的事，所以考场把经验服务本身请来回答：
 临时起一个只带这一张卡的经验服务（CrowdMemory 的重放功能 ``serve-dev --seed-records``，不上传、不连任何
-卡库，考场定义里 ``replay.python`` 指定的 Python 里装着它），把坑出现时每一次失败的工具调用按插件上报
+卡库，机器设置里 ``replay.python`` 指定的 Python 里装着它），把坑出现时每一次失败的工具调用按插件上报
 时的样子发给它，再像插件那样问它要卡，看它的回答里有没有这张卡。
 
 做法和插件处理一次失败一样（``plugins/crowdmemory/plugin.py``）：开一个会话，上报一次 ``tool.result``，
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 
     from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
-from workflow_controller.exam.card_note import PROJECT
+from workflow_controller.exam.cards import CANDIDATE_PROJECT as PROJECT
 from workflow_controller.plugins.crowdmemory.client import IngressClient
 
 HOST_ID = "exam-replay"
@@ -103,7 +103,7 @@ def spawn_service(
 
 
 class ReplayUnavailableError(RuntimeError):
-    """重放服务起不来，或者考场定义里没有说用哪个 Python 起它。"""
+    """重放服务起不来，或者机器设置里没有说用哪个 Python 起它。"""
 
 
 def _record_refs(value: Any) -> tuple[str, ...]:
@@ -146,6 +146,8 @@ class Answer:
     account: dict[str, Any]
     # 这次没问成时说明了原因
     failed: str = ""
+    # 经验服务送出卡时给代理的文字（送出了才有）
+    text: str = ""
 
     @property
     def said(self) -> str:
@@ -174,7 +176,7 @@ class ReplayHost:
         self._refs = tuple(str(pin.get("record_ref") or "") for pin in pins)
         if not self._python.is_file():
             raise ReplayUnavailableError(
-                f"考场定义里 replay.python 指的 Python 不存在：{self._python}"
+                f"机器设置里 replay.python 指的 Python 不存在：{self._python}"
             )
         self._scratch_dir.mkdir(parents=True, exist_ok=True)
         self._root = Path(tempfile.mkdtemp(prefix="exam-replay-", dir=self._scratch_dir))
@@ -281,6 +283,7 @@ class ReplayHost:
                 ),
                 withheld=_withheld(account.get("withheld"), self._refs),
                 account=account,
+                text=str(inject.get("text") or ""),
             )
         finally:
             await client.send(

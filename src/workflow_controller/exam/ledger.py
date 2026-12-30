@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 from dataclasses import replace
 
+from workflow_controller.exam.cards import Pit
 from workflow_controller.exam.model import Condition, ExamRun, decode_run, encode_run
 from workflow_controller.exam.review import UNKNOWN
 
@@ -94,6 +95,15 @@ class Ledger:
             for run in self.load()
             if run.lane == lane and run_number(run) is not None
         }
+
+
+def pits_of(runs: Iterable[ExamRun]) -> tuple[Pit, ...]:
+    """节点表里记下的全部坑：带考卡的运行发起时记下的那一些，按名字去重。"""
+    found: dict[str, Pit] = {}
+    for run in runs:
+        if run.pit and run.pit_pattern and run.pit not in found:
+            found[run.pit] = Pit(run.pit, run.pit_pattern)
+    return tuple(found.values())
 
 
 def delivered_label(run: ExamRun) -> str:

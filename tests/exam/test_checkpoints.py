@@ -19,13 +19,15 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
 from workflow_controller.exam.checkpoints import node_starts, read_checkpoints, run_work_dir
 from workflow_controller.exam.ledger import Ledger
 from workflow_controller.exam.model import Condition
-from workflow_controller.exam.spec import load_spec
+from workflow_controller.exam.settings import load_settings
+from workflow_controller.exam.steps import open_exam
 
 from tests.exam.conftest import make_run
 
@@ -157,51 +159,53 @@ def test_a_console_without_the_checkpoint_table_reads_as_empty(tmp_path) -> None
     assert run_work_dir(_console(tmp_path), "run1") == "/lanes/lane/runs/full_1"
 
 
-def test_cli_lists_checkpoints_and_prints_the_source_of_one_node(tmp_path) -> None:
+def test_cli_lists_checkpoints_and_prints_the_source_of_one_node(settings_file, tmp_path) -> None:
+    """机器设置指着一次完整运行：不写 --node 列出全部检查点，写了就给出那个节点开始前的一张。"""
     path = _console(tmp_path)
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    raw["starting_state"] = {
+        "snapshot_root": "snapshots",
+        "checkpoints": {"events_db": str(path), "run_id": "run1"},
+    }
+    settings_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    args = ["--settings", str(settings_file), "checkpoints"]
 
-    listing = CliRunner().invoke(
-        cli.exam, ["checkpoints", "--events-db", str(path), "--run-id", "run1"]
-    )
+    listing = CliRunner().invoke(cli.exam, args)
     assert listing.exit_code == 0, listing.output
     assert "检查点 7 个：拍成 6 个，没拍成 1 个" in listing.output
     assert "| b | cp0 | 40.0 秒 | r1 |" in listing.output
 
-    source = CliRunner().invoke(
-        cli.exam,
-        ["checkpoints", "--events-db", str(path), "--run-id", "run1", "--node", "c"],
-    )
+    source = CliRunner().invoke(cli.exam, [*args, "--node", "c"])
     assert source.exit_code == 0, source.output
     assert "git_ref: r4" in source.output
     assert "snapshot_dir: /lanes/lane/runs/full_1/.workflow-controller/snapshots" in source.output
 
-    missing = CliRunner().invoke(
-        cli.exam, ["checkpoints", "--events-db", str(path), "--run-id", "run1", "--node", "a"]
-    )
+    missing = CliRunner().invoke(cli.exam, [*args, "--node", "a"])
     assert missing.exit_code != 0
     assert "没有找到节点 a 开始之前的检查点" in missing.output
 
-    without_run = CliRunner().invoke(
-        cli.exam, ["checkpoints", "--events-db", str(path), "--node", "c"]
-    )
-    assert without_run.exit_code != 0
-    assert "请同时写 --run-id" in without_run.output
+
+def test_a_command_without_a_settings_file_says_so(tmp_path, monkeypatch) -> None:
+    """找不到机器设置时给一句话，不打印程序错误。"""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("WORKFLOW_CONTROLLER_EXAM_SETTINGS", raising=False)
+
+    result = CliRunner().invoke(cli.exam, ["status", "--node", "gen-golden"])
+
+    assert result.exit_code == 2
+    assert "读不了机器设置" in result.output
+    assert "Traceback" not in result.output
 
 
-def test_commands_that_need_the_definition_say_so_when_it_is_missing(spec_file) -> None:
-    result = CliRunner().invoke(cli.exam, ["status"])
-
-    assert result.exit_code != 0
-    assert "请加上 --spec" in result.output
-
-
-@pytest.mark.usefixtures("spec_file")
-def test_prune_skips_a_run_directory_that_is_already_gone(spec_file, monkeypatch) -> None:
-    spec = load_spec(spec_file)
+@pytest.mark.usefixtures("settings_file")
+def test_prune_skips_a_run_directory_that_is_already_gone(settings_file, monkeypatch) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     work = spec.lanes_root / "exam-a/runs/exam-gen-golden-exam-a_1"
     Ledger(spec.ledger).upsert([replace(make_run(Condition.NO_CARD, 1), work_dir=str(work))])
 
-    result = CliRunner().invoke(cli.exam, ["--spec", str(spec_file), "prune", "--yes"])
+    result = CliRunner().invoke(
+        cli.exam, ["--settings", str(settings_file), "prune", "--node", "gen-golden", "--yes"]
+    )
 
     assert result.exit_code == 0, result.output
     assert "共 1 个目录" in result.output

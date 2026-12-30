@@ -5,10 +5,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
-from workflow_controller.exam.spec import SpecError, StartingStateSpec, load_spec
+from workflow_controller.exam.settings import SettingsError, load_settings
+from workflow_controller.exam.spec import StartingStateSpec
 from workflow_controller.exam.starting_state import (
     STAGING_SUFFIX,
     CheckpointSource,
@@ -147,49 +149,57 @@ def test_take_needs_the_source_directory(tmp_path) -> None:
         _state(tmp_path, tmp_path / "missing", ".opencode").take()
 
 
-def test_cli_snapshot_launch_and_status(spec_file) -> None:
-    _write(spec_file.parent / "source/run-1/op/a.py")
+def test_cli_snapshot_launch_and_status(settings_file) -> None:
+    _write(settings_file.parent / "source/run-1/op/a.py")
     runner = CliRunner()
-    args = ["--spec", str(spec_file)]
+    args = ["--settings", str(settings_file)]
 
-    before = runner.invoke(cli.exam, [*args, "status"])
+    before = runner.invoke(cli.exam, [*args, "status", "--node", "gen-golden"])
     assert "起始状态：还没有快照" in before.output
 
-    first = runner.invoke(cli.exam, [*args, "snapshot"])
+    first = runner.invoke(cli.exam, [*args, "snapshot", "--node", "gen-golden"])
     assert first.exit_code == 0, first.output
     assert "这是第一张快照" in first.output
 
-    same = runner.invoke(cli.exam, [*args, "snapshot"])
+    same = runner.invoke(cli.exam, [*args, "snapshot", "--node", "gen-golden"])
     assert "内容和上一张相同，节点表里已有的行还能用" in same.output
 
-    _write(spec_file.parent / "source/run-1/op/b.py")
-    changed = runner.invoke(cli.exam, [*args, "snapshot"])
+    _write(settings_file.parent / "source/run-1/op/b.py")
+    changed = runner.invoke(cli.exam, [*args, "snapshot", "--node", "gen-golden"])
     assert "内容和上一张" in changed.output
     assert "不再用来出结论" in changed.output
 
-    after = runner.invoke(cli.exam, [*args, "status"])
+    after = runner.invoke(cli.exam, [*args, "status", "--node", "gen-golden"])
     assert "起始状态：snapshot:" in after.output
 
 
-def test_cli_launch_needs_a_snapshot(spec_file) -> None:
+def test_cli_launch_needs_a_snapshot(settings_file) -> None:
     result = CliRunner().invoke(
-        cli.exam, ["--spec", str(spec_file), "launch", "--condition", "no_card"]
+        cli.exam,
+        [
+            "--settings",
+            str(settings_file),
+            "launch",
+            "--node",
+            "gen-golden",
+            "--condition",
+            "no_card",
+        ],
     )
 
     assert result.exit_code != 0
     assert "起始状态还没有快照" in result.output
 
 
-def test_spec_needs_the_place_to_keep_snapshots(spec_file) -> None:
-    text = spec_file.read_text(encoding="utf-8")
-    line = [item for item in text.splitlines(keepends=True) if "snapshot_dir" in item]
-    assert len(line) == 1
-    spec_file.write_text(text.replace(line[0], ""), encoding="utf-8")
+def test_the_settings_need_the_place_to_keep_snapshots(settings_file) -> None:
+    """缺了这一栏要说清楚是哪一份、缺什么，不往外冒程序错误。"""
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    del raw["starting_state"]["snapshot_root"]
+    settings_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
 
-    # 缺了这一栏要说清楚是哪一份、缺什么，不往外冒程序错误
-    with pytest.raises(SpecError, match="snapshot_dir") as caught:
-        load_spec(spec_file)
-    assert spec_file.name in str(caught.value)
+    with pytest.raises(SettingsError, match="snapshot_root") as caught:
+        load_settings(settings_file)
+    assert settings_file.name in str(caught.value)
 
 
 def _kernel_snapshot(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:

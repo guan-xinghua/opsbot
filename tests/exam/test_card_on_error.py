@@ -42,6 +42,7 @@ import yaml
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
+import workflow_controller.exam.pipeline as pipeline
 from workflow_controller.exam import card_service
 from workflow_controller.exam.card_service import CardServiceError, ServiceState
 from workflow_controller.exam.contrast import contrast_rows, to_markdown
@@ -49,7 +50,9 @@ from workflow_controller.exam.delivery import recalled_in_view
 from workflow_controller.exam.lanes import Card, Lane, card_for
 from workflow_controller.exam.model import Condition, ExamRun, encode_run
 from workflow_controller.exam.run_reader import RunReader
-from workflow_controller.exam.spec import SpecError, load_spec
+from workflow_controller.exam.settings import load_settings
+from workflow_controller.exam.spec import SpecError
+from workflow_controller.exam.steps import open_exam
 
 from .conftest import FakeState, tool, write_databases
 
@@ -58,21 +61,21 @@ PIT = "内核编译报错"
 
 
 @pytest.fixture
-def on_error_spec(spec_file):
+def on_error_spec(settings_file):
     """在能用的考场定义上加第四条线（报错以后才送卡）和起服务用的 Python。"""
-    raw = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
-    raw["lanes"][Condition.CARD_ON_ERROR.value] = {
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    raw["lanes"]["gen-golden"][Condition.CARD_ON_ERROR.value] = {
         "lane": "exam-d",
         "web_port": 18663,
         "hook_port": 18863,
     }
     # 起服务用的 Python：由 fake_runtime 换成一个假的服务
-    raw["replay"] = {"python": str(spec_file.parent / "replay-python")}
-    spec_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
-    config = spec_file.parent / "lanes/exam-d/settings/plugins/crowdmemory/config.yaml"
+    raw["replay"] = {"python": str(settings_file.parent / "replay-python")}
+    settings_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    config = settings_file.parent / "lanes/exam-d/settings/plugins/crowdmemory/config.yaml"
     config.parent.mkdir(parents=True)
     config.write_text("# 这条线的插件\nenabled: true\n", encoding="utf-8")
-    return load_spec(spec_file)
+    return open_exam(load_settings(settings_file), "gen-golden")
 
 
 def _pins(path: Path, *refs: str) -> Path:
@@ -95,46 +98,46 @@ def _pins(path: Path, *refs: str) -> Path:
 # ---- 考场定义 ----
 
 
-def test_the_fourth_lane_is_optional(spec_file) -> None:
-    spec = load_spec(spec_file)
+def test_the_fourth_lane_is_optional(settings_file) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
 
     assert Condition.CARD_ON_ERROR not in spec.lanes
 
 
-def test_the_fourth_lane_needs_the_replay_python(spec_file) -> None:
-    raw = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
-    raw["lanes"][Condition.CARD_ON_ERROR.value] = {
+def test_the_fourth_lane_needs_the_replay_python(settings_file) -> None:
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    raw["lanes"]["gen-golden"][Condition.CARD_ON_ERROR.value] = {
         "lane": "exam-d",
         "web_port": 18663,
         "hook_port": 18863,
     }
-    spec_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    settings_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
 
     with pytest.raises(SpecError, match="card_on_error"):
-        load_spec(spec_file)
+        open_exam(load_settings(settings_file), "gen-golden")
 
 
-def test_an_unknown_lane_is_still_explained(spec_file) -> None:
-    raw = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
-    raw["lanes"]["maybe_card"] = raw["lanes"].pop("card")
-    spec_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+def test_an_unknown_lane_is_still_explained(settings_file) -> None:
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    raw["lanes"]["gen-golden"]["maybe_card"] = raw["lanes"]["gen-golden"].pop("card")
+    settings_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
 
-    with pytest.raises(SpecError, match="三种情况"):
-        load_spec(spec_file)
+    with pytest.raises(ValueError, match="maybe_card"):
+        open_exam(load_settings(settings_file), "gen-golden")
 
 
 # ---- 线 ----
 
 
-def test_no_card_is_put_in_the_note_when_the_card_comes_after_the_error(spec_file) -> None:
+def test_no_card_is_put_in_the_note_when_the_card_comes_after_the_error(settings_file) -> None:
     irrelevant = Card("无关卡:irrelevant", "要用相对导入")
 
     assert card_for(Condition.CARD_ON_ERROR, Card("a", "卡"), irrelevant) is None
     assert card_for(Condition.CARD, Card("a", "卡"), irrelevant).name == "a"
 
 
-def test_the_endpoint_is_changed_and_put_back_with_the_comments_kept(spec_file) -> None:
-    spec = load_spec(spec_file)
+def test_the_endpoint_is_changed_and_put_back_with_the_comments_kept(settings_file) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     lane = Lane(spec, spec.lanes[Condition.CARD])
 
     before = lane.endpoint()
@@ -162,13 +165,13 @@ def test_a_card_pushed_after_a_failed_step_counts_as_delivered() -> None:
     assert recalled_in_view({}) is None
 
 
-def test_the_reader_looks_for_a_pushed_card_in_an_on_error_run(spec_file, monkeypatch) -> None:
+def test_the_reader_looks_for_a_pushed_card_in_an_on_error_run(settings_file, monkeypatch) -> None:
     write_databases(
-        spec_file.parent / "lanes/exam-b",
+        settings_file.parent / "lanes/exam-b",
         [{"run_id": "r2", "label": f"考场 · gen-golden · 报错以后才送卡 · {CARD}"}],
         {"r2-e": [tool("ok")]},
     )
-    spec = load_spec(spec_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     views = {
         "own-r2-e": {"pushes": [{"where": "node_start", "fixed_note": True}]},
     }
@@ -321,10 +324,10 @@ def _service_present(monkeypatch, spec, endpoint: Path) -> None:
 
 
 def test_an_on_error_run_carries_the_card_only_in_the_service(
-    on_error_spec, monkeypatch, tmp_path
+    settings_file, on_error_spec, monkeypatch, tmp_path
 ) -> None:
     spec = on_error_spec
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    monkeypatch.setattr(pipeline, "build_starting_state", lambda spec: FakeState())
     bodies = []
 
     def create(self, body):
@@ -341,9 +344,11 @@ def test_an_on_error_run_carries_the_card_only_in_the_service(
     missing = CliRunner().invoke(
         cli.exam,
         [
-            "--spec",
-            str(spec.generated_dir.parent / "exam.yaml"),
+            "--settings",
+            str(settings_file),
             "launch",
+            "--node",
+            "gen-golden",
             "--condition",
             "card_on_error",
             "--card-pin-file",
@@ -359,9 +364,11 @@ def test_an_on_error_run_carries_the_card_only_in_the_service(
     result = CliRunner().invoke(
         cli.exam,
         [
-            "--spec",
-            str(spec.generated_dir.parent / "exam.yaml"),
+            "--settings",
+            str(settings_file),
             "launch",
+            "--node",
+            "gen-golden",
             "--condition",
             "card_on_error",
             "--card-pin-file",
@@ -389,19 +396,21 @@ def test_an_on_error_run_carries_the_card_only_in_the_service(
 
 
 def test_an_on_error_run_refuses_a_service_that_carries_another_card(
-    on_error_spec, monkeypatch, tmp_path
+    settings_file, on_error_spec, monkeypatch, tmp_path
 ) -> None:
     spec = on_error_spec
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    monkeypatch.setattr(pipeline, "build_starting_state", lambda spec: FakeState())
     _service_present(monkeypatch, spec, tmp_path / "endpoint.json")
     Lane(spec, spec.lanes[Condition.CARD_ON_ERROR]).register_note()
     pins = _pins(tmp_path / "pins.json", "rr_problem-abc")
     result = CliRunner().invoke(
         cli.exam,
         [
-            "--spec",
-            str(spec.generated_dir.parent / "exam.yaml"),
+            "--settings",
+            str(settings_file),
             "launch",
+            "--node",
+            "gen-golden",
             "--condition",
             "card_on_error",
             "--card-pin-file",
@@ -415,15 +424,17 @@ def test_an_on_error_run_refuses_a_service_that_carries_another_card(
     assert "经验服务里带着的是 库卡_rr_problem-abc" in result.output
 
 
-def test_launch_all_leaves_the_on_error_lane_alone(spec_file, console) -> None:
+def test_launch_all_leaves_the_on_error_lane_alone(settings_file, console) -> None:
     result = CliRunner().invoke(
         cli.exam,
         [
-            "--spec",
-            str(spec_file),
+            "--settings",
+            str(settings_file),
             "launch",
+            "--node",
+            "gen-golden",
             "--card-file",
-            str(spec_file.parent / "cards/card.md"),
+            str(settings_file.parent / "cards/card.md"),
             "--card-name",
             "c",
         ],
@@ -514,12 +525,12 @@ def test_contrast_of_a_card_that_was_never_given_that_way_shows_dashes() -> None
 
 
 def test_contrast_reads_the_rows_of_the_first_exam_from_its_own_table(
-    on_error_spec, monkeypatch, tmp_path
+    settings_file, on_error_spec, monkeypatch, tmp_path
 ) -> None:
     """“报错以后才送卡”记在另一份节点表里：不带卡和带考卡的行从原来那份读进来。"""
     spec = on_error_spec
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
-    monkeypatch.setattr(cli, "refresh", lambda spec: 0)
+    monkeypatch.setattr(pipeline, "build_starting_state", lambda spec: FakeState())
+    monkeypatch.setattr(pipeline, "refresh", lambda spec: 0)
     spec.ledger.parent.mkdir(parents=True, exist_ok=True)
     first = spec.ledger.parent / "gen-golden-first.jsonl"
     rows = [
@@ -540,11 +551,15 @@ def test_contrast_reads_the_rows_of_the_first_exam_from_its_own_table(
     result = CliRunner().invoke(
         cli.exam,
         [
-            "--spec",
-            str(spec.generated_dir.parent / "exam.yaml"),
+            "--settings",
+            str(settings_file),
             "contrast",
+            "--node",
+            "gen-golden",
             "--card",
             CARD,
+            "--pit",
+            PIT,
             "--ledger",
             str(first),
         ],

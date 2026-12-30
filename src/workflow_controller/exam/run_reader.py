@@ -36,8 +36,9 @@ from workflow_controller.exam.model import NO_CARD, NO_VERDICT_LINE, Condition, 
 from workflow_controller.plugins.crowdmemory.failures import observe
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator
+    from collections.abc import Collection, Iterator, Sequence
 
+    from workflow_controller.exam.cards import Pit
     from workflow_controller.exam.spec import ExamSpec, LaneSpec
     from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
@@ -122,13 +123,23 @@ class FailedCall:
 class RunReader:
     """读一条考场线上控制台已经记下的运行。"""
 
-    def __init__(self, spec: ExamSpec, lane_spec: LaneSpec, state_version: str) -> None:
-        """``state_version`` 是现在的起始状态版本：节点表里没有的运行（不是用考场命令发起的）按它记。"""
+    def __init__(
+        self,
+        spec: ExamSpec,
+        lane_spec: LaneSpec,
+        state_version: str,
+        pits: Sequence[Pit] = (),
+    ) -> None:
+        """``state_version`` 是现在的起始状态版本：节点表里没有的运行（不是用考场命令发起的）按它记。
+
+        ``pits`` 是读每一次运行时要数的坑：同一步骤的各张卡各有自己的坑，一次读出来各数各的。
+        """
         self._spec = spec
         self._lane = lane_spec
         self._home = spec.lanes_root / lane_spec.lane
         self._state_version = state_version
         self._console = LaneConsole(spec, lane_spec)
+        self._pits = tuple(pits)
 
     def read(self, known: dict[str, ExamRun] | None = None) -> list[ExamRun]:
         """读出这条线上的每一次运行。``known`` 是节点表里已有的行（按运行编号），用来认出每次运行是什么情况、用的哪张卡。"""
@@ -321,7 +332,7 @@ class RunReader:
         condition, card = (identity.condition, identity.card) if identity else self._identity(label)
         if condition is None:
             return None
-        pit_counts = {pit.name: 0 for pit in self._spec.pits}
+        pit_counts = {pit.name: 0 for pit in self._pits}
         calls = {"executor": 0, "verifier": 0}
         verdicts: list[str] = []
         delivered: list[bool | None] = []
@@ -401,7 +412,7 @@ class RunReader:
         return condition, match.group("card") or NO_CARD
 
     def _count(self, pit_counts: dict[str, int], text: str) -> None:
-        for pit in self._spec.pits:
+        for pit in self._pits:
             if re.search(pit.pattern, text):
                 pit_counts[pit.name] += 1
 

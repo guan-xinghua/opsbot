@@ -17,7 +17,7 @@
 一张按报错召回的卡，在代理踩到它写的那个坑时，要能被经验服务找出来、送到代理手里。考场核对这件事的
 办法是把经验服务请来自己回答：
 
-1. ``card_note.published_note``：这张卡发布到卡库以后是什么样子（一条笔记）；
+1. ``ExamCard.pin``：这张卡发布到卡库以后是什么样子（一条记录）；
 2. ``run_reader.failed_calls``：不带卡的运行里，坑出现过的每一次失败的工具调用，按插件上报给经验服务时的样子；
 3. ``replay.ReplayHost``：起一个只带这一张卡的经验服务，把每一次失败发给它、问它要卡，记下它的回答。
 
@@ -27,9 +27,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from workflow_controller.exam.card_note import CardNote, library_note, published_note
+from workflow_controller.exam.cards import ExamCard, Pit
 from workflow_controller.exam.criteria import Criterion, Status
 from workflow_controller.exam.model import Condition
 from workflow_controller.exam.replay import Answer, ReplayHost, ReplayUnavailableError
@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from workflow_controller.exam.model import ExamRun
-    from workflow_controller.exam.spec import ExamSpec, PitSpec
+    from workflow_controller.exam.spec import ExamSpec
 
 TITLE = "自己的坑能召回自己"
 # 卡里没有写出报错的原文时，附在依据后面的提醒
@@ -63,8 +63,8 @@ class Moment:
 class RecallCheck:
     """一张卡在一次核对里的结果。"""
 
-    # 这张卡发布后的样子
-    note: CardNote
+    # 这张卡（它的 ``pin`` 是发布后的样子，交给经验服务的）
+    card: ExamCard
     moments: tuple[Moment, ...]
     # 会话记录已经找不到、没法问的运行
     unreadable: tuple[str, ...]
@@ -106,7 +106,7 @@ class RecallCheck:
             detail += "；没送出来的原因：" + "；".join(
                 sorted({moment.answer.said for moment in missed})
             )
-            if not self.note.errors:
+            if self.card.pit is not None and not self.card.errors:
                 detail += "。" + NO_ERROR_TEXT
             return Criterion(TITLE, Status.FAILED, detail)
         return Criterion(TITLE, Status.PASSED, detail)
@@ -114,11 +114,8 @@ class RecallCheck:
     def evidence(self) -> list[str]:
         """每一次失败的回答，一行一次；第一行是这张卡发布后的样子。"""
         lines = [
-            f"这张卡发布后的标题：{self.note.title or '（没有二级标题）'}",
-            "卡里“会遇到什么”在反引号里写的："
-            + ("、".join(f"「{line}」" for line in self.note.errors) or "没有")
-            if not self.note.from_library
-            else "用的是库里的记录：经验服务按这条记录自己认报错",
+            f"这张卡发布后的标题：{self.card.title or '（没有标题）'}",
+            "卡上写的报错：" + ("、".join(f"「{line}」" for line in self.card.errors) or "没有"),
         ]
         for moment in self.moments:
             call = moment.call
@@ -133,18 +130,15 @@ class RecallCheck:
 def check_recall(
     spec: ExamSpec,
     runs: Sequence[ExamRun],
-    card: str,
-    card_name: str,
-    pit: PitSpec,
+    card: ExamCard,
     state_version: str,
-    pin: dict[str, Any] | None = None,
 ) -> RecallCheck:
     """用自己的坑核对一张卡：不带卡的运行里，坑出现过的每一次失败，经验服务会不会把这张卡送出来。
 
-    ``pin`` 是库里的记录（卡库发布清单里的那条）：给了它，就把它本身交给经验服务，不从 ``card``（代理收到的
-    文字）里按四项式去找报错。``spec.replay`` 没有配置时抛 ``ReplayUnavailableError``。
+    交给经验服务的是 ``card.pin``（这张卡发布后的记录）。这张卡没有坑（卡上写不出能认的报错）时没有可问的
+    失败；``spec.replay`` 没有配置时抛 ``ReplayUnavailableError``。
     """
-    note = library_note(pin) if pin is not None else published_note(card)
+    pit = card.pit or Pit(card.name, "(?!)")
     stepped = [
         run
         for run in runs
@@ -168,20 +162,20 @@ def check_recall(
     ]
     if not calls:
         return RecallCheck(
-            note,
+            card,
             (),
             tuple(run.run_id for run in stepped if run.run_id not in found),
             sum(run.pit_counts.get(pit.name, 0) for run in stepped),
         )
     if spec.replay is None:
         raise ReplayUnavailableError(
-            "考场定义里没有写 replay.python（装着经验服务 CrowdMemory 的 Python），起不了重放用的经验服务"
+            "机器设置里没有写 replay.python（装着经验服务 CrowdMemory 的 Python），起不了重放用的经验服务"
         )
     with ReplayHost(spec.replay.python, spec.scratch_dir) as host:
-        host.start([pin] if pin is not None else [note.pin(card_name)])
+        host.start([card.pin])
         answers = host.ask([call.observation for call in calls])
     return RecallCheck(
-        note=note,
+        card=card,
         moments=tuple(Moment(call, answer) for call, answer in zip(calls, answers, strict=True)),
         unreadable=tuple(run.run_id for run in stepped if run.run_id not in found),
         unreported=sum(run.pit_counts.get(pit.name, 0) for run in stepped) - len(calls),

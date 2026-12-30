@@ -20,7 +20,7 @@
 
 做法是四步， ``start`` 一次做完：
 
-1. 用考场定义里 ``replay.python`` 指的 Python 起一个经验服务，只带这一张卡（``serve-dev``，走本机套接字）；
+1. 用机器设置里 ``replay.python`` 指的 Python 起一个经验服务，只带这一张卡（``serve-dev``，走本机套接字）；
 2. 把这条考场线的插件改接到这个服务上（改插件配置里的 ``endpoint``），原来的接法记下来；
 3. 重启这条线的控制台（插件只在启动时读配置）；
 4. 把服务的进程号、目录和原来的接法记进 ``state.json``。
@@ -158,10 +158,10 @@ def alive(state: ServiceState) -> bool:
 def _requires_lane(spec: ExamSpec) -> tuple[Lane, LaneConsole]:
     if Condition.CARD_ON_ERROR not in spec.lanes:
         raise CardServiceError(
-            "这份考场定义的 lanes 里没有 card_on_error（报错以后才送卡）那一条线，起不了服务"
+            "机器设置里这个节点的 lanes 中没有 card_on_error（报错以后才送卡）那一条线，起不了服务"
         )
     if spec.replay is None:
-        raise CardServiceError("这份考场定义没有写 replay.python，不知道用哪个 Python 起经验服务")
+        raise CardServiceError("机器设置里没有写 replay.python，不知道用哪个 Python 起经验服务")
     lane_spec = spec.lanes[Condition.CARD_ON_ERROR]
     return Lane(spec, lane_spec), LaneConsole(spec, lane_spec)
 

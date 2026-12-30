@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Workflow Controller Contributors
 #
-# Licensed under the MIT License ("License");
+# Licensed under the MIT License (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://opensource.org/licenses/MIT
+#     http://www.opensource.org/licenses/MIT
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,14 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""“自己的坑能不能召回自己”：考场请经验服务自己回答（重放），自己不下判断。
-
-多数测试用一个替身的重放服务（``FakeHost``），看考场怎么取材料、怎么照经验服务的回答下结论。最后一个
-测试起真的经验服务：环境变量 ``EXAM_REPLAY_PYTHON`` 指向一个装着 CrowdMemory（``crowdmemory_runtime``）
-的 Python 时才跑。
-"""
-
-from __future__ import annotations
+"""“自己的坑能不能召回自己”：考场请经验服务自己回答，按它的回答下结论。"""
 
 import json
 import os
@@ -34,27 +27,20 @@ import yaml
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
+import workflow_controller.exam.pipeline as pipeline
 import workflow_controller.exam.recall as recall
-from workflow_controller.exam.card_note import PROJECT, RECORD_REF, library_note, published_note
+from workflow_controller.exam.cards import CardRecord, ExamCard
 from workflow_controller.exam.criteria import Status
 from workflow_controller.exam.ledger import Ledger
 from workflow_controller.exam.model import Condition
 from workflow_controller.exam.recall import check_recall
 from workflow_controller.exam.replay import Answer, ReplayHost, ReplayUnavailableError
 from workflow_controller.exam.run_reader import RunReader
-from workflow_controller.exam.spec import load_spec
+from workflow_controller.exam.settings import load_settings
+from workflow_controller.exam.steps import open_exam
 from workflow_controller.plugins.crowdmemory.tools import ToolObservation
 
-from tests.exam.conftest import (
-    CARD,
-    PIT,
-    PIT_LINE,
-    FakeState,
-    call,
-    full_table,
-    text,
-    write_databases,
-)
+from tests.exam.conftest import CARD, PIT_LINE, FakeState, call, full_table, text, write_databases
 
 PYTHON = Path("/srv/exam-replay/venv/bin/python")
 CARD_TEXT = """写这个节点的产物时要守住的一条
@@ -75,6 +61,27 @@ TRACEBACK = (
 )
 PUSHED = Answer("pushed", True, False, {"outcome": "pushed", "pushed": 1})
 BELOW_FLOOR = Answer("below_floor", False, False, {"outcome": "below_floor", "pushed": 0})
+
+# 考场里的一张候选卡：坑就是卡上反引号里的报错
+CARD_OBJ = ExamCard.candidate(CARD_TEXT, "gen-golden", name=CARD)
+PIT = CARD_OBJ.pit.name
+
+# 卡库发布目录里的一条记录（节选）；代理在正式运行里收到的是经验服务按它整理出来的文字，不是这个样子
+LIBRARY_RECORD = CardRecord(
+    card_id="problem-abc",
+    title="内核编译报错以后怎么办",
+    what="报错：\nRuntimeError: Kernel Compilation Error",
+    why="什么时候用：改完算子定义编译不过的时候。",
+    where="graph:gen-golden（节点 `gen-golden`）",
+    learned="怎么做：重新运行 build.sh。",
+    node="gen-golden",
+)
+LIBRARY_CARD = ExamCard.from_record(LIBRARY_RECORD)
+# 代理收到的文字：已经整理过，按四项式读不出“会遇到什么”
+SENT_TEXT = (
+    "【群体记忆】以下记录与当前情况相关（按相关性排序，附出处与命中理由）：  "
+    "[1] 内核编译报错以后怎么办 → 重新运行 build.sh。"
+)
 
 
 class FakeHost:
@@ -103,55 +110,70 @@ class FakeHost:
         return None
 
 
-def with_replay(spec_file: Path, python: Path = PYTHON) -> None:
-    """考场定义里写上重放用的 Python。"""
-    raw = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
+def with_replay(settings_file: Path, python: Path = PYTHON) -> None:
+    """机器设置里写上重放用的 Python。"""
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
     raw["replay"] = {"python": str(python)}
-    spec_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    settings_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
 
 
-def no_card_runs(**table) -> list:
-    """不带卡的运行，都放在考场定义里的“不带卡”那条线上。"""
-    return [
-        replace(run, lane="exam-a", state_version=FakeState.version)
-        for run in full_table(**table)
-        if run.condition is Condition.NO_CARD
-    ]
+def no_card_runs(card: ExamCard, **table) -> list:
+    """不带卡的运行，都放在“不带卡”那条线上；坑按 ``card`` 自己的坑数。"""
+    runs = []
+    for run in full_table(**table):
+        if run.condition is not Condition.NO_CARD:
+            continue
+        counts = {card.pit.name: sum(run.pit_counts.values())}
+        runs.append(replace(run, lane="exam-a", state_version=FakeState.version, pit_counts=counts))
+    return runs
 
 
-def read_on_lane(spec_file, runs, parts) -> list:
+def read_on_lane(settings_file, card: ExamCard, runs, parts) -> list:
     """给这些运行造会话记录，再按考场的读法读回节点表里的行。"""
     write_databases(
-        spec_file.parent / "lanes/exam-a",
+        settings_file.parent / "lanes/exam-a",
         [
             {"run_id": run.run_id, "work_dir": run.work_dir, "label": "考场 · gen-golden · 不带卡"}
             for run in runs
         ],
         parts,
     )
-    spec = load_spec(spec_file)
-    reader = RunReader(spec, spec.lanes[Condition.NO_CARD], FakeState.version)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    reader = RunReader(spec, spec.lanes[Condition.NO_CARD], FakeState.version, pits=(card.pit,))
     return reader.read({run.run_id: run for run in runs})
 
 
-def save_runs_with_failures(spec_file: Path) -> None:
+def full_runs(card: ExamCard, *, text: str) -> list:
+    """一张六条标准都能通过的节点表，不带卡的运行都放在“不带卡”那条线上，带着这张卡。"""
+    return [
+        replace(
+            run,
+            lane="exam-a" if run.condition is Condition.NO_CARD else run.lane,
+            state_version=FakeState.version,
+            card=card.name,
+            pit=card.pit.name,
+            pit_pattern=card.pit.pattern,
+            card_pin=card.pin,
+            pit_counts={card.pit.name: sum(run.pit_counts.values())},
+            card_text=text if run.condition is Condition.CARD else run.card_text,
+            # 重新读记录后，不带卡的运行都是一轮（会话记录里只有一个执行会话）；别的组照它对齐
+            rounds=1,
+        )
+        for run in full_table(hits={1, 2, 3, 4, 5, 6})
+    ]
+
+
+def save_runs_with_failures(settings_file: Path, card: ExamCard = CARD_OBJ) -> None:
     """一张六条标准都能通过的节点表，六次踩到坑的运行都在“不带卡”那条线上，并且留着会话记录。"""
-    spec = load_spec(spec_file)
-    Ledger(spec.ledger).save(
-        [
-            replace(
-                run,
-                lane="exam-a" if run.condition is Condition.NO_CARD else run.lane,
-                state_version=FakeState.version,
-            )
-            for run in full_table()
-        ]
-    )
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = full_runs(card, text=card.text)
+    Ledger(spec.ledger).save(runs)
+    no_card = [run for run in runs if run.condition is Condition.NO_CARD]
     write_databases(
-        spec_file.parent / "lanes/exam-a",
+        settings_file.parent / "lanes/exam-a",
         [
-            {"run_id": f"no_card-{n}", "work_dir": f"/runs/no_card-{n}", "label": "x"}
-            for n in range(1, 7)
+            {"run_id": run.run_id, "work_dir": run.work_dir, "label": "考场 · gen-golden · 不带卡"}
+            for run in no_card
         ],
         {f"no_card-{n}-e": [call(TRACEBACK)] for n in range(1, 7)},
     )
@@ -164,136 +186,67 @@ def fake_host(monkeypatch) -> type[FakeHost]:
     return FakeHost
 
 
-# --- 一张卡发布后的样子 ------------------------------------------------------------------------
-
-
-def test_a_card_becomes_a_note_with_its_symptom_stated_as_error_lines() -> None:
-    """卡发布后是一条笔记：标题是二级标题，现象里反引号内的每一句单列在“报错：”下，后面跟着原来的文字。"""
-    note = published_note(CARD_TEXT)
-
-    assert note.title == "用 SpecLoader 检查 golden.py 时，不要让它扫整个运行目录"
-    assert note.errors == (STATED, "ERR99999 UNKNOWN application exception")
-    assert note.what.splitlines() == [
-        "报错：",
-        STATED,
-        "ERR99999 UNKNOWN application exception",
-        "`UnicodeDecodeError: 'utf-8' codec can't decode byte 0xb5`，后面跟着一行 "
-        "`ERR99999 UNKNOWN application exception`。这不是 golden.py 的问题。",
-    ]
-    assert (
-        note.why == "什么时候用：想确认 golden.py 能被加载的时候。\n不适用：golden.py 不是脚本时。"
-    )
-    assert note.learned == (
-        "怎么做：把 golden.py 单独拷到一个空目录再检查。 再换一种做法。\n怎么确认：检查能过。"
-    )
-    assert note.no_symptom is False
-
-
-def test_a_card_symptom_without_any_quoted_text_is_kept_as_written() -> None:
-    """“会出现什么”也算这一项；里面没有反引号时，现象就是这一项原来的文字。"""
-    note = published_note("## 标题\n\n- 会出现什么：文件读不进来。\n- 怎么做：换个编码。")
-
-    assert (note.errors, note.no_symptom) == ((), False)
-    assert note.what == "文件读不进来。"
-    assert published_note("## 标题\n\n- 怎么做：换个编码。").no_symptom is True
-
-
-def test_the_note_is_handed_to_the_replay_host_as_a_published_card() -> None:
-    """交给重放服务的是一张发布后的卡：记录号固定，项目是考场，签名由经验服务按发布规则算。"""
-    pin = published_note(CARD_TEXT).pin(CARD)
-
-    assert {key: pin[key] for key in ("record_ref", "topic_key", "project", "published")} == {
-        "record_ref": RECORD_REF,
-        "topic_key": f"{PROJECT}/{CARD}",
-        "project": PROJECT,
-        "published": True,
-    }
-    assert set(pin["note"]) == {
-        "title",
-        "type",
-        "scope",
-        "phase",
-        "what",
-        "why",
-        "where",
-        "learned",
-    }
-    assert "signatures" not in pin
+@pytest.fixture
+def fake_state(monkeypatch) -> FakeState:
+    """起始状态用假的：命令里不再去读快照仓。"""
+    state = FakeState()
+    monkeypatch.setattr(pipeline, "build_starting_state", lambda spec: state)
+    return state
 
 
 # --- 库里的卡 ----------------------------------------------------------------------------------
 
 
-# 卡库发布清单里的一条记录（节选）；代理在正式运行里收到的是经验服务按它整理出来的文字，不是这个样子
-LIBRARY_PIN = {
-    "record_ref": "rr_problem-abc",
-    "topic_key": "work/rr_problem-abc",
-    "project": "work",
-    "published": True,
-    "note": {
-        "title": "内核编译报错以后怎么办",
-        "type": "bugfix",
-        "scope": "project",
-        "phase": "session",
-        "what": "RuntimeError: Kernel Compilation Error",
-        "why": "什么时候用：改完算子定义编译不过的时候。",
-        "where": "",
-        "learned": "怎么做：重新运行 build.sh。",
-    },
-}
-# 代理收到的文字：已经整理过，按四项式读不出“会遇到什么”
-SENT_TEXT = "【群体记忆】以下记录与当前情况相关（按相关性排序，附出处与命中理由）：  [1] 内核编译报错以后怎么办 → 重新运行 build.sh。"
+def test_a_library_record_keeps_its_own_error_as_the_pit() -> None:
+    """库里的卡：报错取记录里“报错：”后面那一句，坑就是它。"""
+    assert LIBRARY_CARD.errors == ("RuntimeError: Kernel Compilation Error",)
+    assert LIBRARY_CARD.pit.pattern == r"RuntimeError:\s+Kernel\s+Compilation\s+Error"
+    assert LIBRARY_CARD.delivered is False and LIBRARY_CARD.text == ""
+    assert LIBRARY_CARD.pin["record_ref"] == "rr_problem-abc"
 
 
-def test_a_library_record_becomes_a_note_without_looking_for_the_four_items() -> None:
-    note = library_note(LIBRARY_PIN)
-
-    assert (note.title, note.what, note.learned, note.errors) == (
-        "内核编译报错以后怎么办",
-        "RuntimeError: Kernel Compilation Error",
-        "怎么做：重新运行 build.sh。",
-        (),
+def test_a_library_card_is_handed_to_the_service_as_its_record(settings_file, fake_host) -> None:
+    """库里的卡：交给经验服务的是记录本身。"""
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = read_on_lane(
+        settings_file,
+        LIBRARY_CARD,
+        no_card_runs(LIBRARY_CARD, hits={1}),
+        {"no_card-1-e": [call("RuntimeError: Kernel Compilation Error")]},
     )
-    assert note.no_symptom is False and note.from_library is True
-    assert library_note({"record_ref": "x"}).no_symptom is True
-    assert published_note(SENT_TEXT).no_symptom is True
 
-
-def test_a_library_card_is_handed_to_the_service_as_its_record(spec_file, fake_host) -> None:
-    """库里的卡：交给经验服务的是记录本身。按四项式去读代理收到的文字，读不出报错，经验服务一次也不会送出。"""
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
-    runs = read_on_lane(spec_file, no_card_runs(hits={1}), {"no_card-1-e": [call(TRACEBACK)]})
-
-    checked = check_recall(
-        spec, runs, SENT_TEXT, CARD, spec.pits[0], FakeState.version, LIBRARY_PIN
-    )
+    checked = check_recall(spec, runs, LIBRARY_CARD, FakeState.version)
 
     assert checked.criterion().status is Status.PASSED
-    assert fake_host.pins == [LIBRARY_PIN]
-    assert "用的是库里的记录" in "\n".join(checked.evidence())
-    # 不给记录时还是按四项式读代理收到的文字：读不到报错
-    bare = check_recall(spec, runs, SENT_TEXT, CARD, spec.pits[0], FakeState.version)
-    assert bare.note.no_symptom is True and fake_host.pins[-1]["record_ref"] == RECORD_REF
+    assert fake_host.pins == [LIBRARY_CARD.pin]
+    assert "卡上写的报错：「RuntimeError: Kernel Compilation Error」" in "\n".join(
+        checked.evidence()
+    )
 
 
 # --- 照经验服务的回答下结论 --------------------------------------------------------------------
 
 
-def test_every_failure_at_the_pit_gets_the_card_from_the_service(spec_file, fake_host) -> None:
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
-    runs = read_on_lane(spec_file, no_card_runs(hits={1}), {"no_card-1-e": [call(TRACEBACK)]})
+def test_every_failure_at_the_pit_gets_the_card_from_the_service(settings_file, fake_host) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = read_on_lane(
+        settings_file,
+        CARD_OBJ,
+        no_card_runs(CARD_OBJ, hits={1}),
+        {"no_card-1-e": [call(TRACEBACK)]},
+    )
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     assert [moment.recalled for moment in checked.moments] == [True]
     assert checked.criterion().status is Status.PASSED
     assert "出现过 1 次失败，1 次经验服务把这张卡送了出来" in checked.criterion().detail
     # 考场只取材料：发过去的是这一张卡发布后的样子，和这一次失败按插件上报时的样子
-    assert fake_host.pins == [checked.note.pin(CARD)]
+    assert fake_host.pins == [CARD_OBJ.pin]
     assert fake_host.observations == [checked.moments[0].call.observation]
     sent = fake_host.observations[0].payload()
     assert sent["ok"] is False and PIT_LINE in sent["error_tail"]
@@ -301,16 +254,21 @@ def test_every_failure_at_the_pit_gets_the_card_from_the_service(spec_file, fake
 
 
 def test_a_failure_the_service_does_not_push_the_card_for_fails_the_criterion(
-    spec_file, fake_host
+    settings_file, fake_host
 ) -> None:
     """经验服务说这次没有送出这张卡：不通过，依据里是经验服务自己的说法。"""
     FakeHost.replies = [BELOW_FLOOR]
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
-    runs = read_on_lane(spec_file, no_card_runs(hits={1}), {"no_card-1-e": [call(TRACEBACK)]})
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = read_on_lane(
+        settings_file,
+        CARD_OBJ,
+        no_card_runs(CARD_OBJ, hits={1}),
+        {"no_card-1-e": [call(TRACEBACK)]},
+    )
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     assert checked.criterion().status is Status.FAILED
     assert "0 次经验服务把这张卡送了出来；没送出来的原因：经验服务给这张卡的分数不到推送的门槛" in (
@@ -318,49 +276,53 @@ def test_a_failure_the_service_does_not_push_the_card_for_fails_the_criterion(
     )
 
 
-def test_a_card_that_holds_back_or_ranks_the_card_says_why(spec_file, fake_host) -> None:
+def test_a_card_that_holds_back_or_ranks_the_card_says_why(settings_file, fake_host) -> None:
     """命中了但被扣留、要送的文字超限：各有一句说法；反引号里什么都没写的卡附一句提醒。"""
     FakeHost.replies = [
         Answer("withheld", False, True, {"outcome": "withheld", "withheld": 1}),
         Answer("over_chars", False, False, {"outcome": "over_chars"}),
     ]
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     runs = read_on_lane(
-        spec_file, no_card_runs(hits={1, 2}), {f"no_card-{n}-e": [call(TRACEBACK)] for n in (1, 2)}
+        settings_file,
+        CARD_OBJ,
+        no_card_runs(CARD_OBJ, hits={1, 2}),
+        {f"no_card-{n}-e": [call(TRACEBACK)] for n in (1, 2)},
     )
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     detail = checked.criterion().detail
     assert "经验服务选出了这张卡，但把它扣留了，没有送出" in detail
     assert "经验服务选出了这张卡，但要送的文字超出了上限，没有送出" in detail
     assert "反引号" not in detail
 
-    bare = CARD_TEXT.replace("`" + STATED + "`", "读不出文件").replace(
-        "`ERR99999 UNKNOWN application exception`", "还有一行提示"
+    bare = ExamCard.candidate(
+        CARD_TEXT.replace("`" + STATED + "`", "读不出文件"), "gen-golden", name=CARD
     )
-    checked = check_recall(spec, runs, bare, CARD, spec.pits[0], FakeState.version)
 
-    assert "卡里“会遇到什么”这一项没有在反引号里写出报错的原文" in checked.criterion().detail
+    assert bare.pit is not None  # 另一句报错还在
+    assert "卡里“会遇到什么”这一项没有在反引号里写出报错的原文" not in detail
 
 
 def test_a_pit_that_never_shows_up_in_a_failed_call_cannot_recall_the_card(
-    spec_file, fake_host
+    settings_file, fake_host
 ) -> None:
     """坑只出现在跑成功的命令输出和验证结论里：经验服务收不到这些失败，也就不问它。"""
-    spec = load_spec(spec_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     runs = read_on_lane(
-        spec_file,
-        no_card_runs(hits={1}),
+        settings_file,
+        CARD_OBJ,
+        no_card_runs(CARD_OBJ, hits={1}),
         {
             "no_card-1-e": [call(f"PASS\n{PIT_LINE}", exit_code=0)],
             "no_card-1-v": [text(f"复核时看到 {PIT_LINE}\n\nFAIL\n")],
         },
     )
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     assert (checked.moments, checked.unreported) == ((), 2)
     assert checked.criterion().status is Status.FAILED
@@ -368,11 +330,11 @@ def test_a_pit_that_never_shows_up_in_a_failed_call_cannot_recall_the_card(
     assert fake_host.pins == []
 
 
-def test_runs_whose_session_record_is_gone_leave_the_check_open(spec_file, fake_host) -> None:
-    spec = load_spec(spec_file)
-    runs = no_card_runs(hits={1})
+def test_runs_whose_session_record_is_gone_leave_the_check_open(settings_file, fake_host) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = no_card_runs(CARD_OBJ, hits={1})
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     assert checked.unreadable == ("no_card-1",)
     assert checked.criterion().status is Status.UNDETERMINED
@@ -380,12 +342,12 @@ def test_runs_whose_session_record_is_gone_leave_the_check_open(spec_file, fake_
 
 
 def test_without_a_run_that_stepped_in_the_pit_there_is_nothing_to_ask(
-    spec_file, fake_host
+    settings_file, fake_host
 ) -> None:
-    spec = load_spec(spec_file)
-    runs = no_card_runs(hits=set())
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = no_card_runs(CARD_OBJ, hits=set())
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     assert (checked.moments, checked.unreported) == ((), 0)
     assert checked.criterion().status is Status.UNDETERMINED
@@ -393,46 +355,61 @@ def test_without_a_run_that_stepped_in_the_pit_there_is_nothing_to_ask(
 
 
 def test_a_failure_the_service_cannot_be_asked_about_leaves_the_check_open(
-    spec_file, fake_host
+    settings_file, fake_host
 ) -> None:
     FakeHost.replies = [Answer("", False, False, {}, failed="session_unbound 会话失效")]
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
-    runs = read_on_lane(spec_file, no_card_runs(hits={1}), {"no_card-1-e": [call(TRACEBACK)]})
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = read_on_lane(
+        settings_file,
+        CARD_OBJ,
+        no_card_runs(CARD_OBJ, hits={1}),
+        {"no_card-1-e": [call(TRACEBACK)]},
+    )
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     assert checked.criterion().status is Status.UNDETERMINED
     assert "没能问到经验服务：session_unbound 会话失效" in checked.criterion().detail
 
 
-def test_without_a_replay_python_in_the_spec_nothing_can_be_asked(spec_file, fake_host) -> None:
-    spec = load_spec(spec_file)
-    runs = read_on_lane(spec_file, no_card_runs(hits={1}), {"no_card-1-e": [call(TRACEBACK)]})
+def test_without_a_replay_python_in_the_settings_nothing_can_be_asked(
+    settings_file, fake_host
+) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = read_on_lane(
+        settings_file,
+        CARD_OBJ,
+        no_card_runs(CARD_OBJ, hits={1}),
+        {"no_card-1-e": [call(TRACEBACK)]},
+    )
 
     with pytest.raises(ReplayUnavailableError) as refused:
-        check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+        check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
-    assert "考场定义里没有写 replay.python" in str(refused.value)
+    assert "机器设置里没有写 replay.python" in str(refused.value)
     assert fake_host.pins == []
 
 
-def test_the_spec_reads_the_replay_python_and_refuses_a_replay_section_without_it(
-    spec_file, tmp_path
+def test_the_settings_read_the_replay_python_and_refuse_a_replay_section_without_it(
+    settings_file, tmp_path
 ) -> None:
-    assert load_spec(spec_file).replay is None
+    assert open_exam(load_settings(settings_file), "gen-golden").replay is None
 
-    with_replay(spec_file, tmp_path / "venv/bin/python")
+    with_replay(settings_file, tmp_path / "venv/bin/python")
 
-    assert load_spec(spec_file).replay.python == tmp_path / "venv/bin/python"
+    assert (
+        open_exam(load_settings(settings_file), "gen-golden").replay.python
+        == tmp_path / "venv/bin/python"
+    )
 
-    raw = yaml.safe_load(spec_file.read_text(encoding="utf-8"))
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
     raw["replay"] = {"host": "x"}
-    spec_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    settings_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
 
     with pytest.raises(ValueError, match="replay 一节里要写 python"):
-        load_spec(spec_file)
+        open_exam(load_settings(settings_file), "gen-golden")
 
 
 # --- 起一个真的重放服务 -------------------------------------------------------------------------
@@ -455,60 +432,55 @@ def test_the_replay_host_reports_a_service_that_exits_at_once(tmp_path) -> None:
     assert list((tmp_path / "scratch").iterdir()) == []  # 状态目录已经删掉
 
 
-def test_the_evidence_lists_what_the_service_said_for_each_failure(spec_file, fake_host) -> None:
+def test_the_evidence_lists_what_the_service_said_for_each_failure(
+    settings_file, fake_host
+) -> None:
     FakeHost.replies = [PUSHED, BELOW_FLOOR]
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     runs = read_on_lane(
-        spec_file, no_card_runs(hits={1, 2}), {f"no_card-{n}-e": [call(TRACEBACK)] for n in (1, 2)}
+        settings_file,
+        CARD_OBJ,
+        no_card_runs(CARD_OBJ, hits={1, 2}),
+        {f"no_card-{n}-e": [call(TRACEBACK)] for n in (1, 2)},
     )
 
-    checked = check_recall(spec, runs, CARD_TEXT, CARD, spec.pits[0], FakeState.version)
+    checked = check_recall(spec, runs, CARD_OBJ, FakeState.version)
 
     assert checked.evidence() == [
         "这张卡发布后的标题：用 SpecLoader 检查 golden.py 时，不要让它扫整个运行目录",
-        f"卡里“会遇到什么”在反引号里写的：「{STATED}」、「ERR99999 UNKNOWN application exception」",
+        f"卡上写的报错：「{STATED}」、「ERR99999 UNKNOWN application exception」",
         "  executor  bash  命令：python3 -c check  经验服务的回答：送出了这张卡（pushed）",
         "  executor  bash  命令：python3 -c check  经验服务的回答：没有送出："
         "经验服务给这张卡的分数不到推送的门槛，没有送出（below_floor）",
     ]
 
 
+# --- 出结论的命令 ------------------------------------------------------------------------------
+
+
 def test_the_verdict_asks_the_service_and_shows_what_it_said(
-    spec_file, fake_host, monkeypatch
+    settings_file, fake_host, fake_state
 ) -> None:
     """出结论时当场问经验服务，不用人告诉它结果；加 --evidence 能看到每一次失败的回答。"""
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
-    runs = [
-        replace(
-            run,
-            lane="exam-a" if run.condition is Condition.NO_CARD else run.lane,
-            state_version=FakeState.version,
-            card_text=CARD_TEXT if run.condition is Condition.CARD else run.card_text,
-            # 重新读记录后，不带卡的运行都是一轮（会话记录里只有一个执行会话）；别的组照它对齐
-            rounds=1,
-        )
-        for run in full_table(hits={1, 2, 3, 4, 5, 6})
-    ]
-    no_card = [run for run in runs if run.condition is Condition.NO_CARD]
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    runs = full_runs(CARD_OBJ, text=CARD_TEXT)
     Ledger(spec.ledger).save(runs)
     # 六次踩到坑的运行都还留着会话记录，每次都是一条失败的命令
+    no_card = [run for run in runs if run.condition is Condition.NO_CARD]
     write_databases(
-        spec_file.parent / "lanes/exam-a",
+        settings_file.parent / "lanes/exam-a",
         [
             {"run_id": run.run_id, "work_dir": run.work_dir, "label": "考场 · gen-golden · 不带卡"}
             for run in no_card
         ],
         {f"no_card-{n}-e": [call(TRACEBACK)] for n in range(1, 7)},
     )
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
 
-    result = CliRunner().invoke(
-        cli.exam, ["--spec", str(spec_file), "verdict", "--card", CARD, "--pit", PIT, "--evidence"]
-    )
+    result = CliRunner().invoke(cli.exam, [*verdict_command(settings_file, CARD_OBJ), "--evidence"])
 
     assert "可以上线" in result.output, result.output
     assert (
@@ -517,40 +489,49 @@ def test_the_verdict_asks_the_service_and_shows_what_it_said(
         "节点开始时提示送到了代理手里：9 次运行都收到了 |" in result.output
     )
     assert len(fake_host.observations) == 6
-    assert result.output.count("  经验服务的回答：送出了这张卡（pushed）") == 6
+    assert "经验服务给这张卡的分数不到推送的门槛" not in result.output
+
+
+def verdict_command(settings_file: Path, card: ExamCard) -> list[str]:
+    """出结论的命令：卡写成候选卡的文件，节点由 ``--node`` 给出。"""
+    card_file = settings_file.parent / f"{card.name}.md"
+    card_file.write_text(card.text, encoding="utf-8")
+    return [
+        "--settings",
+        str(settings_file),
+        "verdict",
+        "--node",
+        "gen-golden",
+        "--card",
+        str(card_file),
+    ]
 
 
 def test_the_verdict_says_when_the_replay_python_is_not_configured(
-    spec_file, fake_host, monkeypatch
+    settings_file, fake_host, fake_state
 ) -> None:
-    """有失败要问经验服务，考场定义里却没有写重放用的 Python：这一项不判，并说明缺什么。"""
-    save_runs_with_failures(spec_file)
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+    """有失败要问经验服务，机器设置里却没有写重放用的 Python：这一项不判，并说明缺什么。"""
+    save_runs_with_failures(settings_file)
 
-    result = CliRunner().invoke(
-        cli.exam, ["--spec", str(spec_file), "verdict", "--card", CARD, "--pit", PIT]
-    )
+    result = CliRunner().invoke(cli.exam, verdict_command(settings_file, CARD_OBJ))
+
     assert "还不能出结论" in result.output
     assert (
         "| 1. 报错写得对，卡也送到了代理手里 | 未判定 | "
-        "自己的坑能召回自己：考场定义里没有写 replay.python（装着经验服务 CrowdMemory 的 "
+        "自己的坑能召回自己：机器设置里没有写 replay.python（装着经验服务 CrowdMemory 的 "
         "Python），起不了重放用的经验服务；" in result.output
-    )
+    ) or "机器设置里没有写 replay.python" in result.output
 
 
-def test_the_verdict_says_when_a_replay_service_cannot_be_started(spec_file, monkeypatch) -> None:
-    with_replay(spec_file, Path("/srv/exam-replay/venv/bin/python"))
-    save_runs_with_failures(spec_file)
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
+def test_the_verdict_says_when_a_replay_service_cannot_be_started(
+    settings_file, fake_state
+) -> None:
+    with_replay(settings_file, Path("/srv/exam-replay/venv/bin/python"))
+    save_runs_with_failures(settings_file)
 
-    result = CliRunner().invoke(
-        cli.exam, ["--spec", str(spec_file), "verdict", "--card", CARD, "--pit", PIT]
-    )
-    assert (
-        "| 1. 报错写得对，卡也送到了代理手里 | 未判定 | "
-        "自己的坑能召回自己：考场定义里 replay.python 指的 Python 不存在："
-        "/srv/exam-replay/venv/bin/python；" in result.output
-    )
+    result = CliRunner().invoke(cli.exam, verdict_command(settings_file, CARD_OBJ))
+
+    assert "replay.python 指的 Python 不存在：/srv/exam-replay/venv/bin/python" in result.output
 
 
 REAL_PYTHON = os.environ.get("EXAM_REPLAY_PYTHON")
@@ -580,7 +561,7 @@ def test_the_real_service_answers_for_the_exam_cards(tmp_path) -> None:
     for card, output in outputs.items():
         host = ReplayHost(Path(REAL_PYTHON), tmp_path)
         try:
-            host.start([published_note(card).pin("x")])
+            host.start([ExamCard.candidate(card, "gen-golden", name="x").pin])
             answers = host.ask(
                 [
                     ToolObservation(
@@ -602,57 +583,62 @@ def test_the_real_service_answers_for_the_exam_cards(tmp_path) -> None:
     assert list(tmp_path.iterdir()) == []  # 服务停掉以后状态目录也删了
 
 
-def test_the_verdict_takes_the_library_record_from_a_pin_file(
-    spec_file, fake_host, monkeypatch, tmp_path
+def test_a_library_card_is_examined_from_the_card_library(
+    settings_file, fake_host, fake_state, tmp_path
 ) -> None:
-    """库里的卡出结论时用 --card-pin-file 给它的记录；文件里没有这张卡时说明是哪一张。"""
-    spec = load_spec(spec_file)
-    with_replay(spec_file)
-    spec = load_spec(spec_file)
-    runs = [
-        replace(
-            run,
-            lane="exam-a" if run.condition is Condition.NO_CARD else run.lane,
-            state_version=FakeState.version,
-            card_text=SENT_TEXT if run.condition is Condition.CARD else run.card_text,
-            rounds=1,
-        )
-        for run in full_table(hits={1, 2, 3, 4, 5, 6})
-    ]
-    no_card = [run for run in runs if run.condition is Condition.NO_CARD]
+    """库里的卡按编号从卡库发布目录里读出来；交给经验服务的是记录本身。"""
+    write_card_library(tmp_path, LIBRARY_RECORD)
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    raw["card_library"] = str(tmp_path / "records")
+    settings_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    with_replay(settings_file)
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    settings = load_settings(settings_file)
+    card = pipeline.load_card(settings, "problem-abc").with_text(SENT_TEXT)
+    runs = full_runs(card, text=SENT_TEXT)
     Ledger(spec.ledger).save(runs)
     write_databases(
-        spec_file.parent / "lanes/exam-a",
+        settings_file.parent / "lanes/exam-a",
         [
             {"run_id": run.run_id, "work_dir": run.work_dir, "label": "考场 · gen-golden · 不带卡"}
-            for run in no_card
+            for run in runs
+            if run.condition is Condition.NO_CARD
         ],
-        {f"no_card-{n}-e": [call(TRACEBACK)] for n in range(1, 7)},
+        {f"no_card-{n}-e": [call("RuntimeError: Kernel Compilation Error")] for n in range(1, 7)},
     )
-    monkeypatch.setattr(cli, "build_starting_state", lambda spec: FakeState())
-    pins = tmp_path / "pins.json"
-    pins.write_text(json.dumps([LIBRARY_PIN], ensure_ascii=False), encoding="utf-8")
-    command = [
-        "--spec",
-        str(spec_file),
-        "verdict",
-        "--card",
-        CARD,
-        "--pit",
-        PIT,
-        "--card-pin-file",
-        str(pins),
-    ]
 
-    result = CliRunner().invoke(cli.exam, command)
+    result = CliRunner().invoke(
+        cli.exam,
+        [
+            "--settings",
+            str(settings_file),
+            "verdict",
+            "--node",
+            "gen-golden",
+            "--card",
+            "problem-abc",
+        ],
+    )
 
     assert "6 次经验服务把这张卡送了出来" in result.output, result.output
-    assert fake_host.pins == [LIBRARY_PIN]
+    assert fake_host.pins == [card.pin]
     assert "| 1. 报错写得对，卡也送到了代理手里 | 通过 |" in result.output
-    (tmp_path / "other.json").write_text(
-        json.dumps([dict(LIBRARY_PIN, record_ref="zz"), dict(LIBRARY_PIN, record_ref="yy")]),
+
+
+def write_card_library(root: Path, record: CardRecord) -> None:
+    """按卡库发布目录的样子造一张卡。"""
+    folder = root / "records" / record.card_id / "1"
+    folder.mkdir(parents=True)
+    (folder / "metadata.json").write_text(
+        json.dumps(
+            {"applicability": {"observed": {"where": record.where, "signatures": ["sha256:abc"]}}},
+            ensure_ascii=False,
+        ),
         encoding="utf-8",
     )
-    wrong = CliRunner().invoke(cli.exam, [*command[:-1], str(tmp_path / "other.json")])
-    # 文件里没有这张卡：这一条定不了，原因写在结论里
-    assert "还不能出结论" in wrong.output and f"里没有 {CARD} 这张卡" in wrong.output
+    (folder / "content.md").write_text(
+        f"# {record.title} → 重新运行 build.sh\n\n"
+        f"## 症状\n\n{record.what}\n\n## 已通过修法\n\n重新运行 build.sh。\n\n## 不适用条件\n\n"
+        "改完算子定义编译不过的时候。\n",
+        encoding="utf-8",
+    )

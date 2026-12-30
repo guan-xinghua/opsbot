@@ -21,6 +21,7 @@ from pathlib import Path
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
+import workflow_controller.exam.pipeline as pipeline
 from workflow_controller.exam.ledger import Ledger
 from workflow_controller.exam.model import Condition
 from workflow_controller.exam.review import (
@@ -34,12 +35,12 @@ from workflow_controller.exam.review import (
     review_root,
 )
 from workflow_controller.exam.run_reader import RunReader
-from workflow_controller.exam.spec import load_spec
+from workflow_controller.exam.settings import load_settings
+from workflow_controller.exam.steps import open_exam
 
 from tests.exam.conftest import (
     CARD,
     IRRELEVANT,
-    PIT,
     FakeState,
     full_table,
     text,
@@ -51,7 +52,7 @@ CARD_NAME = CARD
 WAITING = {"followed": None}
 
 
-def unreviewed(spec_file: Path) -> list:
+def unreviewed(settings_file: Path) -> list:
     """节点表：评审过的不带卡的运行，和还没有评审的带考卡、带无关的卡的运行。"""
     lanes = ["exam-a", "exam-b", "exam-c"]
     return [
@@ -147,9 +148,9 @@ def test_a_verdict_file_is_read_and_a_broken_one_is_not_taken(tmp_path) -> None:
     assert read_verdict(odd)[0] == ""
 
 
-def test_collect_writes_the_answers_into_the_table(spec_file) -> None:
-    spec = load_spec(spec_file)
-    rows = unreviewed(spec_file)
+def test_collect_writes_the_answers_into_the_table(settings_file) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    rows = unreviewed(settings_file)
     run_ids = [run.run_id for run in rows if run.condition is not Condition.NO_CARD]
     for name, lane_run, taken in (("r001", "j1", run_ids[:4]), ("r002", "j2", run_ids[4:8])):
         folder = review_root(spec) / name
@@ -173,9 +174,9 @@ def test_collect_writes_the_answers_into_the_table(spec_file) -> None:
     assert all(run.review == "第1条" for run in updated if run.followed)
 
 
-def test_runs_launched_before_the_card_text_was_recorded_cannot_be_reviewed(spec_file) -> None:
-    spec = load_spec(spec_file)
-    rows = [replace(run, card_text="") for run in unreviewed(spec_file)]
+def test_runs_launched_before_the_card_text_was_recorded_cannot_be_reviewed(settings_file) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    rows = [replace(run, card_text="") for run in unreviewed(settings_file)]
 
     updated, _ = collect(spec, rows)
 
@@ -185,10 +186,10 @@ def test_runs_launched_before_the_card_text_was_recorded_cannot_be_reviewed(spec
     assert not any(run.followed for run in updated if run.condition is Condition.NO_CARD)
 
 
-def test_traces_come_from_the_executor_session_of_each_run(spec_file) -> None:
-    spec = load_spec(spec_file)
+def test_traces_come_from_the_executor_session_of_each_run(settings_file) -> None:
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     write_databases(
-        spec_file.parent / "lanes/exam-b",
+        settings_file.parent / "lanes/exam-b",
         [{"run_id": "run-1"}, {"run_id": "run-2"}],
         {
             "run-1-e": [
@@ -212,15 +213,17 @@ def test_traces_come_from_the_executor_session_of_each_run(spec_file) -> None:
 
 
 def test_review_launches_batches_on_free_lanes_and_takes_the_answers_back(
-    spec_file, console, monkeypatch
+    settings_file, console, monkeypatch
 ) -> None:
-    args = ["--spec", str(spec_file)]
-    Ledger(load_spec(spec_file).ledger).save(unreviewed(spec_file))
-    spec = load_spec(spec_file)
+    args = ["--settings", str(settings_file)]
+    Ledger(open_exam(load_settings(settings_file), "gen-golden").ledger).save(
+        unreviewed(settings_file)
+    )
+    spec = open_exam(load_settings(settings_file), "gen-golden")
     healthy_lanes(monkeypatch)
     bodies = recording(monkeypatch)
 
-    first = CliRunner().invoke(cli.exam, [*args, "review"])
+    first = CliRunner().invoke(cli.exam, [*args, "review", "--node", "gen-golden"])
 
     assert "新记下 0 次评审结果" in first.output, first.output
     assert "还有 14 次没有评审结果" in first.output
@@ -241,7 +244,7 @@ def test_review_launches_batches_on_free_lanes_and_takes_the_answers_back(
     assert not Ledger(spec.ledger).load()[10].followed
 
     # 前三批评审没有写出结论就结束了：再运行时这些运行重新排一批，不卡住
-    CliRunner().invoke(cli.exam, [*args, "review"])
+    CliRunner().invoke(cli.exam, [*args, "review", "--node", "gen-golden"])
     assert len(bodies) == 6
     assert bodies[3]["label"].endswith("r004")
 
@@ -249,7 +252,7 @@ def test_review_launches_batches_on_free_lanes_and_takes_the_answers_back(
     for name in ("r004", "r005"):
         for number in range(1, 5):
             verdict(review_root(spec) / name, number, "yes")
-    taken = CliRunner().invoke(cli.exam, [*args, "review", "--evidence"])
+    taken = CliRunner().invoke(cli.exam, [*args, "review", "--node", "gen-golden", "--evidence"])
 
     assert "新记下 8 次评审结果" in taken.output, taken.output
     assert "card-1  不要扫整个运行目录  照卡做：yes" in taken.output
@@ -271,10 +274,14 @@ def recording(monkeypatch) -> list[dict]:
     return bodies
 
 
-def test_review_waits_until_every_card_run_has_an_answer(spec_file, console, monkeypatch) -> None:
+def test_review_waits_until_every_card_run_has_an_answer(
+    settings_file, console, monkeypatch
+) -> None:
     """带 --wait：评审运行占着线；一批写出结论后，这条线空出来就接着发起下一批，直到都评审完。"""
-    args = ["--spec", str(spec_file)]
-    Ledger(load_spec(spec_file).ledger).save(unreviewed(spec_file))
+    args = ["--settings", str(settings_file)]
+    Ledger(open_exam(load_settings(settings_file), "gen-golden").ledger).save(
+        unreviewed(settings_file)
+    )
     running: dict[str, Path] = {}  # 还在跑的评审运行：编号 → 它的目录
     monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
     monkeypatch.setattr(
@@ -302,20 +309,30 @@ def test_review_waits_until_every_card_run_has_an_answer(spec_file, console, mon
         del running[run_id]
 
     monkeypatch.setattr(cli.LaneConsole, "create_run", create)
-    monkeypatch.setattr(cli.time, "sleep", a_little_later)
+    monkeypatch.setattr(pipeline.time, "sleep", a_little_later)
 
-    done = CliRunner().invoke(cli.exam, [*args, "review", "--wait", "--interval", "0"])
+    done = CliRunner().invoke(
+        cli.exam, [*args, "review", "--node", "gen-golden", "--wait", "--interval", "0"]
+    )
 
     assert done.exit_code == 0, done.output
     assert "新记下 14 次评审结果；" in done.output, done.output
     assert "还有 0 次没有评审结果" in done.output
-    assert len(load_batches(load_spec(spec_file))) == 5  # 带考卡 9 次分三批，带无关的卡 5 次分两批
-    assert all(run.followed for run in Ledger(load_spec(spec_file).ledger).load() if run.card_text)
+    assert (
+        len(load_batches(open_exam(load_settings(settings_file), "gen-golden"))) == 5
+    )  # 带考卡 9 次分三批，带无关的卡 5 次分两批
+    assert all(
+        run.followed
+        for run in Ledger(open_exam(load_settings(settings_file), "gen-golden").ledger).load()
+        if run.card_text
+    )
 
 
-def test_review_leaves_a_busy_lane_alone(spec_file, console, monkeypatch) -> None:
-    args = ["--spec", str(spec_file)]
-    Ledger(load_spec(spec_file).ledger).save(unreviewed(spec_file))
+def test_review_leaves_a_busy_lane_alone(settings_file, console, monkeypatch) -> None:
+    args = ["--settings", str(settings_file)]
+    Ledger(open_exam(load_settings(settings_file), "gen-golden").ledger).save(
+        unreviewed(settings_file)
+    )
     # 第一条线上有一次考场的运行还没结束
     monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: True)
 
@@ -325,19 +342,23 @@ def test_review_leaves_a_busy_lane_alone(spec_file, console, monkeypatch) -> Non
     monkeypatch.setattr(cli.LaneConsole, "list_runs", list_runs)
     bodies = recording(monkeypatch)
 
-    CliRunner().invoke(cli.exam, [*args, "review"])
+    CliRunner().invoke(cli.exam, [*args, "review", "--node", "gen-golden"])
 
     assert [body["work_dir"].rsplit("/", 1)[-1] for body in bodies] == ["r001", "r002"]
-    assert [batch.lane for batch in load_batches(load_spec(spec_file))] == ["exam-b", "exam-c"]
+    assert [
+        batch.lane for batch in load_batches(open_exam(load_settings(settings_file), "gen-golden"))
+    ] == ["exam-b", "exam-c"]
 
 
 def test_the_verdict_uses_the_review_and_waits_for_it(
-    spec_file, console, monkeypatch, recall_passed
+    settings_file, console, monkeypatch, recall_passed
 ) -> None:
-    args = ["--spec", str(spec_file)]
-    Ledger(load_spec(spec_file).ledger).save(unreviewed(spec_file))
+    args = ["--settings", str(settings_file)]
+    Ledger(open_exam(load_settings(settings_file), "gen-golden").ledger).save(
+        unreviewed(settings_file)
+    )
     healthy_lanes(monkeypatch)
-    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(pipeline.time, "sleep", lambda seconds: None)
     real_create = cli.LaneConsole.create_run
 
     def create(self, body):
@@ -353,11 +374,17 @@ def test_the_verdict_uses_the_review_and_waits_for_it(
 
     monkeypatch.setattr(cli.LaneConsole, "create_run", create)
 
-    waiting = CliRunner().invoke(cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT])
+    waiting = CliRunner().invoke(
+        cli.exam, [*args, "verdict", "--node", "gen-golden", "--card", CARD_NAME]
+    )
     assert "9 次运行还没有评审结果" in waiting.output
 
-    CliRunner().invoke(cli.exam, [*args, "review", "--wait", "--interval", "0"])
-    judged = CliRunner().invoke(cli.exam, [*args, "verdict", "--card", CARD_NAME, "--pit", PIT])
+    CliRunner().invoke(
+        cli.exam, [*args, "review", "--node", "gen-golden", "--wait", "--interval", "0"]
+    )
+    judged = CliRunner().invoke(
+        cli.exam, [*args, "verdict", "--node", "gen-golden", "--card", CARD_NAME]
+    )
 
     assert "可以上线" in judged.output, judged.output
     assert "大模型评审：9 次运行里 9 次照卡做" in judged.output
@@ -365,16 +392,20 @@ def test_the_verdict_uses_the_review_and_waits_for_it(
     assert IRRELEVANT not in judged.output
 
 
-def test_a_lane_whose_console_is_down_is_not_used(spec_file, console, monkeypatch) -> None:
-    args = ["--spec", str(spec_file)]
-    Ledger(load_spec(spec_file).ledger).save(unreviewed(spec_file))
+def test_a_lane_whose_console_is_down_is_not_used(settings_file, console, monkeypatch) -> None:
+    args = ["--settings", str(settings_file)]
+    Ledger(open_exam(load_settings(settings_file), "gen-golden").ledger).save(
+        unreviewed(settings_file)
+    )
     monkeypatch.setattr(cli.LaneConsole, "healthy", lambda self: self._lane.lane != "exam-b")
     monkeypatch.setattr(cli.LaneConsole, "list_runs", lambda self: [])
     recording(monkeypatch)
 
-    CliRunner().invoke(cli.exam, [*args, "review"])
+    CliRunner().invoke(cli.exam, [*args, "review", "--node", "gen-golden"])
 
-    assert sorted(batch.lane for batch in load_batches(load_spec(spec_file))) == [
+    assert sorted(
+        batch.lane for batch in load_batches(open_exam(load_settings(settings_file), "gen-golden"))
+    ) == [
         "exam-a",
         "exam-c",
     ]

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from workflow_controller.exam import replay
-from workflow_controller.exam.card_note import RECORD_REF
+from workflow_controller.exam.cards import CANDIDATE_RECORD_REF as RECORD_REF
 from workflow_controller.exam.replay import Answer, ReplayHost
 
 

@@ -44,7 +44,7 @@ class Condition(StrEnum):
         return _LABELS[self]
 
 
-# 三种情况每份考场定义都要有；第四种（报错以后才送卡）是可选的
+# 一个步骤都要有三种情况各一条线；第四种（报错以后才送卡）是可选的
 REQUIRED_CONDITIONS = (Condition.NO_CARD, Condition.CARD, Condition.IRRELEVANT_CARD)
 
 
@@ -92,6 +92,12 @@ class ExamRun:
     violated: str = ""
     # 大模型评审给出的依据
     review: str = ""
+    # 带考卡的运行考的是哪个坑，按什么规则搜（见 cards.Pit）。不带卡、带无关的卡时都是空串。
+    # 坑是从卡上的报错来的：表里记下它，不带卡的行才能按每张卡自己的坑各数一遍
+    pit: str = ""
+    pit_pattern: str = ""
+    # 这张卡发布后的记录（交给经验服务的那一条）。表里记下它，重新出结论时就不用再去找这张卡
+    card_pin: dict[str, Any] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -133,6 +139,9 @@ class ExamRun:
             followed=str(data.get("followed", "")),
             violated=str(data.get("violated", "")),
             review=str(data.get("review", "")),
+            pit=str(data.get("pit", "")),
+            pit_pattern=str(data.get("pit_pattern", "")),
+            card_pin=dict(data.get("card_pin") or {}),
         )
 
 

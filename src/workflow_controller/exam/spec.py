@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""考场定义：一个节点怎么考，写在一份 YAML 里。"""
+"""一个步骤的考场（``ExamSpec``）：由机器设置和这个步骤的事实拼出来。
+
+考场里用到的信息分三层，各归各处：机器设置（``settings``）是每台机器一份；步骤的事实（``steps``：起点、
+线、节点表）按步骤名从机器设置里推出来；坑从卡上的报错读出来（``cards``）。``ExamSpec`` 只是把前两层
+拼在一起，给发起、读记录、出结论这些代码用的一个对象。
+"""
 
 from __future__ import annotations
 
@@ -20,36 +25,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import yaml
-
-from workflow_controller.exam.model import REQUIRED_CONDITIONS, Condition
-from workflow_controller.exam.starting_state import CheckpointSource, DirectorySource
+from workflow_controller.exam.model import Condition
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
-# 考场定义里一定要有的栏；缺了或者栏里没有内容，这份定义就用不了
-_REQUIRED = (
-    "lanes_root",
-    "ledger",
-    "generated_dir",
-    "workflow",
-    "common_note",
-    "irrelevant_card",
-    "lanes",
-    "starting_state",
-    "run",
-    "console",
-)
+    from workflow_controller.exam.settings import ExamSettings
+    from workflow_controller.exam.starting_state import CheckpointSource, DirectorySource
+    from workflow_controller.exam.steps import Step
 
 
 class SpecError(ValueError):
-    """考场定义读不出来，或者写得不完整。"""
+    """一个步骤的考场拼不出来。"""
 
 
 @dataclass(frozen=True)
 class LaneSpec:
-    """一条考场线：目录名和两个端口。线本身（控制台设置、模型供应商设置）由运行环境建好。"""
+    """一条考场线：目录名和两个端口。"""
 
     lane: str
     web_port: int
@@ -57,16 +47,8 @@ class LaneSpec:
 
 
 @dataclass(frozen=True)
-class PitSpec:
-    """一个坑：名字，以及在工具输出和验证结论里搜它的正则。"""
-
-    name: str
-    pattern: str
-
-
-@dataclass(frozen=True)
 class StartingStateSpec:
-    """起始状态怎么来：把起点 ``source`` 拍成快照，放在 ``snapshot_dir``；每次运行从最新的
+    """一个步骤的起始状态怎么来：把起点 ``source`` 拍成快照，放在 ``snapshot_dir``；每次运行从最新的
     一张快照里取出来。``source`` 是一个目录，或者是内核快照仓里的一个检查点。
     ``exclude`` 列出不拍的部分，写法和 rsync 的 ``--exclude`` 一样（开头的 ``/`` 表示
     只在最外层排除）。"""
@@ -108,7 +90,7 @@ class ReplaySpec:
 
 @dataclass(frozen=True)
 class ExamSpec:
-    """一个节点的考场定义。"""
+    """一个步骤的考场：由机器设置（``ExamSettings``）和这个步骤的事实（``Step``）拼出来，不由人手写。"""
 
     node: str
     lanes_root: Path
@@ -118,7 +100,6 @@ class ExamSpec:
     common_note: Path
     irrelevant_card: Path
     lanes: dict[Condition, LaneSpec]
-    pits: tuple[PitSpec, ...]
     starting_state: StartingStateSpec
     run: RunSpec
     console: ConsoleCommands
@@ -142,156 +123,51 @@ class ExamSpec:
         """读记录时拷贝数据库用的临时目录。"""
         return self.tmp_dir or self.generated_dir / "tmp"
 
+    @property
+    def results_dir(self) -> Path:
+        """每张卡的结论和筛卡结果放在这里，一张卡一个文件。"""
+        return self.generated_dir / "results"
+
     def console_log_for(self, lane: LaneSpec) -> Path | None:
-        """一条考场线的控制台访问日志；考场定义里没有写时为 None。"""
+        """一条考场线的控制台访问日志；设置里没有写时为 None。"""
         if not self.console_log:
             return None
         return Path(self.console_log.replace("{lane}", lane.lane))
+
+    def lane_named(self, lane: str) -> LaneSpec | None:
+        """名字叫 ``lane`` 的线；这个考场的三条线里没有时为 None。"""
+        return next((item for item in self.lanes.values() if item.lane == lane), None)
 
 
 def _as_path(value: Any) -> Path:
     return Path(str(value)).expanduser()
 
 
-def _source(value: Any, local: Callable[[Any], Path]) -> DirectorySource | CheckpointSource:
-    """起点：写成一个路径就是目录；写成 ``{snapshot_dir, git_ref[, gitlinks_from]}`` 就是内核快照仓里的
-    一个检查点。"""
-    if isinstance(value, dict):
-        return CheckpointSource(
-            local(value["snapshot_dir"]),
-            str(value["git_ref"]),
-            local(value["gitlinks_from"]) if value.get("gitlinks_from") else None,
+def compose(settings: ExamSettings, step: Step) -> ExamSpec:
+    """把机器设置和一个步骤的事实拼成这个步骤的考场。"""
+    from workflow_controller.exam.settings import check_lane_ports
+
+    lanes = dict(step.lanes)
+    if Condition.CARD_ON_ERROR in lanes and settings.replay is None:
+        raise SpecError(
+            "lanes 里有 card_on_error（报错以后才送卡）这条线，但机器设置里没有写 replay.python"
         )
-    return DirectorySource(local(value))
-
-
-def _log_template(value: Any, base: Path, lanes_root: Path) -> str | None:
-    """访问日志的写法：把 ``{lanes_root}`` 换成实际目录，相对路径按考场文件所在目录展开；``{lane}`` 留到用的时候再换。"""
-    if not value:
-        return None
-    template = Path(str(value).replace("{lanes_root}", str(lanes_root)))
-    return str(template if template.is_absolute() else base / template)
-
-
-def load_spec(path: Path) -> ExamSpec:
-    """从 YAML 文件读出考场定义；路径按考场文件所在目录展开相对路径。
-
-    读不出来时抛 ``SpecError``，说明是哪一份文件、哪里有问题，不往外冒程序错误。
-    """
-    try:
-        raw: Any = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as error:
-        raise SpecError(f"{path.name} 不是能读的 YAML：{error}") from error
-    if not isinstance(raw, dict):
-        raise SpecError(f"{path.name} 的内容要写成“栏目: 内容”，一行一栏")
-    missing = [key for key in _REQUIRED if not raw.get(key)]
-    if missing:
-        raise SpecError(f"{path.name} 缺少这几栏（或者栏里还没有内容）：{'、'.join(missing)}")
-
-    base = path.resolve().parent
-
-    def local(value: Any) -> Path:
-        target = _as_path(value)
-        return target if target.is_absolute() else base / target
-
-    try:
-        spec = _build_spec(raw, local, base)
-    except (KeyError, TypeError, ValueError) as error:
-        raise SpecError(f"{path.name}：{_describe(error)}") from error
-    check_lane_ports(spec.lanes, spec.lanes_root)
-    return spec
-
-
-def _build_spec(raw: dict[str, Any], local: Callable[[Any], Path], base: Path) -> ExamSpec:
-    lanes_root = local(raw["lanes_root"])
-    lanes_raw: dict[str, Any] = raw["lanes"]
-    if (
-        not isinstance(lanes_raw, dict)
-        or not {condition.value for condition in REQUIRED_CONDITIONS} <= set(lanes_raw)
-        or not set(lanes_raw) <= {condition.value for condition in Condition}
-    ):
-        raise ValueError(
-            "lanes 必须包含三种情况："
-            f"{sorted(condition.value for condition in REQUIRED_CONDITIONS)}"
-            "（可以再加一条 card_on_error：报错以后才送卡）"
-        )
-    if Condition.CARD_ON_ERROR.value in lanes_raw and not (raw.get("replay") or {}).get("python"):
-        raise ValueError(
-            "lanes 里有 card_on_error（报错以后才送卡）时，replay 一节里要写 python："
-            "起只带这张卡的经验服务要用它"
-        )
-    console_raw: dict[str, Any] = raw["console"]
-    replay_raw: dict[str, Any] = raw.get("replay") or {}
-    if replay_raw and not isinstance(replay_raw.get("python"), str):
-        raise ValueError("replay 一节里要写 python：装着经验服务（CrowdMemory）的 Python 在哪里")
-    state_raw: dict[str, Any] = raw["starting_state"]
-    run_raw: dict[str, Any] = raw["run"]
-    spec = ExamSpec(
-        node=str(raw["node"]),
-        lanes_root=lanes_root,
-        ledger=local(raw["ledger"]),
-        generated_dir=local(raw["generated_dir"]),
-        workflow=local(raw["workflow"]),
-        common_note=local(raw["common_note"]),
-        irrelevant_card=local(raw["irrelevant_card"]),
-        lanes={
-            Condition(key): LaneSpec(
-                str(item["lane"]), int(item["web_port"]), int(item["hook_port"])
-            )
-            for key, item in lanes_raw.items()
-        },
-        pits=tuple(
-            PitSpec(str(item["name"]), str(item["pattern"])) for item in raw.get("pits", ())
-        ),
-        starting_state=StartingStateSpec(
-            _source(state_raw["source"], local),
-            local(state_raw["snapshot_dir"]),
-            tuple(state_raw.get("exclude", ())),
-        ),
-        run=RunSpec(
-            model=str(run_raw["model"]),
-            params=dict(run_raw.get("params", {})),
-            prompt_variable=str(run_raw.get("prompt_variable", "OP")),
-            prompt=str(run_raw.get("prompt", "")),
-            hook_plugin=local(run_raw["hook_plugin"]) if run_raw.get("hook_plugin") else None,
-            opencode_provider=dict(run_raw.get("opencode_provider", {})),
-        ),
-        console=ConsoleCommands(*(tuple(console_raw[key]) for key in ("start", "stop", "status"))),
-        replay=(ReplaySpec(local(replay_raw["python"])) if replay_raw.get("python") else None),
-        console_log=_log_template(raw.get("console_log"), base, lanes_root),
-        display_utc_offset_hours=int(raw.get("display_utc_offset_hours", 8)),
-        tmp_dir=local(raw["tmp_dir"]) if raw.get("tmp_dir") else None,
-        min_free_gb=float(raw.get("min_free_gb", 40.0)),
+    check_lane_ports(lanes, settings.lanes_root)
+    return ExamSpec(
+        node=step.node,
+        lanes_root=settings.lanes_root,
+        ledger=step.ledger,
+        generated_dir=step.generated_dir,
+        workflow=settings.workflow,
+        common_note=settings.common_note,
+        irrelevant_card=settings.irrelevant_card,
+        lanes=lanes,
+        starting_state=step.starting_state,
+        run=settings.run,
+        console=settings.console,
+        replay=settings.replay,
+        console_log=settings.console_log,
+        display_utc_offset_hours=settings.display_utc_offset_hours,
+        tmp_dir=settings.tmp_dir,
+        min_free_gb=settings.min_free_gb,
     )
-    return spec
-
-
-def _describe(error: BaseException) -> str:
-    """把读定义时冒出来的错误写成一句话。"""
-    if isinstance(error, KeyError):
-        return f"缺少 {error.args[0]}"
-    return str(error) or type(error).__name__
-
-
-def check_lane_ports(lanes: dict[Condition, LaneSpec], lanes_root: Path) -> None:
-    """考场定义里每条线写的端口，要和这条线的目录里 ``ports`` 文件记的一致。
-
-    线的目录还没建的时候（``ports`` 文件不存在）不检查。复用一份定义给另一组线时，容易只改了线的名字、
-    没改端口，结果提示登记到了别的线的控制台上；所以两处对不上时直接报错。
-    """
-    for lane in lanes.values():
-        ports_file = lanes_root / lane.lane / "ports"
-        if not ports_file.is_file():
-            continue
-        try:
-            recorded = tuple(
-                int(item) for item in ports_file.read_text(encoding="utf-8").split()[:2]
-            )
-        except ValueError as error:
-            raise ValueError(f"{ports_file} 里不是两个数字（控制台端口、钩子端口）") from error
-        if recorded != (lane.web_port, lane.hook_port):
-            raise ValueError(
-                f"考场线 {lane.lane} 的端口对不上：定义里写的是 {lane.web_port}、{lane.hook_port}，"
-                f"{ports_file} 里记的是 {'、'.join(str(item) for item in recorded)}。"
-                "复用别的考场线的定义时，线的名字和端口要一起改"
-            )

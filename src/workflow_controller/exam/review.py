@@ -183,7 +183,7 @@ def plan(runs: Iterable[ExamRun], skip: Iterable[str]) -> list[list[ExamRun]]:
 
 
 def lane_spec_for(spec: ExamSpec, lane: str) -> LaneSpec | None:
-    """一条线在考场定义里的端口；定义里没有这条线时读线的目录里的 ``ports`` 文件，读不到返回空。"""
+    """一条线在机器设置里的端口；定义里没有这条线时读线的目录里的 ``ports`` 文件，读不到返回空。"""
     for item in spec.lanes.values():
         if item.lane == lane:
             return item

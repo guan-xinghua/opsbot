@@ -99,26 +99,29 @@ def starting_state_of(settings: ExamSettings, node: str) -> StartingStateSpec:
         raise NoStartingPointError(
             f"机器设置里没有给节点 {node} 指定起点目录（starting_state.directories），也没有写检查点索引"
         )
-    work_dir: str | None = None
-    for start in _index_of(index):
-        if start.node == node:
-            work_dir = run_work_dir(index.events_db, index.run_id)
-            if work_dir:
-                return StartingStateSpec(
-                    CheckpointSource(
-                        Path(work_dir) / DEFAULT_SNAPSHOT_DIR,
-                        start.git_ref,
-                        Path(work_dir),
-                    ),
-                    snapshot_dir,
-                    state.exclude,
-                )
-    if work_dir is None and _index_of(index):
+    if not _index_of(index):
+        raise NoStartingPointError(f"读不到检查点索引 {index.events_db}，找不到节点 {node} 的起点")
+    start = next((item for item in _index_of(index) if item.node == node), None)
+    if start is None:
         raise NoStartingPointError(
             f"完整运行 {index.run_id or ''} 里没有节点 {node}，或者它没有留下检查点；"
             "考这个步骤需要一次跑到它这里的完整运行"
         )
-    raise NoStartingPointError(f"读不到检查点索引 {index.events_db}，找不到节点 {node} 的起点")
+    if not index.run_id:
+        raise NoStartingPointError(
+            f"机器设置 starting_state.checkpoints 里没有写 run_id：检查点里的文件要从这次完整运行的目录里取，"
+            f"要靠 run_id 找到它（节点 {node} 的检查点是 {start.git_ref[:12]}）"
+        )
+    work_dir = run_work_dir(index.events_db, index.run_id)
+    if not work_dir:
+        raise NoStartingPointError(
+            f"控制台没有记下完整运行 {index.run_id} 的运行目录，取不到节点 {node} 的起点"
+        )
+    return StartingStateSpec(
+        CheckpointSource(Path(work_dir) / DEFAULT_SNAPSHOT_DIR, start.git_ref, Path(work_dir)),
+        snapshot_dir,
+        state.exclude,
+    )
 
 
 def _index_of(index: CheckpointIndex) -> tuple[NodeStart, ...]:

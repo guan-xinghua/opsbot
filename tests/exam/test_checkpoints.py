@@ -27,7 +27,7 @@ from workflow_controller.exam.checkpoints import node_starts, read_checkpoints, 
 from workflow_controller.exam.ledger import Ledger
 from workflow_controller.exam.model import Condition
 from workflow_controller.exam.settings import load_settings
-from workflow_controller.exam.steps import open_exam
+from workflow_controller.exam.steps import NoStartingPointError, open_exam, starting_state_of
 
 from tests.exam.conftest import make_run
 
@@ -183,6 +183,22 @@ def test_cli_lists_checkpoints_and_prints_the_source_of_one_node(settings_file, 
     missing = CliRunner().invoke(cli.exam, [*args, "--node", "a"])
     assert missing.exit_code != 0
     assert "没有找到节点 a 开始之前的检查点" in missing.output
+
+
+def test_a_checkpoint_index_without_the_run_id_says_that_is_what_is_missing(
+    settings_file, tmp_path
+) -> None:
+    """检查点里的文件要从完整运行的目录里取：没写 run_id 时说清楚缺的是它，不说成没有这个节点。"""
+    path = _console(tmp_path)
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    raw["starting_state"] = {
+        "snapshot_root": "snapshots",
+        "checkpoints": {"events_db": str(path)},
+    }
+    settings_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(NoStartingPointError, match=r"没有写 run_id.*节点 c 的检查点是 r4"):
+        starting_state_of(load_settings(settings_file), "c")
 
 
 def test_a_command_without_a_settings_file_says_so(tmp_path, monkeypatch) -> None:

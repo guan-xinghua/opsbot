@@ -491,22 +491,15 @@ def record(ctx: click.Context, node: str) -> None:
 @click.pass_context
 def prune(ctx: click.Context, node: str, yes: bool) -> None:
     """删除已经记进节点表、并且已经跑完的运行的起始状态。"""
-    import shutil
-
     spec = _exam(ctx, node)
-    finished = [run for run in Ledger(spec.ledger).load() if run.finished_at and run.work_dir]
-    targets = sorted(
-        {Path(run.work_dir) for run in finished if _is_exam_work_dir(spec, Path(run.work_dir))}
-    )
+    targets = pipeline.finished_run_dirs(spec)
     for target in targets:
         click.echo(target)
     click.echo(f"共 {len(targets)} 个目录，都属于本考场")
     if not yes:
         click.echo("这只是清单；确认后加 --yes 才删除")
         return
-    for target in targets:
-        if target.is_dir():
-            shutil.rmtree(target)
+    pipeline.prune_finished(spec)
 
 
 # ---- 出结论
@@ -669,14 +662,6 @@ def void(ctx: click.Context, node: str, run_id: str, reason: str | None, undo: b
         raise click.ClickException(f"节点表里没有运行 {run_id}")
     ledger.save(rows)
     click.echo(f"运行 {run_id} 已撤销作废" if undo else f"运行 {run_id} 已标成作废：{reason}")
-
-
-def _is_exam_work_dir(spec: ExamSpec, path: Path) -> bool:
-    """这个目录是不是本考场某条线上的一次运行。"""
-    runs_dir, lane_home = path.parent, path.parent.parent
-    if runs_dir.name != "runs" or lane_home.parent != spec.lanes_root:
-        return False
-    return path.name.startswith(f"exam-{spec.node}-{lane_home.name}_")
 
 
 def _run_name(run: dict) -> str:

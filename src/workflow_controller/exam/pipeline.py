@@ -163,6 +163,39 @@ def ensure_snapshot(spec: ExamSpec) -> str:
     return f"已拍快照：起始状态版本 {taken.version}，{taken.file_count} 个文件，约 {size:.1f} MB"
 
 
+def room_for_runs(spec: ExamSpec) -> int:
+    """磁盘上这次还能发起几次运行：剩下的空间留够 ``min_free_gb``，再按每次运行约 ``run_size_gb`` 算；至少 1 次。"""
+    free_gb = shutil.disk_usage(spec.lanes_root).free / 1024**3
+    return max(1, int((free_gb - spec.min_free_gb) // spec.run_size_gb))
+
+
+def finished_run_dirs(spec: ExamSpec) -> list[Path]:
+    """可以清理的运行目录：节点表里已经跑完的运行，而且是本考场某条线上的。"""
+    finished = [run for run in Ledger(spec.ledger).load() if run.finished_at and run.work_dir]
+    targets = sorted(
+        {Path(run.work_dir) for run in finished if is_exam_work_dir(spec, Path(run.work_dir))}
+    )
+    return targets
+
+
+def prune_finished(spec: ExamSpec, echo: Echo = lambda _line: None) -> int:
+    """删除已经记进节点表、并且已经跑完的运行的起始状态，返回删了几个目录。"""
+    targets = [target for target in finished_run_dirs(spec) if target.is_dir()]
+    for target in targets:
+        shutil.rmtree(target)
+    if targets:
+        echo(f"清理了 {len(targets)} 个已经跑完的运行目录，给新的运行腾地方")
+    return len(targets)
+
+
+def is_exam_work_dir(spec: ExamSpec, path: Path) -> bool:
+    """这个目录是不是本考场某条线上的一次运行。"""
+    runs_dir, lane_home = path.parent, path.parent.parent
+    if runs_dir.name != "runs" or lane_home.parent != spec.lanes_root:
+        return False
+    return path.name.startswith(f"exam-{spec.node}-{lane_home.name}_")
+
+
 def require_free_space(spec: ExamSpec) -> None:
     """考场线所在的磁盘剩下的空间不到机器设置里的 ``min_free_gb`` 时，不发起运行。"""
     free_gb = shutil.disk_usage(spec.lanes_root).free / 1024**3
@@ -259,6 +292,8 @@ def launch_runs(
     if not state.has_snapshot:
         raise RuntimeError("起始状态还没有快照：先运行 workflow-controller-exam snapshot")
     require_free_space(spec)
+    # 数据盘是共用的：一次不发太多，剩下的空间要留够 min_free_gb；发不完的下一次再发
+    count = min(count, room_for_runs(spec))
     launcher = ExamLauncher(spec, state)
     taken = ledger.taken_numbers(spec.lanes[condition].lane)
     launched = []
@@ -567,12 +602,20 @@ def _continue(
     needed = card_runs_needed(stepped, len(base))
     missing = max(0, needed - len(with_card))
     if missing:
-        for result in launch_runs(
+        if room_for_runs(spec) < missing:
+            prune_finished(spec, echo)
+        launched = launch_runs(
             spec, Condition.CARD, missing, card=Card(card.name, card.text), pit=pit, pin=card.pin
-        ):
+        )
+        for result in launched:
             echo(
                 f"{result.condition.label} 第 {result.number} 次：运行 {result.run_id or '（控制台没有返回编号）'}，"
                 f"目录 {result.work_dir}"
+            )
+        if len(launched) < missing:
+            echo(
+                f"磁盘只剩 {shutil.disk_usage(spec.lanes_root).free / 1024**3:.0f} G，这次先发起 {len(launched)} 次；"
+                "这些跑完、清理以后再运行一次，考场接着发起其余的"
             )
         if not wait:
             return CardResult(

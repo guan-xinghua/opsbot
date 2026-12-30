@@ -112,6 +112,7 @@ class ExamSpec:
     # 发起运行以前，考场线所在磁盘至少要剩下这么多空间（单位 G）。考场数据盘是多人共用的，
     # 空间不够时发起的运行会写到一半失败
     min_free_gb: float = 40.0
+    run_size_gb: float = 2.8
 
     @property
     def workflow_path(self) -> Path:
@@ -170,4 +171,5 @@ def compose(settings: ExamSettings, step: Step) -> ExamSpec:
         display_utc_offset_hours=settings.display_utc_offset_hours,
         tmp_dir=settings.tmp_dir,
         min_free_gb=settings.min_free_gb,
+        run_size_gb=settings.run_size_gb,
     )

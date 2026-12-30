@@ -16,6 +16,7 @@
 
 from collections import Counter
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -227,3 +228,18 @@ def test_the_step_command_shows_where_the_starting_point_of_a_node_comes_from(
     assert (
         "起点：检查点 r4（/lanes/lane/runs/full_1/.workflow-controller/snapshots）" in result.output
     )
+
+
+def test_runs_are_launched_in_waves_that_fit_on_the_disk(
+    settings_file, console, monkeypatch
+) -> None:
+    """数据盘是共用的：剩下的空间留够 min_free_gb 以后，按每次运行约 run_size_gb 算这次最多发起几次。"""
+    settings = load_settings(settings_file)
+    spec = open_exam(settings, "gen-golden")
+    # 剩 51.2 G，要留 40 G，每次 2.8 G：放得下 4 次
+    monkeypatch.setattr(
+        pipeline.shutil, "disk_usage", lambda _path: SimpleNamespace(free=51.2 * 1024**3)
+    )
+
+    assert pipeline.room_for_runs(spec) == 4
+    assert len(pipeline.launch_runs(spec, Condition.NO_CARD, 10)) == 4

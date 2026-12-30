@@ -112,6 +112,8 @@ class ExamSettings:
     # 发起运行以前，考场线所在磁盘至少要剩下这么多空间（单位 G）。考场数据盘是多人共用的，
     # 空间不够时发起的运行会写到一半失败
     min_free_gb: float = 40.0
+    # 一次运行大约占多少空间（G）：发起前按剩下的空间算这次最多发起几次
+    run_size_gb: float = 2.8
 
 
 def load_settings(path: Path) -> ExamSettings:
@@ -216,6 +218,7 @@ def _build(raw: dict[str, Any], path: Path) -> ExamSettings:
         display_utc_offset_hours=int(raw.get("display_utc_offset_hours", 8)),
         tmp_dir=local(raw["tmp_dir"]) if raw.get("tmp_dir") else None,
         min_free_gb=float(raw.get("min_free_gb", 40.0)),
+        run_size_gb=float(raw.get("run_size_gb", 2.8)),
     )
 
 

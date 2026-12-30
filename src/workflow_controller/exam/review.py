@@ -323,6 +323,10 @@ def collect(spec: ExamSpec, runs: list[ExamRun]) -> tuple[list[ExamRun], list[Ba
             open_batches.append(batch)
     updated = []
     for run in runs:
+        if not run.card_text and run.condition is Condition.IRRELEVANT_CARD and needs_review(run):
+            # 带无关卡的运行，代理收到的卡就是机器设置里那一张；旧版本发起时没有记下原文，从那里补
+            updated.append(replace(run, card_text=spec.irrelevant_card.read_text(encoding="utf-8")))
+            continue
         if not run.card_text and needs_review(run):
             updated.append(replace_run(run, UNKNOWN, "", "发起时没有记下卡的原文，评审不了"))
             continue

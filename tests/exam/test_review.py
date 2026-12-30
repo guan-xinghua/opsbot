@@ -186,6 +186,20 @@ def test_runs_launched_before_the_card_text_was_recorded_cannot_be_reviewed(sett
     assert not any(run.followed for run in updated if run.condition is Condition.NO_CARD)
 
 
+def test_an_irrelevant_card_run_without_the_recorded_text_takes_it_from_the_settings(
+    settings_file,
+) -> None:
+    """带无关卡的运行，代理收到的卡就是机器设置里那一张：旧行没记原文时从那里补上，照样能评审。"""
+    spec = open_exam(load_settings(settings_file), "gen-golden")
+    rows = [replace(run, card_text="") for run in unreviewed(settings_file)]
+
+    updated, _ = collect(spec, rows)
+
+    irrelevant = next(run for run in updated if run.condition is Condition.IRRELEVANT_CARD)
+    assert irrelevant.card_text == spec.irrelevant_card.read_text(encoding="utf-8")
+    assert not irrelevant.followed
+
+
 def test_traces_come_from_the_executor_session_of_each_run(settings_file) -> None:
     spec = open_exam(load_settings(settings_file), "gen-golden")
     write_databases(

@@ -650,6 +650,8 @@ def _continue(
             [f"还有 {len(left)} 次运行没有评审结果；跑完后运行 exam review --wait"],
             "",
         )
+    # 评审的结论刚记进节点表：出结论要用最新的行
+    runs = usable_runs(spec, version)
     text = format_verdict(judge(runs, card.name, pit.name, recall))
     _save(spec, card, text)
     return CardResult("已出结论", notes, text)

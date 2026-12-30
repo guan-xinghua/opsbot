@@ -263,3 +263,32 @@ def test_run_with_wait_keeps_launching_in_waves_until_enough_card_runs_have_fini
 
     assert result.stage == "已出结论" and "可以上线" in result.verdict, result
     assert len([run for run in Ledger(spec.ledger).load() if run.condition is Condition.CARD]) == 11
+
+
+def test_the_verdict_is_judged_on_the_rows_the_review_just_updated(
+    settings_file, console, recall_passed, consoles_up, monkeypatch
+) -> None:
+    """评审把“照卡做”记进节点表以后，出结论要用最新的行，不能用评审前读的那份。"""
+    settings = load_settings(settings_file)
+    spec = open_exam(settings, "gen-golden")
+    pipeline.run_card(settings, CARD_OBJ, echo=lambda line: None)
+    _finish(spec, hits=5)
+    # 等待 = 这批运行都跑完；评审 = 带考卡的行都记成照卡做
+    monkeypatch.setattr(
+        pipeline, "wait_for_runs", lambda spec, timeout, interval, echo: _finish(spec, hits=5)
+    )
+
+    def reviewed(spec, *, keep_waiting, timeout, interval, echo, card):
+        rows = Ledger(spec.ledger).load()
+        Ledger(spec.ledger).upsert(
+            [replace(run, followed="yes") for run in rows if run.condition is Condition.CARD]
+        )
+        return len(rows), []
+
+    monkeypatch.setattr(pipeline, "run_review", reviewed)
+
+    result = pipeline.run_card(settings, CARD_OBJ, wait=True, echo=lambda line: None)
+
+    assert "代理照卡做 | 通过 | 大模型评审：11 次运行里 11 次照卡做" in result.verdict, (
+        result.verdict
+    )

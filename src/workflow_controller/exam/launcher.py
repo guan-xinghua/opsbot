@@ -48,6 +48,7 @@ class Launch:
     card: str
     work_dir: Path
     run_id: str
+    # 这次运行实际收到的卡的原文（不带卡时是空串）：大模型评审照它判断代理有没有照卡做
     card_text: str
 
 
@@ -92,7 +93,7 @@ class ExamLauncher:
             else (note_card.name if note_card else NO_CARD),
             work_dir=work,
             run_id=str(result.get("run_id", "")),
-            card_text=card.text if card else "",
+            card_text=note_card.text if note_card else "",
         )
 
     def _body(self, work: Path, condition: Condition, card: Card | None) -> dict[str, Any]:

@@ -237,6 +237,48 @@ def test_launch_starts_each_condition_with_its_own_card_and_a_fresh_state(
     assert console[0]["work_dir"].endswith("exam-gen-golden-exam-a_1")
 
 
+def test_the_table_keeps_the_text_of_the_card_each_run_received(
+    spec_file, console, card_file
+) -> None:
+    """节点表里“卡的原文”是这一次运行实际收到的那张：大模型评审照它判断代理有没有照卡做。"""
+    result = CliRunner().invoke(
+        cli.exam,
+        [
+            "--spec",
+            str(spec_file),
+            "launch",
+            "--card-file",
+            str(card_file),
+            "--card-name",
+            CARD_NAME,
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    spec = load_spec(spec_file)
+    rows = {run.condition: run.card_text for run in Ledger(spec.ledger).load()}
+    assert rows == {
+        Condition.NO_CARD: "",
+        Condition.CARD: CARD,
+        Condition.IRRELEVANT_CARD: "要用相对导入",
+    }
+
+
+def test_an_irrelevant_card_run_launched_alone_keeps_the_irrelevant_cards_text(
+    spec_file, console
+) -> None:
+    """只发“带无关的卡”时没有考卡：节点表里记下的是无关卡的原文，这样的运行以后才评审得了。"""
+    result = CliRunner().invoke(
+        cli.exam,
+        ["--spec", str(spec_file), "launch", "--condition", "irrelevant_card"],
+    )
+
+    assert result.exit_code == 0, result.output
+    spec = load_spec(spec_file)
+    rows = [(run.condition, run.card, run.card_text) for run in Ledger(spec.ledger).load()]
+    assert rows == [(Condition.IRRELEVANT_CARD, "无关卡:irrelevant", "要用相对导入")]
+
+
 def test_launching_again_picks_the_next_free_number(spec_file, console) -> None:
     for _ in range(2):
         result = CliRunner().invoke(

@@ -88,12 +88,13 @@ class ExamLauncher:
             condition=condition,
             number=number,
             # “报错以后才送卡”的运行：提示里没有卡，但节点表里要记下是哪张卡（经验服务里带着的那张）
+            # 和它的原文；其余情况记的是提示里那张卡（考卡的，或者无关卡的）的原文
             card=card.name
             if condition is Condition.CARD_ON_ERROR and card is not None
             else (note_card.name if note_card else NO_CARD),
             work_dir=work,
             run_id=str(result.get("run_id", "")),
-            card_text=note_card.text if note_card else "",
+            card_text=named.text if named else "",
         )
 
     def _body(self, work: Path, condition: Condition, card: Card | None) -> dict[str, Any]:

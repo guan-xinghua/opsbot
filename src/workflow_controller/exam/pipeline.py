@@ -30,7 +30,7 @@ import datetime
 import shutil
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -200,6 +200,24 @@ def refresh(spec: ExamSpec, extra_pits: tuple[Pit, ...] = ()) -> int:
     found: list[ExamRun] = []
     for lane_spec in lanes.values():
         found += RunReader(spec, lane_spec, state_version, pits).read(known)
+    counted = {pit.name for pit in pits}
+    # 这次没有数的坑（别的卡考过、记在行上的），原来数出的次数留着
+    found = [
+        replace(
+            run,
+            pit_counts={
+                **{
+                    name: times
+                    for name, times in known[run.run_id].pit_counts.items()
+                    if name not in counted
+                },
+                **run.pit_counts,
+            },
+        )
+        if run.run_id in known
+        else run
+        for run in found
+    ]
     ledger.upsert(found)
     return sum(1 for run in ledger.load() if run.status not in FINISHED_RUN_STATUSES)
 
@@ -300,8 +318,11 @@ def run_review(
     timeout: float = 120.0,
     interval: float = 30.0,
     echo: Echo = lambda _line: None,
+    card: str | None = None,
 ) -> tuple[int, list[ExamRun]]:
     """评审带考卡、带无关的卡的运行里代理有没有照卡做，把结论记进节点表。
+
+    ``card`` 是正在考的卡的名字：给了时只评审带这张卡的运行和带无关卡的运行，节点表里别的卡的运行不动。
 
     每批最多 4 次运行，在一考场线上发起一次评审运行（几分钟）。``keep_waiting`` 为假时只在空着的线上
     各发起一批就返回；为真时一直发起、收回，直到都评审完。返回（这次新记下的次数，还没有评审结果的运行）。
@@ -315,7 +336,11 @@ def run_review(
     launched = 0
     while True:
         collect_review(spec)
-        rows = ledger.load()
+        rows = [
+            run
+            for run in ledger.load()
+            if card is None or run.condition is not Condition.CARD or run.card == card
+        ]
         # 每条线上还没结束的运行（考场的运行或评审运行）：有线在忙，这条线上不能再发起评审
         busy = {
             lane_spec.lane: [str(run.get("run_id")) for run in console.unfinished_runs()]
@@ -560,7 +585,7 @@ def _continue(
         runs = usable_runs(spec, version)
     try:
         _fresh, left = run_review(
-            spec, keep_waiting=wait, timeout=120.0, interval=interval, echo=echo
+            spec, keep_waiting=wait, timeout=120.0, interval=interval, echo=echo, card=card.name
         )
     except RuntimeError as error:
         return CardResult("等评审做完", [str(error)], "")

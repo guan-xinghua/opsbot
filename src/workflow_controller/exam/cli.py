@@ -46,7 +46,7 @@ from workflow_controller.exam.model import REQUIRED_CONDITIONS, Condition
 from workflow_controller.exam.recall import ReplayUnavailableError
 from workflow_controller.exam.settings import ExamSettings, SettingsError, load_settings
 from workflow_controller.exam.spec import ExamSpec, compose
-from workflow_controller.exam.steps import StepError, open_step
+from workflow_controller.exam.steps import Step, StepError, open_step, starting_state_of
 
 if TYPE_CHECKING:
     from workflow_controller.exam.cards import ExamCard
@@ -159,10 +159,22 @@ def step(ctx: click.Context, node: str) -> None:
     try:
         facts = open_step(settings, node, create=False)
     except StepError as error:
-        raise click.ClickException(str(error)) from error
+        if "还没有建好" not in str(error):
+            raise click.ClickException(str(error)) from error
+        # 只是看一眼：线还没建也把起点、节点表显示出来
+        facts = Step(
+            node=node,
+            lanes={},
+            starting_state=starting_state_of(settings, node),
+            ledger=settings.ledger_root / f"{node}.jsonl",
+            generated_dir=settings.generated_root / node,
+        )
+        click.echo(
+            f"三条线还没有建（运行 workflow-controller-exam prepare --node {node} 会建）：{error}"
+        )
     source = facts.starting_state.source
     if hasattr(source, "git_ref"):
-        origin = f"检查点 {source.git_ref[:12]}（{source.snapshot_dir}）"
+        origin = f"检查点 {source.git_ref[:12]}（{source.repo}）"
     else:
         origin = f"目录 {source.path}"
     state = pipeline.build_starting_state(facts.starting_state)

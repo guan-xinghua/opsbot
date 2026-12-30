@@ -18,6 +18,7 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 import workflow_controller.exam.cli as cli
@@ -26,10 +27,12 @@ from workflow_controller.exam.cards import ExamCard
 from workflow_controller.exam.criteria import Status
 from workflow_controller.exam.ledger import Ledger
 from workflow_controller.exam.model import Condition
+from workflow_controller.exam.review import load_batches
 from workflow_controller.exam.settings import load_settings
 from workflow_controller.exam.steps import open_exam
 
-from tests.exam.conftest import PIT_LINE, tool, write_databases
+from tests.exam.conftest import PIT_LINE, make_run, tool, write_databases
+from tests.exam.test_checkpoints import _console
 from tests.exam.test_recall import CARD_OBJ, CARD_TEXT
 
 
@@ -185,6 +188,8 @@ def test_shared_runs_are_counted_against_the_pit_of_the_card_being_examined(
     spec = open_exam(settings, "gen-golden")
     pipeline.run_card(settings, CARD_OBJ, echo=lambda line: None)
     first = next(run for run in Ledger(spec.ledger).load() if run.run_id == "run1")
+    # 行上还有别的卡考过的坑数出来的次数
+    Ledger(spec.ledger).upsert([replace(first, pit_counts={"别的卡考过的坑": 2})])
     write_databases(
         settings_file.parent / "lanes" / first.lane,
         [{"run_id": "run1", "label": "看不懂的标签"}],
@@ -194,4 +199,31 @@ def test_shared_runs_are_counted_against_the_pit_of_the_card_being_examined(
     pipeline.refresh(spec, (CARD_OBJ.pit,))
 
     row = next(run for run in Ledger(spec.ledger).load() if run.run_id == "run1")
-    assert row.status == "completed" and row.pit_counts == {CARD_OBJ.pit.name: 1}
+    assert row.status == "completed" and row.pit_counts == {
+        CARD_OBJ.pit.name: 1,
+        "别的卡考过的坑": 2,
+    }
+    # 别的卡的运行不在这次评审的范围里
+    Ledger(spec.ledger).upsert([make_run(Condition.CARD, 77)])
+    pipeline.run_review(spec, card=CARD_OBJ.name, echo=lambda line: None)
+    assert "card-77" not in {run_id for batch in load_batches(spec) for run_id in batch.run_ids}
+
+
+def test_the_step_command_shows_where_the_starting_point_of_a_node_comes_from(
+    settings_file, tmp_path
+) -> None:
+    """起点是检查点时，写明是哪一张、在哪个快照仓里。"""
+    path = _console(tmp_path)
+    raw = yaml.safe_load(settings_file.read_text(encoding="utf-8"))
+    raw["starting_state"] = {
+        "snapshot_root": "snapshots",
+        "checkpoints": {"events_db": str(path), "run_id": "run1"},
+    }
+    settings_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    result = CliRunner().invoke(cli.exam, ["--settings", str(settings_file), "step", "--node", "c"])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        "起点：检查点 r4（/lanes/lane/runs/full_1/.workflow-controller/snapshots）" in result.output
+    )

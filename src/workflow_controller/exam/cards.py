@@ -85,6 +85,22 @@ class Pit:
         return cls(name, "|".join(error_pattern(line) for line in lines))
 
 
+def file_stem(name: str) -> str:
+    """拿卡名当文件名时的写法：去掉路径里不能有的字符，最长 80 个字。"""
+    stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" ._")
+    stem = stem[:80].rstrip(" ._")
+    return stem if stem.strip("_") else "card"
+
+
+def first_error(text: str) -> str:
+    """一段话里第一句报错：从报错的开头起，到句末的标点为止。"""
+    found = LOOKS_LIKE_ERROR.search(text)
+    start = text.rfind(" ", 0, found.start()) + 1 if found else 0
+    rest = text[start:]
+    end = re.search(r"[。；;，]", rest)
+    return (rest[: end.start()] if end else rest).strip()
+
+
 def is_error_line(text: str) -> bool:
     """一句话是不是一句写得出来的报错：够长，而且像报错。"""
     stripped = text.strip()
@@ -203,7 +219,11 @@ def _sections_of(text: str) -> tuple[str, tuple[str, ...], str, str, str]:
     heading = HEADING.search(text)
     sections = _split_sections(text)
     symptom = sections.get("会") or ""
-    errors = tuple(span.strip() for span in CODE_SPAN.findall(symptom) if span.strip())
+    # 这一项里写在反引号里的不一定是报错（还有路径、文件名），像报错的才算
+    errors = tuple(span.strip() for span in CODE_SPAN.findall(symptom) if is_error_line(span))
+    if not errors and is_error_line(symptom):
+        # 报错没有写在反引号里时，取这一项里第一句像报错的话
+        errors = (first_error(symptom),)
     # 报错先单列出来，经验服务才认得出；这一项原来的文字跟在后面，卡上写的话不丢
     what = "报错：\n" + "\n".join([*errors, symptom]) if errors else symptom
     return (

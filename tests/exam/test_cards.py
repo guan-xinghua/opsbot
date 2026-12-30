@@ -24,6 +24,7 @@ from workflow_controller.exam.cards import (
     CardNotFoundError,
     CardRecord,
     ExamCard,
+    file_stem,
     is_error_line,
 )
 
@@ -140,3 +141,38 @@ def test_the_card_library_reads_the_newest_version_of_a_card(tmp_path) -> None:
     assert (
         card.title == "新标题" and card.errors == ("ImportError: New Error",) and card.node == "n2"
     )
+
+
+def test_only_sentences_that_look_like_errors_count_as_the_errors_of_a_card() -> None:
+    """“会遇到什么”里的反引号片段不都是报错（还有路径、文件名）：像报错的才单列到“报错：”下面。"""
+    card = ExamCard.candidate(
+        "## 检查 golden.py 时不要扫整个运行目录\n\n"
+        "- 会遇到什么：`UnicodeDecodeError: 'utf-8' codec can't decode byte 0xd5`，后面跟着一行"
+        " `ERR99999 UNKNOWN application exception`。原因是 `requirements/tests/ut/ops_test/` 下有"
+        " 7 个用 GBK 编码的 `__init__.py`。\n"
+        "- 怎么做：换目录。",
+        "gen-golden",
+    )
+
+    assert card.errors == (
+        "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xd5",
+        "ERR99999 UNKNOWN application exception",
+    )
+    assert card.pin["note"]["what"].startswith(
+        "报错：\nUnicodeDecodeError: 'utf-8' codec can't decode byte 0xd5\n"
+        "ERR99999 UNKNOWN application exception\n"
+    )
+
+    plain = ExamCard.candidate(
+        "## 标题\n\n- 会遇到什么：运行时报 RuntimeError: Kernel Compilation Error，编译不过。\n- 怎么做：换。",
+        "gen-golden",
+    )
+
+    assert plain.errors == ("RuntimeError: Kernel Compilation Error",)
+
+
+def test_the_name_of_a_card_is_made_safe_before_it_is_used_as_a_file_name() -> None:
+    """卡名里有路径不能有的字符时换成下划线；太长的截短；空的有个默认名。"""
+    assert file_stem("读 a/b:c 时的报错") == "读 a_b_c 时的报错"
+    assert len(file_stem("长" * 200)) == 80
+    assert file_stem(" /// ") == "card"

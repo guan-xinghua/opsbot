@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from workflow_controller.exam.cards import ExamCard, Pit
+from workflow_controller.exam.cards import ExamCard, Pit, file_stem
 from workflow_controller.exam.console import (
     FINISHED_RUN_STATUSES,
     LaneConsole,
@@ -608,7 +608,7 @@ def wait_for_runs(spec: ExamSpec, timeout: float, interval: float, echo: Echo) -
 
 def _save(spec: ExamSpec, card: ExamCard, text: str) -> Path:
     """把结论写到这个步骤的结果目录，一张卡一个文件。"""
-    target = spec.results_dir / f"{card.name}.md"
+    target = spec.results_dir / f"{file_stem(card.name)}.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
     return target

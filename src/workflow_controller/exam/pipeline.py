@@ -600,8 +600,8 @@ def _continue(
             "出不了结论", ["经验服务没有给出这张卡送出时的文字，带卡的运行发起不了", *notes], ""
         )
     needed = card_runs_needed(stepped, len(base))
-    missing = max(0, needed - len(with_card))
-    if missing:
+    while (missing := needed - len(with_card)) > 0:
+        # 数据盘是共用的，一次放不下的分几批：等上一批跑完、清理以后再发下一批
         if room_for_runs(spec) < missing:
             prune_finished(spec, echo)
         launched = launch_runs(
@@ -614,18 +614,30 @@ def _continue(
             )
         if len(launched) < missing:
             echo(
-                f"磁盘只剩 {shutil.disk_usage(spec.lanes_root).free / 1024**3:.0f} G，这次先发起 {len(launched)} 次；"
-                "这些跑完、清理以后再运行一次，考场接着发起其余的"
+                f"磁盘只剩 {shutil.disk_usage(spec.lanes_root).free / 1024**3:.0f} G，这次先发起 {len(launched)} 次"
             )
         if not wait:
             return CardResult(
-                "等运行跑完", [f"带考卡还要 {missing} 次，已经发起；跑完后再运行一次"], ""
+                "等运行跑完",
+                [f"带考卡要 {needed} 次，这次发起 {len(launched)} 次；跑完后再运行一次"],
+                "",
             )
+        finished_before = len(with_card)
         try:
             wait_for_runs(spec, timeout, interval, echo)
         except RuntimeError as error:
             return CardResult("等运行跑完", [str(error)], "")
         runs = usable_runs(spec, version)
+        with_card = [
+            run for run in runs if run.condition is Condition.CARD and run.card == card.name
+        ]
+        if len(with_card) == finished_before:
+            # 等完了却没有一次新跑完的：多半是控制台没在运行，节点表里的行还记着没结束，不在这里空转
+            return CardResult(
+                "等运行跑完",
+                ["这批发起的运行还没有记成跑完（控制台可能在重启）；稍后再运行一次"],
+                "",
+            )
     try:
         _fresh, left = run_review(
             spec, keep_waiting=wait, timeout=120.0, interval=interval, echo=echo, card=card.name

@@ -243,3 +243,23 @@ def test_runs_are_launched_in_waves_that_fit_on_the_disk(
 
     assert pipeline.room_for_runs(spec) == 4
     assert len(pipeline.launch_runs(spec, Condition.NO_CARD, 10)) == 4
+
+
+def test_run_with_wait_keeps_launching_in_waves_until_enough_card_runs_have_finished(
+    settings_file, console, recall_passed, consoles_up, monkeypatch
+) -> None:
+    """加 --wait：一批放不下时分几批发，每批等它跑完再发下一批，发够了才评审、出结论。"""
+    settings = load_settings(settings_file)
+    spec = open_exam(settings, "gen-golden")
+    pipeline.run_card(settings, CARD_OBJ, echo=lambda line: None)
+    _finish(spec, hits=5)
+    monkeypatch.setattr(pipeline, "room_for_runs", lambda spec: 6)
+    # 等待 = 这批运行都跑完（都不踩坑、评审都照卡做）
+    monkeypatch.setattr(
+        pipeline, "wait_for_runs", lambda spec, timeout, interval, echo: _finish(spec, hits=5)
+    )
+
+    result = pipeline.run_card(settings, CARD_OBJ, wait=True, echo=lambda line: None)
+
+    assert result.stage == "已出结论" and "可以上线" in result.verdict, result
+    assert len([run for run in Ledger(spec.ledger).load() if run.condition is Condition.CARD]) == 11

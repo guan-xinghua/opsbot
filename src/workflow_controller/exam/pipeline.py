@@ -176,17 +176,19 @@ def require_free_space(spec: ExamSpec) -> None:
 # ---- 读记录
 
 
-def refresh(spec: ExamSpec) -> int:
+def refresh(spec: ExamSpec, extra_pits: tuple[Pit, ...] = ()) -> int:
     """把各条线上跑过的运行重新读进节点表，返回还没跑完的运行次数。
 
     除了这个考场的线，节点表里已有的行所在的线也读：节点表是按步骤存的，换过线的步骤，原来线上的行
-    也要跟着更新。坑按节点表里记下的全部坑各数一遍。
+    也要跟着更新。坑按节点表里记下的全部坑各数一遍，再加上 ``extra_pits``：正在考的卡还没有带卡的
+    运行时，它的坑只在参数里。
     """
     ledger = Ledger(spec.ledger)
     known = {run.run_id: run for run in ledger.load()}
     state = build_starting_state(spec.starting_state)
     state_version = state.version if state.has_snapshot else ""
-    pits = pits_of(known.values())
+    named = {pit.name for pit in pits_of(known.values())}
+    pits = (*pits_of(known.values()), *(pit for pit in extra_pits if pit and pit.name not in named))
     lanes = dict(spec.lanes)
     named = {item.lane for item in lanes.values()}
     for name in sorted({run.lane for run in known.values() if run.lane} - named):
@@ -483,7 +485,7 @@ def _continue(
     """共用的运行齐了以后：问经验服务、发带卡运行、出结论。"""
     state = build_starting_state(spec.starting_state)
     version = state.version
-    unfinished = refresh(spec)
+    unfinished = refresh(spec, (card.pit,) if card.pit else ())
     if unfinished:
         if not wait:
             return CardResult(

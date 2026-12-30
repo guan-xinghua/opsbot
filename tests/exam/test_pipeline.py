@@ -29,6 +29,7 @@ from workflow_controller.exam.model import Condition
 from workflow_controller.exam.settings import load_settings
 from workflow_controller.exam.steps import open_exam
 
+from tests.exam.conftest import PIT_LINE, tool, write_databases
 from tests.exam.test_recall import CARD_OBJ, CARD_TEXT
 
 
@@ -174,3 +175,23 @@ def test_the_run_command_takes_a_card_file_or_a_library_id(
     )
 
     assert unknown.exit_code != 0 and "card_library" in unknown.output
+
+
+def test_shared_runs_are_counted_against_the_pit_of_the_card_being_examined(
+    settings_file, console, recall_passed, consoles_up
+) -> None:
+    """带考卡的运行还没发起时，节点表里没有记下这个坑：读共用运行时也要按正在考的这张卡的坑数。"""
+    settings = load_settings(settings_file)
+    spec = open_exam(settings, "gen-golden")
+    pipeline.run_card(settings, CARD_OBJ, echo=lambda line: None)
+    first = next(run for run in Ledger(spec.ledger).load() if run.run_id == "run1")
+    write_databases(
+        settings_file.parent / "lanes" / first.lane,
+        [{"run_id": "run1", "label": "看不懂的标签"}],
+        {"run1-e": [tool(PIT_LINE)], "run1-v": [tool("x"), {"type": "text", "text": "PASS"}]},
+    )
+
+    pipeline.refresh(spec, (CARD_OBJ.pit,))
+
+    row = next(run for run in Ledger(spec.ledger).load() if run.run_id == "run1")
+    assert row.status == "completed" and row.pit_counts == {CARD_OBJ.pit.name: 1}
